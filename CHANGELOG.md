@@ -1,5 +1,9 @@
 # Changelog
 
+## v2.0.1
+
+- Fix: normalize Prompt Optimizer, AI Assistant, and Agent upstream URLs consistently for `/chat/completions` and `/responses`, supporting both bare/versioned base URLs (such as `/v1beta/openai` or `/api/v3`) and full non-`/v1` endpoint paths without duplicating `/v1`.
+
 ## v2.0.0
 
 Architecture release. The backend and frontend were restructured around deeper modules; there are no database migrations and no request or response schema changes, so upgrading from v1.9.x needs no migration.
