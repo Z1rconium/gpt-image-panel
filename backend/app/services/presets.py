@@ -90,6 +90,8 @@ def _assistant_endpoint_from_optimizer_url(api_url: str) -> tuple[str, str]:
     for suffix in ("/v1/chat/completions", "/v1/responses"):
         if value.endswith(suffix):
             return value[: -len(suffix)].rstrip("/"), suffix
+    if value.endswith("/responses"):
+        return value, "/v1/responses"
     return value, "/v1/chat/completions"
 
 

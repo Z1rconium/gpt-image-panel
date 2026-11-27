@@ -1,6 +1,8 @@
+from backend.app.integrations import prompt_optimizer_client
 from backend.app.integrations.prompt_optimizer_client import (
     PROMPT_OPTIMIZER_SYSTEM_PROMPT,
     _build_user_prompt,
+    validate_optimizer_endpoint,
 )
 
 
@@ -38,3 +40,37 @@ def test_build_user_prompt_includes_structured_intent():
     assert "Original prompt:\ntiny robot making coffee" in built
     assert "Modification intent:\nmake it rainy at dusk" in built
     assert "Return only the revised prompt." in built
+
+
+def test_validate_optimizer_endpoint_normalizes_chat_completions_paths(monkeypatch):
+    seen_urls: list[str] = []
+
+    def fake_validate_upstream_url(url: str) -> None:
+        seen_urls.append(url)
+
+    monkeypatch.setattr(prompt_optimizer_client.ssrf, "validate_upstream_url", fake_validate_upstream_url)
+
+    assert (
+        validate_optimizer_endpoint("https://generativelanguage.googleapis.com/v1beta/openai/")
+        == "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+    )
+    assert (
+        validate_optimizer_endpoint(
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+        )
+        == "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+    )
+    assert (
+        validate_optimizer_endpoint("https://api.example.com/v1")
+        == "https://api.example.com/v1/chat/completions"
+    )
+    assert (
+        validate_optimizer_endpoint("https://api.example.com")
+        == "https://api.example.com/v1/chat/completions"
+    )
+    assert seen_urls == [
+        "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+        "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+        "https://api.example.com/v1/chat/completions",
+        "https://api.example.com/v1/chat/completions",
+    ]

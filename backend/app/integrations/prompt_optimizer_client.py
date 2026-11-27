@@ -9,6 +9,7 @@ from typing import Any
 
 from ..core import settings as config
 from ..core import validators as ssrf
+from ..core.api_paths import build_optimizer_endpoint_url
 from .upstream.transport import classify_probe_status
 from .json_client import UpstreamJsonError, json_headers, post_json
 
@@ -157,8 +158,9 @@ def validate_optimizer_endpoint(api_url: str) -> str:
     if not api_url:
         raise ValueError("Prompt optimizer endpoint URL is not configured")
     normalized_api_url = ssrf.normalize_upstream_base_url(api_url)
-    ssrf.validate_upstream_url(normalized_api_url)
-    return normalized_api_url
+    endpoint_url = build_optimizer_endpoint_url(normalized_api_url)
+    ssrf.validate_upstream_url(endpoint_url)
+    return endpoint_url
 
 
 async def validate_optimizer_endpoint_async(api_url: str) -> str:

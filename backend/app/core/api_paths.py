@@ -1,5 +1,7 @@
 import json
+import re
 from typing import Any
+from urllib.parse import urlsplit
 
 from . import settings as config
 
@@ -47,15 +49,36 @@ def normalize_default_response_format(response_format: str | None) -> str:
     return value if value in ALLOWED_RESPONSE_FORMATS else DEFAULT_RESPONSE_FORMAT
 
 
+_VERSIONED_BASE_PATH_RE = re.compile(r"/v\d+(?:alpha|beta)?(?:/openai)?$")
+
+
 def build_upstream_url(api_url: str, api_path: str) -> str:
+    """Resolve an upstream endpoint from a base or endpoint URL and canonical API path."""
     base_url = str(api_url or "").rstrip("/")
     path = "/" + str(api_path or "").lstrip("/")
 
     if base_url.endswith(path):
         return base_url
-    if base_url.endswith("/v1") and path.startswith("/v1/"):
-        return f"{base_url}{path[3:]}"
+    if path.startswith("/v1/"):
+        unversioned_path = path[3:]
+        if base_url.endswith(unversioned_path):
+            return base_url
+        parsed_path = urlsplit(base_url).path.rstrip("/")
+        if _VERSIONED_BASE_PATH_RE.search(parsed_path):
+            return f"{base_url}{unversioned_path}"
     return f"{base_url}{path}"
+
+
+def build_optimizer_endpoint_url(api_url: str) -> str:
+    """Normalize a Prompt Optimizer base or endpoint URL onto its chat completions target."""
+    base_url = str(api_url or "").rstrip("/")
+    for responses_suffix, chat_suffix in (
+        (RESPONSES_API_PATH, CHAT_COMPLETIONS_API_PATH),
+        ("/responses", "/chat/completions"),
+    ):
+        if base_url.endswith(responses_suffix):
+            return f"{base_url[:-len(responses_suffix)]}{chat_suffix}"
+    return build_upstream_url(base_url, CHAT_COMPLETIONS_API_PATH)
 
 
 def normalize_supports_mask(value: Any | None) -> bool:

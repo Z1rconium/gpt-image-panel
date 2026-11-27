@@ -1040,7 +1040,7 @@ def test_preset_supports_mask_round_trip(client):
 
 
 def test_build_upstream_url_accepts_openai_style_v1_base():
-    from backend.app.core.api_paths import build_upstream_url
+    from backend.app.core.api_paths import build_optimizer_endpoint_url, build_upstream_url
 
     assert (
         build_upstream_url("https://api.example.com", "/v1/chat/completions")
@@ -1057,6 +1057,102 @@ def test_build_upstream_url_accepts_openai_style_v1_base():
         )
         == "https://api.example.com/v1/chat/completions"
     )
+    assert (
+        build_upstream_url(
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            "/v1/chat/completions",
+        )
+        == "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+    )
+    assert (
+        build_upstream_url(
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+            "/v1/chat/completions",
+        )
+        == "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+    )
+    assert (
+        build_upstream_url(
+            "https://ark.cn-beijing.volces.com/api/v3",
+            "/v1/chat/completions",
+        )
+        == "https://ark.cn-beijing.volces.com/api/v3/chat/completions"
+    )
+    assert (
+        build_upstream_url(
+            "https://custom.example.com/gateway/chat/completions",
+            "/v1/chat/completions",
+        )
+        == "https://custom.example.com/gateway/chat/completions"
+    )
+    assert (
+        build_upstream_url(
+            "https://generativelanguage.googleapis.com/v1beta/openai/responses",
+            "/v1/responses",
+        )
+        == "https://generativelanguage.googleapis.com/v1beta/openai/responses"
+    )
+    assert (
+        build_upstream_url(
+            "https://api.example.com/proxy",
+            "/v1/chat/completions",
+        )
+        == "https://api.example.com/proxy/v1/chat/completions"
+    )
+    assert (
+        build_optimizer_endpoint_url("https://generativelanguage.googleapis.com/v1beta/openai")
+        == "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+    )
+    assert (
+        build_optimizer_endpoint_url(
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+        )
+        == "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+    )
+    assert (
+        build_optimizer_endpoint_url("https://api.example.com/v1/responses")
+        == "https://api.example.com/v1/chat/completions"
+    )
+    assert (
+        build_optimizer_endpoint_url("https://example.com/v1beta/openai/responses")
+        == "https://example.com/v1beta/openai/chat/completions"
+    )
+
+
+def test_ai_assistant_endpoint_resolution_supports_non_v1_chat_completions(client, monkeypatch):
+    from backend.app.integrations import assistant_client
+    from backend.app.services import assistant_runtime, presets
+
+    monkeypatch.setattr(assistant_client.ssrf, "validate_upstream_url", lambda _url: None)
+
+    for raw_url, expected_endpoint, expected_path in (
+        (
+            "https://generativelanguage.googleapis.com/v1beta/openai",
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+            "/v1/chat/completions",
+        ),
+        (
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
+            "/v1/chat/completions",
+        ),
+        (
+            "https://generativelanguage.googleapis.com/v1beta/openai/responses",
+            "https://generativelanguage.googleapis.com/v1beta/openai/responses",
+            "/v1/responses",
+        ),
+    ):
+        settings = client.get("/api/settings").json()
+        saved = client.post(
+            "/api/settings",
+            json=_assistant_runtime_payload(settings, optimizer_api_url=raw_url),
+        )
+        assert saved.status_code == 200
+        effective = presets.effective_ai_assistant_settings()
+        assert effective["api_path"] == expected_path
+        runtime = assistant_runtime._resolve_runtime()
+        assert runtime.endpoint == expected_endpoint
+        assert runtime.api_path == expected_path
 
 
 def test_settings_global_socks5_proxy_save_mask_preserve_and_clear(client):
