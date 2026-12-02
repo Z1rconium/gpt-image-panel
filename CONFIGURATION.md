@@ -18,7 +18,6 @@ Web Settings and Overall Config can persist overrides for supported settings; pe
 | `ENABLE_NGINX_ACCEL_REDIRECT` | Return X-Accel-Redirect for authorized image files when an nginx internal alias is in front. | `false` |
 | `PUBLIC_IMAGE_BASE_URL` | Optional public/CDN base URL for gallery image bytes. | empty |
 | `PUBLIC_THUMBNAIL_BASE_URL` | Optional public/CDN base URL for generated gallery thumbnail bytes. | empty |
-| `GRANIAN_WORKERS` | Granian worker process count; each worker claims at most ceil(MAX_ACTIVE_GENERATE_JOBS / GRANIAN_WORKERS) image units. Set equal to the actual process count. | `1` |
 | `ALLOW_PLAINTEXT_SECRETS` | Deprecated; web-managed literal secrets are disabled. | `false` |
 | `ALLOW_LEGACY_ENV_REFS` | Deprecated compatibility switch: allow ${ENV_VAR} references that are not declared in SECRET_REGISTRY_JSON. | `false` |
 | `PROMPT_OPTIMIZER_ENABLED` | Enable prompt optimizer. | `false` |
