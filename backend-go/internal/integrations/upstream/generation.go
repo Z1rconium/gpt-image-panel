@@ -282,14 +282,14 @@ func (s *Service) SaveGalleryEntriesFromUpstreamData(
 		return nil
 	}
 
-	hasB64 := false
+	hasInline := false
 	for _, item := range validated {
-		if b, ok := item["b64_json"].(string); ok && b != "" {
-			hasB64 = true
+		if hasInlineImageData(item) {
+			hasInline = true
 			break
 		}
 	}
-	if total <= 1 || hasB64 {
+	if total <= 1 || hasInline {
 		for i, item := range validated {
 			if err := processOne(i, item); err != nil {
 				return nil, err

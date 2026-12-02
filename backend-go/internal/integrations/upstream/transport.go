@@ -401,31 +401,105 @@ func DownloadImageURL(ctx context.Context, pool *httpx.ClientPool, cfg *config.C
 	return nil, &UpstreamImageDownloadError{Message: "Image URL redirected too many times"}
 }
 
-// ExtractImageBytes decodes b64_json or downloads url into validated raw image bytes.
+func hasDataURLPrefix(raw string) bool {
+	trimmed := strings.TrimSpace(raw)
+	return len(trimmed) >= 5 && strings.EqualFold(trimmed[:5], "data:")
+}
+
+func hasInlineImageData(imageData map[string]any) bool {
+	if s, ok := imageData["b64_json"].(string); ok && s != "" {
+		return true
+	}
+	if s, ok := imageData["url"].(string); ok && hasDataURLPrefix(s) {
+		return true
+	}
+	return false
+}
+
+func parseBase64ImageDataURL(raw string) (payload string, isDataURL bool, err error) {
+	trimmed := strings.TrimSpace(raw)
+	if !hasDataURLPrefix(trimmed) {
+		return "", false, nil
+	}
+	header, body, ok := strings.Cut(trimmed[5:], ",")
+	if !ok {
+		return "", true, &UpstreamImageDownloadError{Message: "Invalid image data URL: missing comma separator"}
+	}
+	parts := strings.Split(header, ";")
+	mediaType := strings.ToLower(strings.TrimSpace(parts[0]))
+	if !strings.HasPrefix(mediaType, "image/") || len(mediaType) <= len("image/") {
+		return "", true, &UpstreamImageDownloadError{Message: "Unsupported data URL media type: only image/* data URLs are allowed"}
+	}
+	hasBase64 := false
+	for _, p := range parts[1:] {
+		if strings.EqualFold(strings.TrimSpace(p), "base64") {
+			hasBase64 = true
+			break
+		}
+	}
+	if !hasBase64 {
+		return "", true, &UpstreamImageDownloadError{Message: "Unsupported image data URL: only base64-encoded image data URLs are supported"}
+	}
+	if strings.TrimSpace(body) == "" {
+		return "", true, &UpstreamImageDownloadError{Message: "Invalid image data URL: empty base64 payload"}
+	}
+	return body, true, nil
+}
+
+func decodeBase64Image(b64 string, maxBytes int64) ([]byte, error) {
+	maxB64Chars := int(((maxBytes+2)/3)*4 + 4)
+	if len(b64) > maxB64Chars+maxB64Chars/16+64 {
+		return nil, &UpstreamImageDownloadError{
+			Message: fmt.Sprintf("Image too large: base64 payload is %d chars (max %d)", len(b64), maxB64Chars),
+		}
+	}
+	var raw []byte
+	var err error
+	if len(b64) <= maxB64Chars {
+		raw, err = base64.StdEncoding.DecodeString(b64)
+	}
+	if len(b64) > maxB64Chars || err != nil {
+		// Also accept base64 without padding or whitespace if upstream inserted newlines.
+		cleaned := whitespaceRe.ReplaceAllString(b64, "")
+		if len(cleaned) > maxB64Chars {
+			return nil, &UpstreamImageDownloadError{
+				Message: fmt.Sprintf("Image too large: base64 payload is %d chars (max %d)", len(cleaned), maxB64Chars),
+			}
+		}
+		raw, err = base64.StdEncoding.DecodeString(cleaned)
+		if err != nil {
+			raw, err = base64.RawStdEncoding.DecodeString(cleaned)
+		}
+	}
+	if err != nil {
+		return nil, &UpstreamImageDownloadError{Message: fmt.Sprintf("Invalid base64 image data: %v", err), Err: err}
+	}
+	if int64(len(raw)) > maxBytes {
+		return nil, &UpstreamImageDownloadError{Message: fmt.Sprintf("Image too large: %d bytes (max %d)", len(raw), maxBytes)}
+	}
+	return raw, nil
+}
+
+// ExtractImageBytes decodes b64_json or data URLs, or downloads url into validated raw image bytes.
 func ExtractImageBytes(ctx context.Context, pool *httpx.ClientPool, cfg *config.Config, imageData map[string]any, responsePreview string, maxBytes int64) ([]byte, error) {
 	if b64, ok := imageData["b64_json"].(string); ok && b64 != "" {
 		delete(imageData, "b64_json")
-		maxB64Chars := int(((maxBytes+2)/3)*4 + 4)
-		if len(b64) > maxB64Chars {
-			return nil, &UpstreamImageDownloadError{
-				Message: fmt.Sprintf("Image too large: base64 payload is %d chars (max %d)", len(b64), maxB64Chars),
-			}
-		}
-		raw, err := base64.StdEncoding.DecodeString(b64)
-		if err != nil {
-			// Also accept base64 without padding or whitespace if upstream inserted newlines.
-			cleaned := whitespaceRe.ReplaceAllString(b64, "")
-			raw, err = base64.StdEncoding.DecodeString(cleaned)
+		if payload, isDataURL, err := parseBase64ImageDataURL(b64); isDataURL {
 			if err != nil {
-				raw, err = base64.RawStdEncoding.DecodeString(cleaned)
+				return nil, err
 			}
+			b64 = payload
 		}
-		if err != nil {
-			return nil, &UpstreamImageDownloadError{Message: fmt.Sprintf("Invalid base64 image data: %v", err), Err: err}
-		}
-		return raw, nil
+		return decodeBase64Image(b64, maxBytes)
 	}
 	if u, ok := imageData["url"].(string); ok && u != "" {
+		if payload, isDataURL, err := parseBase64ImageDataURL(u); isDataURL {
+			delete(imageData, "url")
+			if err != nil {
+				return nil, err
+			}
+			return decodeBase64Image(payload, maxBytes)
+		}
 		return DownloadImageURL(ctx, pool, cfg, u)
 	}
 	return nil, &UpstreamImageDownloadError{

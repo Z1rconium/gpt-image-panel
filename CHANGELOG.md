@@ -1,5 +1,9 @@
 # Changelog
 
+## v3.0.0-beta.3
+
+- Fix upstream image extraction when `response_format=url` returns a `data:image/...;base64,` data URL in the `url` field (and strip accidental data URL prefixes in `b64_json`) instead of failing with `Only HTTPS URLs are allowed for image URLs`, while preserving strict HTTPS/SSRF validation for network URLs and redirects, sequential memory-bounded multi-image decoding, and `decoding_b64_json` progress reporting.
+
 ## v3.0.0-beta.2
 
 - Close SSE streams at shutdown and reserve independent deadlines for HTTP draining, worker finalization, and SQLite heartbeat cleanup. Compose now allows a 30-second graceful stop.

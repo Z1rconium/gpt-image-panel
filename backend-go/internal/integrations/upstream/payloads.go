@@ -530,7 +530,7 @@ func ValidateUpstreamImageData(val any) ([]map[string]any, error) {
 
 // GetImageTransferStage returns the progress stage/message pair for decoding vs downloading.
 func GetImageTransferStage(imageData map[string]any) (string, string) {
-	if s, ok := imageData["b64_json"].(string); ok && s != "" {
+	if hasInlineImageData(imageData) {
 		return "decoding_b64_json", "Decoding b64_json image"
 	}
 	if s, ok := imageData["url"].(string); ok && s != "" {

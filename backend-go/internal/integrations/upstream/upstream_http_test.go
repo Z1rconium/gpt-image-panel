@@ -336,3 +336,123 @@ func TestAsyncProviderCheckpointsAndCancelGuard(t *testing.T) {
 		t.Fatalf("user cancel must cancel remotely once, got cancelCount=%d", cancelCount.Load())
 	}
 }
+
+func TestDataURLInURLFieldAndRedirectRejection(t *testing.T) {
+	var mode atomic.Value
+	mode.Store("png_data_url")
+
+	unsafeSVGB64 := base64.StdEncoding.EncodeToString([]byte(`<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16"><script>alert(1)</script></svg>`))
+
+	svc, _ := newTestService(t, func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/images/generations":
+			w.Header().Set("Content-Type", "application/json")
+			switch mode.Load().(string) {
+			case "png_data_url":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": []any{map[string]any{"url": "data:image/png;base64," + testPNG1x1B64}},
+				})
+			case "unsafe_svg_data_url":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": []any{map[string]any{"url": "data:image/svg+xml;base64," + unsafeSVGB64}},
+				})
+			case "redirect_to_data_url":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": []any{map[string]any{"url": "https://cdn.example.com/redir-data"}},
+				})
+			case "http_url":
+				_ = json.NewEncoder(w).Encode(map[string]any{
+					"data": []any{map[string]any{"url": "http://other.example.com/img.png"}},
+				})
+			}
+		case "/redir-data":
+			w.Header().Set("Location", "data:image/png;base64,"+testPNG1x1B64)
+			w.WriteHeader(http.StatusFound)
+		default:
+			http.NotFound(w, r)
+		}
+	})
+
+	req, err := generation.DecodeGenerateRequest([]byte(`{"prompt":"cat","response_format":"url"}`))
+	if err != nil {
+		t.Fatalf("decode request: %v", err)
+	}
+
+	// 1. response_format=url returning data:image/png;base64,... succeeds and reports decoding_b64_json stage
+	var stages []string
+	var mu sync.Mutex
+	entries, err := svc.CallImageGenerationAPI(
+		context.Background(), "https://api.example.com", "sk-test", "/v1/images/generations",
+		req, nil, "", false, 2, false, nil, ExecutionHooks{
+			Progress: func(stage, _ string) {
+				mu.Lock()
+				stages = append(stages, stage)
+				mu.Unlock()
+			},
+			PersistGallery: func(_ context.Context, p PersistGalleryParams) (*GalleryEntry, error) {
+				if !strings.HasSuffix(p.Filename, ".png") {
+					t.Fatalf("expected .png filename, got %s", p.Filename)
+				}
+				return &GalleryEntry{ID: p.ImageID, Filename: p.Filename, ImageURL: "/api/image/" + p.Filename}, nil
+			},
+		},
+	)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("png data URL generation failed: err=%v entries=%+v", err, entries)
+	}
+	foundStage := false
+	for _, st := range stages {
+		if st == "decoding_b64_json" {
+			foundStage = true
+			break
+		}
+	}
+	if !foundStage {
+		t.Fatalf("expected decoding_b64_json progress stage, got %v", stages)
+	}
+
+	// 2. Unsafe SVG data URL must still be rejected by downstream SVG validation
+	mode.Store("unsafe_svg_data_url")
+	_, err = svc.CallImageGenerationAPI(
+		context.Background(), "https://api.example.com", "sk-test", "/v1/images/generations",
+		req, nil, "", false, 2, false, nil, ExecutionHooks{
+			PersistGallery: func(_ context.Context, p PersistGalleryParams) (*GalleryEntry, error) {
+				t.Fatalf("unsafe SVG must not be persisted")
+				return nil, nil
+			},
+		},
+	)
+	if err == nil {
+		t.Fatal("expected unsafe SVG data URL to be rejected")
+	}
+
+	// 3. HTTP 302 redirect to data: URL must be rejected by ValidateImageURL
+	mode.Store("redirect_to_data_url")
+	_, err = svc.CallImageGenerationAPI(
+		context.Background(), "https://api.example.com", "sk-test", "/v1/images/generations",
+		req, nil, "", false, 2, false, nil, ExecutionHooks{
+			PersistGallery: func(_ context.Context, p PersistGalleryParams) (*GalleryEntry, error) {
+				t.Fatalf("redirect to data URL must not be persisted")
+				return nil, nil
+			},
+		},
+	)
+	if err == nil || !strings.Contains(err.Error(), "Only HTTPS URLs are allowed for image URLs") {
+		t.Fatalf("expected HTTPS URL error for 302 to data URL, got %v", err)
+	}
+
+	// 4. Plain http:// image URL must remain rejected
+	mode.Store("http_url")
+	_, err = svc.CallImageGenerationAPI(
+		context.Background(), "https://api.example.com", "sk-test", "/v1/images/generations",
+		req, nil, "", false, 2, false, nil, ExecutionHooks{
+			PersistGallery: func(_ context.Context, p PersistGalleryParams) (*GalleryEntry, error) {
+				t.Fatalf("http URL must not be persisted")
+				return nil, nil
+			},
+		},
+	)
+	if err == nil || !strings.Contains(err.Error(), "Only HTTPS URLs are allowed for image URLs") {
+		t.Fatalf("expected HTTPS URL error for http URL, got %v", err)
+	}
+}

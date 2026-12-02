@@ -1,6 +1,8 @@
 package upstream
 
 import (
+	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"strings"
@@ -122,5 +124,97 @@ func TestImageDiagnosticsAndRenderHelpers(t *testing.T) {
 	tplURL, err := RenderURLTemplate("/tasks/{{task_id}}/status", "task/123")
 	if err != nil || tplURL != "/tasks/task%2F123/status" {
 		t.Fatalf("RenderURLTemplate got (%q, %v)", tplURL, err)
+	}
+}
+
+func TestExtractImageBytesDataURL(t *testing.T) {
+	const pngB64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
+	pngBytes, err := base64.StdEncoding.DecodeString(pngB64)
+	if err != nil {
+		t.Fatalf("decode fixture: %v", err)
+	}
+	svgBytes := []byte(`<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="red"/></svg>`)
+	svgB64 := base64.StdEncoding.EncodeToString(svgBytes)
+
+	// 1. Standard data:image/png;base64,... in url field
+	item := map[string]any{"url": "data:image/png;base64," + pngB64}
+	got, err := ExtractImageBytes(context.Background(), nil, nil, item, "preview", 1024*1024)
+	if err != nil || !bytes.Equal(got, pngBytes) {
+		t.Fatalf("png data url failed: err=%v len=%d", err, len(got))
+	}
+	if _, exists := item["url"]; exists {
+		t.Fatal("expected url key to be deleted after decoding data URL")
+	}
+
+	// 2. Case-insensitive header, charset parameter, and wrapped whitespace
+	wrapped := "  DATA:IMAGE/PNG;charset=utf-8;base64," + pngB64[:20] + "\r\n " + pngB64[20:] + "  "
+	item = map[string]any{"url": wrapped}
+	got, err = ExtractImageBytes(context.Background(), nil, nil, item, "preview", 1024*1024)
+	if err != nil || !bytes.Equal(got, pngBytes) {
+		t.Fatalf("wrapped data url failed: err=%v len=%d", err, len(got))
+	}
+	if _, exists := item["url"]; exists {
+		t.Fatal("expected url key to be deleted for wrapped data URL")
+	}
+
+	// 3. SVG data URL
+	item = map[string]any{"url": "data:image/svg+xml;base64," + svgB64}
+	got, err = ExtractImageBytes(context.Background(), nil, nil, item, "preview", 1024*1024)
+	if err != nil || !bytes.Equal(got, svgBytes) {
+		t.Fatalf("svg data url failed: err=%v len=%d", err, len(got))
+	}
+
+	// 4. b64_json field accidentally carrying data:image/...;base64, prefix
+	item = map[string]any{"b64_json": "data:image/png;base64," + pngB64}
+	got, err = ExtractImageBytes(context.Background(), nil, nil, item, "preview", 1024*1024)
+	if err != nil || !bytes.Equal(got, pngBytes) {
+		t.Fatalf("b64_json with data url prefix failed: err=%v len=%d", err, len(got))
+	}
+	if _, exists := item["b64_json"]; exists {
+		t.Fatal("expected b64_json key to be deleted after decoding")
+	}
+
+	// 5. Rejections
+	rejectCases := []struct {
+		name     string
+		url      string
+		maxBytes int64
+		wantSub  string
+	}{
+		{"non_image_media_type", "data:text/html;base64,PGh0bWw+PC9odG1sPg==", 1024, "only image/*"},
+		{"missing_base64_param", "data:image/png,raw", 1024, "only base64-encoded"},
+		{"missing_comma", "data:image/png;base64", 1024, "missing comma separator"},
+		{"empty_payload", "data:image/png;base64,", 1024, "empty base64 payload"},
+		{"invalid_base64", "data:image/png;base64,!!!invalid!!!", 1024, "Invalid base64 image data"},
+		{"oversized_payload", "data:image/png;base64," + strings.Repeat("A", 100), 16, "Image too large"},
+	}
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			in := map[string]any{"url": tc.url}
+			_, err := ExtractImageBytes(context.Background(), nil, nil, in, "preview", tc.maxBytes)
+			if err == nil || !strings.Contains(err.Error(), tc.wantSub) {
+				t.Fatalf("want error containing %q, got %v", tc.wantSub, err)
+			}
+			if tc.name == "oversized_payload" && strings.Contains(err.Error(), "AAAAAAAA") {
+				t.Fatalf("error message leaked raw base64 payload: %s", err.Error())
+			}
+		})
+	}
+
+	// 6. GetImageTransferStage & hasInlineImageData
+	if stage, _ := GetImageTransferStage(map[string]any{"url": "data:image/png;base64," + pngB64}); stage != "decoding_b64_json" {
+		t.Fatalf("want decoding_b64_json stage for data URL, got %q", stage)
+	}
+	if stage, _ := GetImageTransferStage(map[string]any{"url": "https://cdn.example.com/a.png"}); stage != "downloading_image_url" {
+		t.Fatalf("want downloading_image_url stage for https URL, got %q", stage)
+	}
+	if !hasInlineImageData(map[string]any{"b64_json": pngB64}) {
+		t.Fatal("expected hasInlineImageData=true for b64_json")
+	}
+	if !hasInlineImageData(map[string]any{"url": "data:image/png;base64," + pngB64}) {
+		t.Fatal("expected hasInlineImageData=true for data URL")
+	}
+	if hasInlineImageData(map[string]any{"url": "https://cdn.example.com/a.png"}) {
+		t.Fatal("expected hasInlineImageData=false for https URL")
 	}
 }
