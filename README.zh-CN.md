@@ -52,6 +52,15 @@ GPT Image Panel 是一个用于图像生成、编辑与图库管理的 Web 界�
 
 ## 快速开始
 
+### 准备存储目录
+
+在 Linux 上使用 Docker 默认的 UID/GID 映射时，容器以 `1001:1001` 运行，需要能写入挂载的宿主机目录。使用下方任一 Docker 示例前，请在宿主机的项目目录中执行以下命令，准备应用专用的存储目录。
+
+```bash
+sudo mkdir -p images data/logs
+sudo chown -R 1001:1001 images data
+```
+
 ### Docker Compose
 
 ```bash
@@ -116,6 +125,7 @@ Caddy 自动 HTTPS 要求域名解析到本机且 `80`/`443` 端口可达。若�
 
 | 现象 | 原因与处理 |
 | --- | --- |
+| `mkdir images/thumbs: permission denied` | 容器无法写入挂载的宿主机目录。先[准备存储目录](#准备存储目录)，再重新启动容器。 |
 | `400 Bad Request: Host is not allowed` | `Host` 头与 `ALLOWED_HOSTS` / `PUBLIC_ORIGIN` 不匹配。修正拼写后执行 `docker-compose up -d --force-recreate`。 |
 | 明文 HTTP 下登录循环 | `ACCESS_COOKIE_SECURE=true` 会阻止 HTTP 存储 cookie。直接 HTTP 测试时设为 `false` 并覆盖 cookie 名。 |
 | 保存预设失败 | 使用绑定相同用途与来源的密钥引用，或在合适场景下启用明文密钥。 |

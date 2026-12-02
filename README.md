@@ -52,6 +52,15 @@ This project is only a control panel. It does not provide, proxy, resell, or mod
 
 ## Quick Start
 
+### Prepare storage directories
+
+When using Docker's default UID/GID mapping on Linux, the container needs write access to its bind-mounted storage as `1001:1001`. Before using either Docker example below, run these commands from the project directory on the host to prepare the app's dedicated storage directories.
+
+```bash
+sudo mkdir -p images data/logs
+sudo chown -R 1001:1001 images data
+```
+
 ### Docker Compose
 
 ```bash
@@ -116,6 +125,7 @@ Caddy automatic HTTPS needs the hostname to resolve to this server and ports `80
 
 | Symptom | Cause and fix |
 | --- | --- |
+| `mkdir images/thumbs: permission denied` | The container cannot write to the host bind mounts. [Prepare the storage directories](#prepare-storage-directories), then start the container again. |
 | `400 Bad Request: Host is not allowed` | `Host` header doesn't match `ALLOWED_HOSTS` / `PUBLIC_ORIGIN`. Fix the typo, then `docker-compose up -d --force-recreate`. |
 | Login loop over plain HTTP | `ACCESS_COOKIE_SECURE=true` blocks cookies on HTTP. Set it to `false` (with the cookie name override) for direct HTTP testing. |
 | Saving a preset fails | Use a secret reference bound to the same purpose and origin, or enable plaintext secrets where appropriate. |
