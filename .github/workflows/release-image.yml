@@ -138,6 +138,7 @@ jobs:
           echo "Published $IMAGE:$TAG ($platforms)" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Promote to latest
+        if: ${{ !contains(needs.build.outputs.tag, '-') }}
         run: |
           docker buildx imagetools create --tag "$IMAGE:latest" "$IMAGE:$TAG"
           docker buildx imagetools inspect "$IMAGE:latest"

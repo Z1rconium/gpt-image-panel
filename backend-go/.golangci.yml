@@ -1,0 +1,114 @@
+run:
+  timeout: 5m
+
+linters:
+  enable:
+    - depguard
+    - gofmt
+    - govet
+
+linters-settings:
+  depguard:
+    rules:
+      config-layer:
+        files:
+          - "**/internal/config/*.go"
+          - "**/internal/config/**/*.go"
+          - "!**/*_test.go"
+        deny:
+          - pkg: "github.com/Z1rconium/gpt-image-panel/backend-go/internal/core"
+            desc: "config layer must not depend on core"
+          - pkg: "github.com/Z1rconium/gpt-image-panel/backend-go/internal/schemas"
+            desc: "config layer must not depend on schemas"
+          - pkg: "github.com/Z1rconium/gpt-image-panel/backend-go/internal/runtime"
+            desc: "config layer must not depend on runtime"
+          - pkg: "github.com/Z1rconium/gpt-image-panel/backend-go/internal/store"
+            desc: "config layer must not depend on store"
+          - pkg: "github.com/Z1rconium/gpt-image-panel/backend-go/internal/integrations"
+            desc: "config layer must not depend on integrations"
+          - pkg: "github.com/Z1rconium/gpt-image-panel/backend-go/internal/services"
+            desc: "config layer must not depend on services"
+          - pkg: "github.com/Z1rconium/gpt-image-panel/backend-go/internal/api"
+            desc: "config layer must not depend on api"
+      core-layer:
+        files:
+          - "**/internal/core/*.go"
+          - "**/internal/core/**/*.go"
+          - "!**/*_test.go"
+        deny:
+          - pkg: "github.com/Z1rconium/gpt-image-panel/backend-go/internal/schemas"
+            desc: "core layer must not depend on schemas"
+          - pkg: "github.com/Z1rconium/gpt-image-panel/backend-go/internal/runtime"
+            desc: "core layer must not depend on runtime"
+          - pkg: "github.com/Z1rconium/gpt-image-panel/backend-go/internal/store"
+            desc: "core layer must not depend on store"
+          - pkg: "github.com/Z1rconium/gpt-image-panel/backend-go/internal/integrations"
+            desc: "core layer must not depend on integrations"
+          - pkg: "github.com/Z1rconium/gpt-image-panel/backend-go/internal/services"
+            desc: "core layer must not depend on services"
+          - pkg: "github.com/Z1rconium/gpt-image-panel/backend-go/internal/api"
+            desc: "core layer must not depend on api"
+      schemas-layer:
+        files:
+          - "**/internal/schemas/*.go"
+          - "**/internal/schemas/**/*.go"
+          - "!**/*_test.go"
+        deny:
+          - pkg: "github.com/Z1rconium/gpt-image-panel/backend-go/internal/runtime"
+            desc: "schemas layer must not depend on runtime"
+          - pkg: "github.com/Z1rconium/gpt-image-panel/backend-go/internal/store"
+            desc: "schemas layer must not depend on store"
+          - pkg: "github.com/Z1rconium/gpt-image-panel/backend-go/internal/integrations"
+            desc: "schemas layer must not depend on integrations"
+          - pkg: "github.com/Z1rconium/gpt-image-panel/backend-go/internal/services"
+            desc: "schemas layer must not depend on services"
+          - pkg: "github.com/Z1rconium/gpt-image-panel/backend-go/internal/api"
+            desc: "schemas layer must not depend on api"
+      runtime-layer:
+        files:
+          - "**/internal/runtime/*.go"
+          - "**/internal/runtime/**/*.go"
+          - "!**/*_test.go"
+        deny:
+          - pkg: "github.com/Z1rconium/gpt-image-panel/backend-go/internal/schemas"
+            desc: "runtime layer must not depend on schemas"
+          - pkg: "github.com/Z1rconium/gpt-image-panel/backend-go/internal/store"
+            desc: "runtime layer must not depend on store"
+          - pkg: "github.com/Z1rconium/gpt-image-panel/backend-go/internal/integrations"
+            desc: "runtime layer must not depend on integrations"
+          - pkg: "github.com/Z1rconium/gpt-image-panel/backend-go/internal/services"
+            desc: "runtime layer must not depend on services"
+          - pkg: "github.com/Z1rconium/gpt-image-panel/backend-go/internal/api"
+            desc: "runtime layer must not depend on api"
+      store-layer:
+        files:
+          - "**/internal/store/*.go"
+          - "**/internal/store/**/*.go"
+          - "!**/*_test.go"
+        deny:
+          - pkg: "github.com/Z1rconium/gpt-image-panel/backend-go/internal/integrations"
+            desc: "store layer must not depend on integrations"
+          - pkg: "github.com/Z1rconium/gpt-image-panel/backend-go/internal/services"
+            desc: "store layer must not depend on services"
+          - pkg: "github.com/Z1rconium/gpt-image-panel/backend-go/internal/api"
+            desc: "store layer must not depend on api"
+      integrations-layer:
+        files:
+          - "**/internal/integrations/*.go"
+          - "**/internal/integrations/**/*.go"
+          - "!**/*_test.go"
+        deny:
+          - pkg: "github.com/Z1rconium/gpt-image-panel/backend-go/internal/store"
+            desc: "integrations layer must not depend on store"
+          - pkg: "github.com/Z1rconium/gpt-image-panel/backend-go/internal/services"
+            desc: "integrations layer must not depend on services"
+          - pkg: "github.com/Z1rconium/gpt-image-panel/backend-go/internal/api"
+            desc: "integrations layer must not depend on api"
+      services-layer:
+        files:
+          - "**/internal/services/*.go"
+          - "**/internal/services/**/*.go"
+          - "!**/*_test.go"
+        deny:
+          - pkg: "github.com/Z1rconium/gpt-image-panel/backend-go/internal/api"
+            desc: "services layer must not depend on api"

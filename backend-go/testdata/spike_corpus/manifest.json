@@ -1,0 +1,152 @@
+{
+  "cases": [
+    {
+      "expect_ok": true,
+      "file": "exif_1.jpg",
+      "name": "exif_1",
+      "ref_has_alpha": false,
+      "ref_height": 320,
+      "ref_thumb": "ref_thumbs/exif_1.webp",
+      "ref_width": 512
+    },
+    {
+      "expect_ok": true,
+      "file": "exif_2.jpg",
+      "name": "exif_2",
+      "ref_has_alpha": false,
+      "ref_height": 320,
+      "ref_thumb": "ref_thumbs/exif_2.webp",
+      "ref_width": 512
+    },
+    {
+      "expect_ok": true,
+      "file": "exif_3.jpg",
+      "name": "exif_3",
+      "ref_has_alpha": false,
+      "ref_height": 320,
+      "ref_thumb": "ref_thumbs/exif_3.webp",
+      "ref_width": 512
+    },
+    {
+      "expect_ok": true,
+      "file": "exif_4.jpg",
+      "name": "exif_4",
+      "ref_has_alpha": false,
+      "ref_height": 320,
+      "ref_thumb": "ref_thumbs/exif_4.webp",
+      "ref_width": 512
+    },
+    {
+      "expect_ok": true,
+      "file": "exif_5.jpg",
+      "name": "exif_5",
+      "ref_has_alpha": false,
+      "ref_height": 512,
+      "ref_thumb": "ref_thumbs/exif_5.webp",
+      "ref_width": 320
+    },
+    {
+      "expect_ok": true,
+      "file": "exif_6.jpg",
+      "name": "exif_6",
+      "ref_has_alpha": false,
+      "ref_height": 512,
+      "ref_thumb": "ref_thumbs/exif_6.webp",
+      "ref_width": 320
+    },
+    {
+      "expect_ok": true,
+      "file": "exif_7.jpg",
+      "name": "exif_7",
+      "ref_has_alpha": false,
+      "ref_height": 512,
+      "ref_thumb": "ref_thumbs/exif_7.webp",
+      "ref_width": 320
+    },
+    {
+      "expect_ok": true,
+      "file": "exif_8.jpg",
+      "name": "exif_8",
+      "ref_has_alpha": false,
+      "ref_height": 512,
+      "ref_thumb": "ref_thumbs/exif_8.webp",
+      "ref_width": 320
+    },
+    {
+      "expect_ok": true,
+      "file": "cmyk.jpg",
+      "name": "cmyk_jpeg",
+      "ref_has_alpha": false,
+      "ref_height": 384,
+      "ref_thumb": "ref_thumbs/cmyk_jpeg.webp",
+      "ref_width": 512
+    },
+    {
+      "expect_ok": true,
+      "file": "gray16.png",
+      "name": "png_16bit",
+      "ref_has_alpha": false,
+      "ref_height": 384,
+      "ref_thumb": "ref_thumbs/png_16bit.webp",
+      "ref_width": 512
+    },
+    {
+      "expect_ok": true,
+      "file": "palette_trns.png",
+      "name": "palette_trns_png",
+      "ref_has_alpha": false,
+      "ref_height": 384,
+      "ref_thumb": "ref_thumbs/palette_trns_png.webp",
+      "ref_width": 512
+    },
+    {
+      "expect_ok": true,
+      "file": "anim.gif",
+      "name": "animated_gif",
+      "ref_has_alpha": false,
+      "ref_height": 240,
+      "ref_thumb": "ref_thumbs/animated_gif.webp",
+      "ref_width": 320
+    },
+    {
+      "expect_ok": true,
+      "file": "anim.webp",
+      "name": "animated_webp",
+      "ref_has_alpha": false,
+      "ref_height": 240,
+      "ref_thumb": "ref_thumbs/animated_webp.webp",
+      "ref_width": 320
+    },
+    {
+      "expect_ok": true,
+      "file": "icc.jpg",
+      "name": "icc_jpeg",
+      "ref_has_alpha": false,
+      "ref_height": 384,
+      "ref_thumb": "ref_thumbs/icc_jpeg.webp",
+      "ref_width": 512
+    },
+    {
+      "expect_ok": false,
+      "file": "bomb_700x700.png",
+      "max_pixels_override": 100000,
+      "name": "decompression_bomb"
+    },
+    {
+      "expect_ok": false,
+      "file": "corrupt.png",
+      "name": "corrupt_png"
+    }
+  ],
+  "paste_back": {
+    "mask": "paste_back/mask.png",
+    "metadata": {
+      "paste_back": "applied",
+      "paste_back_scale": 1.0
+    },
+    "primary": "paste_back/primary.png",
+    "ref_output": "paste_back/ref_output.png",
+    "result": "paste_back/result.png",
+    "status": "applied"
+  }
+}

@@ -13,26 +13,49 @@ permissions:
   contents: read
 
 jobs:
-  backend:
-    name: Backend tests and dependency audit
+  backend-go:
+    name: Go tests, vet, and black-box contract suite
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
-      # Same minor version as the Dockerfile runtime image.
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache-dependency-path: backend-go/go.sum
+      - name: Install system dependencies (libvips, rsvg, dejavu)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libvips-dev pkg-config librsvg2-2 fonts-dejavu-core
+      - name: Go vet (-tags sqlite_fts5, testhooks, embed_frontend)
+        run: |
+          cd backend-go
+          go vet -tags sqlite_fts5 ./...
+          go vet -tags "sqlite_fts5 testhooks" ./...
+          go vet -tags "sqlite_fts5 embed_frontend" ./...
+      - name: Go test suite (-race, FTS5 & testhooks)
+        run: |
+          cd backend-go
+          go test -race -tags sqlite_fts5 ./...
+          go test -race -tags "sqlite_fts5 testhooks" ./...
+      - name: Build Go binaries (prod PGO, testhooks PGO, healthcheck shim)
+        run: |
+          cd backend-go
+          CGO_ENABLED=1 go build -tags sqlite_fts5 -pgo=auto -o bin/gpt-image-panel ./cmd/gpt-image-panel
+          CGO_ENABLED=1 go build -tags "sqlite_fts5 testhooks" -pgo=auto -o bin/gpt-image-panel-testhooks ./cmd/gpt-image-panel
+          CGO_ENABLED=0 go build -o bin/python ./cmd/python-healthcheck-shim
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          python -m pip install -r backend/requirements-dev.txt
-      - name: Backend test suite
+          cache: pip
+          cache-dependency-path: backend/requirements-contract.txt
+      - name: Install black-box contract test dependencies
+        run: python -m pip install -r backend/requirements-contract.txt
+      - name: Black-box HTTP contract suite against standalone Go
+        env:
+          GO_BACKEND_BIN: ${{ github.workspace }}/backend-go/bin/gpt-image-panel-testhooks
+          GO_PYTHON_SHIM_BIN: ${{ github.workspace }}/backend-go/bin/python
         run: python -m pytest backend/tests -q
-      - name: Dependency consistency
-        run: python -m pip check
-      - name: Audit locked runtime dependencies
-        run: pipx run pip-audit --require-hashes -r requirements.lock
 
   frontend:
     name: Frontend check, unit tests, build
@@ -49,6 +72,11 @@ jobs:
       - run: npm --prefix frontend run check
       - run: npm --prefix frontend run test:unit
       - run: npm --prefix frontend run build
+      - name: Precompress static assets and verify index.html excluded
+        run: |
+          npm --prefix frontend run precompress
+          test ! -e frontend/build/index.html.br
+          test ! -e frontend/build/index.html.gz
       - run: npm --prefix frontend run check:bundle
       - run: npm --prefix frontend run check:worker-build
       # The npm audit endpoint is occasionally unreachable from runners
@@ -89,14 +117,24 @@ jobs:
           cache-dependency-path: frontend/package-lock.json
       - run: npm --prefix frontend ci
       # edit-mask.spec.ts shells out to backend/tests/support/browser_mask_coverage.py
-      # (real backend admission), so the browser job needs the backend deps too.
+      # (real Go backend admission), so build the Go testhooks binary + contract deps.
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.24"
+          cache-dependency-path: backend-go/go.sum
+      - name: Install Go runtime image dependencies and build Go backend
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends libvips-dev pkg-config librsvg2-2 fonts-dejavu-core
+          cd backend-go
+          CGO_ENABLED=1 go build -tags "sqlite_fts5 testhooks" -o bin/gpt-image-panel-testhooks ./cmd/gpt-image-panel
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
           cache: pip
-          cache-dependency-path: backend/requirements-dev.txt
-      - name: Install backend dependencies
-        run: python -m pip install -r backend/requirements-dev.txt
+          cache-dependency-path: backend/requirements-contract.txt
+      - name: Install black-box contract probe dependencies
+        run: python -m pip install -r backend/requirements-contract.txt
       # The runner image already ships every Chromium system dependency, so
       # `--with-deps` would only re-run apt against the Ubuntu mirrors. A DNS
       # outage there (Temporary failure resolving 'azure.archive.ubuntu.com')
@@ -116,4 +154,13 @@ jobs:
       - name: Run Playwright shard (${{ matrix.shard }})
         env:
           PYTHON_EXECUTABLE: python
+          GO_BACKEND_BIN: ${{ github.workspace }}/backend-go/bin/gpt-image-panel-testhooks
         run: npm --prefix frontend run test:e2e -- ${{ matrix.specs }}
+      - name: Build frontend and run L7 live-backend Playwright E2E
+        if: matrix.shard == 'core'
+        env:
+          GO_BACKEND_BIN: ${{ github.workspace }}/backend-go/bin/gpt-image-panel-testhooks
+        run: |
+          npm --prefix frontend run build
+          npm --prefix frontend run precompress
+          npm --prefix frontend run test:e2e:live

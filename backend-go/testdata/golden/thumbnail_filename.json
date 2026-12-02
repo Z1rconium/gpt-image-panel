@@ -1,0 +1,52 @@
+{
+  "cases": [
+    {
+      "filename": "abc123.png",
+      "thumbnail_filename": "abc123-1c694a724370.webp"
+    },
+    {
+      "filename": "photo-2026.jpeg",
+      "thumbnail_filename": "photo-2026-e53843e586a7.webp"
+    },
+    {
+      "filename": "vector.svg",
+      "thumbnail_filename": "vector-204bf141a428.webp"
+    },
+    {
+      "filename": "中文图片 name with spaces.webp",
+      "thumbnail_filename": "中文图片_name_with_spaces-a86d86c1d548.webp"
+    },
+    {
+      "filename": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.png",
+      "thumbnail_filename": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa-d85b86216c85.webp"
+    },
+    {
+      "filename": "...hidden...png",
+      "thumbnail_filename": "hidden-732879964f8a.webp"
+    },
+    {
+      "filename": "../escape.png",
+      "thumbnail_filename": null
+    },
+    {
+      "filename": "dir/file.png",
+      "thumbnail_filename": null
+    },
+    {
+      "filename": "bad\\file.png",
+      "thumbnail_filename": null
+    },
+    {
+      "filename": "null\u0000byte.png",
+      "thumbnail_filename": null
+    },
+    {
+      "filename": "not_image.txt",
+      "thumbnail_filename": null
+    },
+    {
+      "filename": "",
+      "thumbnail_filename": null
+    }
+  ]
+}

@@ -1,0 +1,244 @@
+package imagejobs
+
+import (
+	"context"
+	"net/http"
+	"time"
+
+	domainerr "github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/errors"
+	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/schemas/generation"
+	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/services/ssefeed"
+	ijstore "github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/imagejobs"
+)
+
+const sseIdleCheckInterval = time.Second
+
+func setSSEHeaders(w http.ResponseWriter) {
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "private, no-store")
+	w.Header().Set("Connection", "keep-alive")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+}
+
+func writeSSEBytes(w http.ResponseWriter, conn *ssefeed.Connection, b []byte) error {
+	if _, err := w.Write(b); err != nil {
+		return err
+	}
+	if err := http.NewResponseController(w).Flush(); err != nil {
+		return err
+	}
+	conn.MarkSent()
+	return nil
+}
+
+// StreamGenerateJobs serves GET /api/generate/jobs/events until disconnect.
+func (s *Service) StreamGenerateJobs(ctx context.Context, clientIP string, w http.ResponseWriter) error {
+	conn, err := ssefeed.OpenConnection(ctx, s.sseLimiter, clientIP)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		conn.Close(cleanCtx)
+	}()
+
+	_, listFeed := s.ensureSSEFeeds()
+	subCh, unsub := listFeed.Subscribe(ctx, "all")
+	defer unsub()
+
+	initialJobs, err := s.ReconcileActiveJobs(ctx)
+	if err != nil {
+		return err
+	}
+
+	setSSEHeaders(w)
+	lastPayload := jsonPayloadKey(initialJobs)
+	frame, err := ssefeed.SerializeSSEEvent("jobs", initialJobs, nil)
+	if err != nil {
+		return err
+	}
+	if err := writeSSEBytes(w, conn, frame); err != nil {
+		return nil
+	}
+
+	for {
+		waitDur := conn.WaitTimeout(sseIdleCheckInterval)
+		timer := time.NewTimer(waitDur)
+		var ev ssefeed.Event
+		got := false
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil
+		case ev = <-subCh:
+			timer.Stop()
+			got = true
+		case <-timer.C:
+		}
+
+		if got {
+			if ev.Missing {
+				continue
+			}
+			switch ev.Event {
+			case "job":
+				if job, ok := ev.Data.(generation.GenerateJobStatus); ok {
+					b, serr := ssefeed.SerializeSSEEvent("job", job, nil)
+					if serr != nil {
+						return serr
+					}
+					if err := writeSSEBytes(w, conn, b); err != nil {
+						return nil
+					}
+				}
+			case "jobs":
+				jobs, _ := ev.Data.([]generation.GenerateJobStatus)
+				if jobs == nil {
+					jobs = []generation.GenerateJobStatus{}
+				}
+				key := jsonPayloadKey(jobs)
+				if key == lastPayload {
+					continue
+				}
+				lastPayload = key
+				b, serr := ssefeed.SerializeSSEEvent("jobs", jobs, nil)
+				if serr != nil {
+					return serr
+				}
+				if err := writeSSEBytes(w, conn, b); err != nil {
+					return nil
+				}
+			}
+			continue
+		}
+
+		switch conn.Heartbeat(ctx) {
+		case "stop":
+			return nil
+		case "keepalive":
+			if err := writeSSEBytes(w, conn, []byte(ssefeed.KeepAliveFrame)); err != nil {
+				return nil
+			}
+		}
+	}
+}
+
+// StreamGenerateJob serves GET /api/generate/{job_id}/events until terminal state or disconnect.
+func (s *Service) StreamGenerateJob(ctx context.Context, jobID, clientIP string, w http.ResponseWriter) error {
+	initial, err := s.ResolveGenerateJobView(ctx, jobID)
+	if err != nil {
+		return err
+	}
+	if initial == nil {
+		return &domainerr.DomainError{Status: http.StatusNotFound, Detail: "Generation job not found"}
+	}
+
+	conn, err := ssefeed.OpenConnection(ctx, s.sseLimiter, clientIP)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		cleanCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		conn.Close(cleanCtx)
+	}()
+
+	jobFeed, _ := s.ensureSSEFeeds()
+	subCh, unsub := jobFeed.Subscribe(ctx, jobID)
+	defer unsub()
+
+	current, err := s.ResolveGenerateJobView(ctx, jobID)
+	if err != nil {
+		return err
+	}
+	if current == nil {
+		return &domainerr.DomainError{Status: http.StatusNotFound, Detail: "Generation job not found"}
+	}
+
+	setSSEHeaders(w)
+	lastPayload := jsonPayloadKey(current)
+	frame, err := ssefeed.SerializeSSEEvent("job", current, nil)
+	if err != nil {
+		return err
+	}
+	if err := writeSSEBytes(w, conn, frame); err != nil {
+		return nil
+	}
+	if !ijstore.ActiveStatuses[current.Status] {
+		return nil
+	}
+
+	for _, cached := range s.GetCachedPreviews(jobID) {
+		pFrame, perr := ssefeed.SerializeSSEEvent("preview", cached, nil)
+		if perr == nil {
+			if err := writeSSEBytes(w, conn, pFrame); err != nil {
+				return nil
+			}
+		}
+	}
+
+	for {
+		waitDur := conn.WaitTimeout(sseIdleCheckInterval)
+		timer := time.NewTimer(waitDur)
+		var ev ssefeed.Event
+		got := false
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return nil
+		case ev = <-subCh:
+			timer.Stop()
+			got = true
+		case <-timer.C:
+		}
+
+		if got {
+			if ev.Missing {
+				return nil
+			}
+			switch ev.Event {
+			case "preview":
+				if pf, ok := ev.Data.(PreviewFrame); ok {
+					b, perr := ssefeed.SerializeSSEEvent("preview", pf, nil)
+					if perr == nil {
+						if err := writeSSEBytes(w, conn, b); err != nil {
+							return nil
+						}
+					}
+				}
+			case "job":
+				job, ok := ev.Data.(generation.GenerateJobStatus)
+				if !ok {
+					continue
+				}
+				key := jsonPayloadKey(job)
+				if key == lastPayload {
+					continue
+				}
+				lastPayload = key
+				b, jerr := ssefeed.SerializeSSEEvent("job", job, nil)
+				if jerr != nil {
+					return jerr
+				}
+				if err := writeSSEBytes(w, conn, b); err != nil {
+					return nil
+				}
+				if !ijstore.ActiveStatuses[job.Status] {
+					return nil
+				}
+			}
+			continue
+		}
+
+		switch conn.Heartbeat(ctx) {
+		case "stop":
+			return nil
+		case "keepalive":
+			if err := writeSSEBytes(w, conn, []byte(ssefeed.KeepAliveFrame)); err != nil {
+				return nil
+			}
+		}
+	}
+}

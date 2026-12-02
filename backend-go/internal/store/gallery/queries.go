@@ -1,0 +1,1222 @@
+package gallery
+
+import (
+	"context"
+	"database/sql"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/config"
+	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/media"
+	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/utils"
+	galleryschema "github.com/Z1rconium/gpt-image-panel/backend-go/internal/schemas/gallery"
+	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/db"
+)
+
+const (
+	galleryColumnsSQL = `id, prompt, size, filename, thumbnail_filename, created_at, completed_at,
+		image_width, image_height, sent_prompt, revised_prompt, reported_size, reported_quality,
+		upstream_duration_ms, chroma_status, diagnostics, model, quality, output_format,
+		output_compression, complexity, frame_count, frame_duration_ms, markup_applied,
+		background, response_format, n, api_path, api_preset_name, duration, favorite,
+		bytes, sha256, sort_seq, mask_coverage, paste_back, paste_back_scale, safety_identifier`
+
+	galleryCountCacheSeconds          = 2 * time.Second
+	galleryCountCacheMaxSize          = 512
+	galleryPageAnchorIntervalPages    = 100
+	galleryPageAnchorSmallOffsetLimit = 10000
+	galleryPageAnchorMaxPerQuery      = 256
+)
+
+var (
+	// ErrInvalidCursorDirection indicates direction is neither "next" nor "prev".
+	ErrInvalidCursorDirection = errors.New("Invalid gallery cursor direction")
+	// ErrCursorRequired indicates empty cursor string.
+	ErrCursorRequired = errors.New("Gallery cursor is required")
+	// ErrInvalidCursor indicates malformed base64/JSON cursor.
+	ErrInvalidCursor = errors.New("Invalid gallery cursor")
+)
+
+// Store provides gallery read, pagination, path resolution, and collection queries.
+type Store struct {
+	db *db.DB
+
+	mu              sync.Mutex
+	countCache      map[string]cachedInt64
+	filterCacheVer  int64
+	filterCacheSet  bool
+	filterCacheOpts galleryschema.GalleryFilterOptions
+}
+
+type cachedInt64 struct {
+	expiresAt time.Time
+	value     int64
+}
+
+// NewStore creates a gallery Store.
+func NewStore(database *db.DB) *Store {
+	return &Store{
+		db:         database,
+		countCache: make(map[string]cachedInt64),
+	}
+}
+
+type galleryRow struct {
+	entry   galleryschema.GalleryEntry
+	sortSeq int64
+}
+
+func scanGalleryRow(scanner interface{ Scan(...any) error }) (galleryRow, error) {
+	var r galleryRow
+	var thumbFilename sql.NullString
+	var completedAt sql.NullString
+	var imageWidth, imageHeight sql.NullInt64
+	var sentPrompt, revisedPrompt, reportedSize, reportedQuality sql.NullString
+	var upstreamDurationMs sql.NullInt64
+	var chromaStatus, diagnosticsJSON sql.NullString
+	var model, quality, outputFormat sql.NullString
+	var outputCompression sql.NullInt64
+	var complexity sql.NullString
+	var frameCount, frameDurationMs, markupApplied sql.NullInt64
+	var background, responseFormat, nVal sql.NullString
+	var apiPath, apiPresetName, duration sql.NullString
+	var favorite sql.NullInt64
+	var bytesVal sql.NullInt64
+	var sha256Val sql.NullString
+	var sortSeq sql.NullInt64
+	var maskCoverage sql.NullFloat64
+	var pasteBack sql.NullString
+	var pasteBackScale sql.NullFloat64
+	var safetyIdentifier sql.NullString
+
+	err := scanner.Scan(
+		&r.entry.ID,
+		&r.entry.Prompt,
+		&r.entry.Size,
+		&r.entry.Filename,
+		&thumbFilename,
+		&r.entry.CreatedAt,
+		&completedAt,
+		&imageWidth,
+		&imageHeight,
+		&sentPrompt,
+		&revisedPrompt,
+		&reportedSize,
+		&reportedQuality,
+		&upstreamDurationMs,
+		&chromaStatus,
+		&diagnosticsJSON,
+		&model,
+		&quality,
+		&outputFormat,
+		&outputCompression,
+		&complexity,
+		&frameCount,
+		&frameDurationMs,
+		&markupApplied,
+		&background,
+		&responseFormat,
+		&nVal,
+		&apiPath,
+		&apiPresetName,
+		&duration,
+		&favorite,
+		&bytesVal,
+		&sha256Val,
+		&sortSeq,
+		&maskCoverage,
+		&pasteBack,
+		&pasteBackScale,
+		&safetyIdentifier,
+	)
+	if err != nil {
+		return galleryRow{}, err
+	}
+
+	r.sortSeq = sortSeq.Int64
+	r.entry.ThumbnailFilename = nullStrPtr(thumbFilename)
+	r.entry.CompletedAt = nullStrPtr(completedAt)
+	r.entry.ImageWidth = nullIntPtr(imageWidth)
+	r.entry.ImageHeight = nullIntPtr(imageHeight)
+	r.entry.SentPrompt = nullStrPtr(sentPrompt)
+	r.entry.RevisedPrompt = nullStrPtr(revisedPrompt)
+	r.entry.ReportedSize = nullStrPtr(reportedSize)
+	r.entry.ReportedQuality = nullStrPtr(reportedQuality)
+	r.entry.UpstreamDurationMs = nullIntPtr(upstreamDurationMs)
+	r.entry.ChromaStatus = nullStrPtr(chromaStatus)
+	r.entry.Diagnostics = normalizeDiagnostics(diagnosticsJSON)
+	r.entry.Model = nullStrPtr(model)
+	r.entry.Quality = nullStrPtr(quality)
+	r.entry.OutputFormat = nullStrPtr(outputFormat)
+	r.entry.OutputCompression = nullIntPtr(outputCompression)
+	r.entry.Complexity = nullStrPtr(complexity)
+	r.entry.FrameCount = nullIntPtr(frameCount)
+	r.entry.FrameDurationMs = nullIntPtr(frameDurationMs)
+	if markupApplied.Valid {
+		b := markupApplied.Int64 != 0
+		r.entry.MarkupApplied = &b
+	}
+	r.entry.Background = nullStrPtr(background)
+	r.entry.ResponseFormat = nullStrPtr(responseFormat)
+	if nVal.Valid {
+		if parsed, err := strconv.Atoi(nVal.String); err == nil {
+			r.entry.N = &parsed
+		}
+	}
+	r.entry.APIPath = nullStrPtr(apiPath)
+	r.entry.APIPresetName = nullStrPtr(apiPresetName)
+	r.entry.Duration = nullStrPtr(duration)
+	r.entry.Favorite = favorite.Int64 != 0
+	if bytesVal.Valid {
+		v := bytesVal.Int64
+		r.entry.Bytes = &v
+	}
+	if maskCoverage.Valid {
+		v := maskCoverage.Float64
+		r.entry.MaskCoverage = &v
+	}
+	r.entry.PasteBack = nullStrPtr(pasteBack)
+	if pasteBackScale.Valid {
+		v := pasteBackScale.Float64
+		r.entry.PasteBackScale = &v
+	}
+	r.entry.SafetyIdentifier = nullStrPtr(safetyIdentifier)
+	return r, nil
+}
+
+func nullStrPtr(v sql.NullString) *string {
+	if !v.Valid {
+		return nil
+	}
+	s := v.String
+	return &s
+}
+
+func nullIntPtr(v sql.NullInt64) *int {
+	if !v.Valid {
+		return nil
+	}
+	i := int(v.Int64)
+	return &i
+}
+
+func normalizeDiagnostics(raw sql.NullString) []string {
+	if !raw.Valid || raw.String == "" {
+		return []string{}
+	}
+	var parsed []any
+	if err := json.Unmarshal([]byte(raw.String), &parsed); err != nil {
+		return []string{}
+	}
+	out := make([]string, 0, min(16, len(parsed)))
+	for _, item := range parsed {
+		if s, ok := item.(string); ok && s != "" {
+			out = append(out, s)
+			if len(out) >= 16 {
+				break
+			}
+		}
+	}
+	return out
+}
+
+func isRegularFile(path string) bool {
+	if path == "" {
+		return false
+	}
+	info, err := os.Stat(path)
+	return err == nil && info.Mode().IsRegular()
+}
+
+func hydrateEntry(cfg *config.Config, entry *galleryschema.GalleryEntry, thumbStatusMap map[string]string, now time.Time) {
+	if entry.ThumbnailFilename != nil {
+		if _, ok := media.SafeThumbnailPath(cfg.ThumbnailsDir, *entry.ThumbnailFilename); !ok {
+			entry.ThumbnailFilename = nil
+		}
+	}
+
+	thumbName := ""
+	if entry.ThumbnailFilename != nil {
+		thumbName = strings.TrimSpace(*entry.ThumbnailFilename)
+	}
+	if thumbName == "" {
+		if derived, ok := media.ThumbnailFilenameForImage(entry.Filename); ok {
+			thumbName = derived
+		}
+	}
+
+	entry.ThumbnailStatus = "missing"
+	if thumbName != "" {
+		if thumbPath, ok := media.SafeThumbnailPath(cfg.ThumbnailsDir, thumbName); ok && isRegularFile(thumbPath) {
+			entry.ThumbnailStatus = "ready"
+		}
+	}
+	if entry.ThumbnailStatus == "missing" && entry.Filename != "" && thumbStatusMap != nil {
+		if status, ok := thumbStatusMap[entry.Filename]; ok && status != "" {
+			entry.ThumbnailStatus = status
+		}
+	}
+
+	if imgURL, ok := media.ImageURLForFilename(cfg, entry.Filename, now); ok {
+		entry.ImageURL = &imgURL
+	}
+	if thumbURL, ok := media.ThumbnailURLForFilename(cfg, entry.Filename, now); ok {
+		entry.ThumbnailURL = &thumbURL
+	}
+}
+
+// EncodeGalleryCursor encodes (sort_seq, id) as unpadded urlsafe base64 JSON matching Python encode_gallery_cursor.
+func EncodeGalleryCursor(sortSeq int64, imageID string) string {
+	payload, _ := json.Marshal(struct {
+		SortSeq int64  `json:"sort_seq"`
+		ID      string `json:"id"`
+	}{
+		SortSeq: sortSeq,
+		ID:      imageID,
+	})
+	return base64.RawURLEncoding.EncodeToString(payload)
+}
+
+// DecodeGalleryCursor decodes an encoded gallery pagination cursor.
+func DecodeGalleryCursor(cursor string) (int64, string, error) {
+	raw := strings.TrimSpace(cursor)
+	if raw == "" {
+		return 0, "", ErrCursorRequired
+	}
+	decoded, err := base64.RawURLEncoding.DecodeString(raw)
+	if err != nil {
+		// Also accept padded base64url just in case a caller pads it.
+		decoded, err = base64.URLEncoding.DecodeString(raw)
+		if err != nil {
+			return 0, "", ErrInvalidCursor
+		}
+	}
+	var payload struct {
+		SortSeq *int64  `json:"sort_seq"`
+		ID      *string `json:"id"`
+	}
+	if err := json.Unmarshal(decoded, &payload); err != nil || payload.SortSeq == nil || payload.ID == nil || *payload.ID == "" {
+		return 0, "", ErrInvalidCursor
+	}
+	return *payload.SortSeq, *payload.ID, nil
+}
+
+func combineWhere(whereSQL, clause string) string {
+	if whereSQL != "" {
+		return whereSQL + " AND " + clause
+	}
+	return " WHERE " + clause
+}
+
+func cacheKey(dbFile string, galleryVersion int64, queryKey string) string {
+	return fmt.Sprintf("%s|%d|%s", dbFile, galleryVersion, queryKey)
+}
+
+func (s *Store) getThumbnailStatusMapOnConn(ctx context.Context, conn *sql.Conn, rows []galleryRow) (map[string]string, error) {
+	filenames := make([]string, 0, len(rows))
+	for _, r := range rows {
+		if r.entry.Filename != "" {
+			filenames = append(filenames, r.entry.Filename)
+		}
+	}
+	if len(filenames) == 0 {
+		return nil, nil
+	}
+
+	nowStr := utils.UTCNow(time.Now().UTC())
+	out := make(map[string]string)
+	for _, chunk := range db.IterSQLiteInChunks(filenames, db.DefaultInClauseChunkSize) {
+		placeholders := strings.Repeat("?, ", len(chunk)-1) + "?"
+		args := make([]any, len(chunk))
+		for i, fn := range chunk {
+			args[i] = fn
+		}
+		qRows, err := conn.QueryContext(
+			ctx,
+			`SELECT filename, status, lease_expires_at FROM thumbnail_jobs WHERE filename IN (`+placeholders+`)`,
+			args...,
+		)
+		if err != nil {
+			return nil, err
+		}
+		for qRows.Next() {
+			var fn, status string
+			var leaseExpires sql.NullString
+			if err := qRows.Scan(&fn, &status, &leaseExpires); err != nil {
+				_ = qRows.Close()
+				return nil, err
+			}
+			if status == "queued" || (status == "running" && leaseExpires.String > nowStr) {
+				out[fn] = "queued"
+			}
+		}
+		if err := qRows.Err(); err != nil {
+			_ = qRows.Close()
+			return nil, err
+		}
+		_ = qRows.Close()
+	}
+	return out, nil
+}
+
+func (s *Store) getGalleryCountOnConn(
+	ctx context.Context,
+	conn *sql.Conn,
+	dbFile string,
+	galleryVersion int64,
+	whereSQL string,
+	params []any,
+	queryKey string,
+) (int, error) {
+	ck := cacheKey(dbFile, galleryVersion, queryKey)
+	now := time.Now()
+	s.mu.Lock()
+	if entry, ok := s.countCache[ck]; ok && now.Before(entry.expiresAt) {
+		s.mu.Unlock()
+		return int(entry.value), nil
+	}
+	s.mu.Unlock()
+
+	var total int64
+	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM gallery_entries`+whereSQL, params...).Scan(&total); err != nil {
+		return 0, err
+	}
+
+	s.mu.Lock()
+	if len(s.countCache) >= galleryCountCacheMaxSize {
+		clear(s.countCache)
+	}
+	s.countCache[ck] = cachedInt64{expiresAt: now.Add(galleryCountCacheSeconds), value: total}
+	s.mu.Unlock()
+	return int(total), nil
+}
+
+func (s *Store) getGalleryTotalBytesOnConn(
+	ctx context.Context,
+	conn *sql.Conn,
+	whereSQL string,
+	params []any,
+) (int64, error) {
+	var totalBytes int64
+	err := conn.QueryRowContext(
+		ctx,
+		`SELECT COALESCE(SUM(bytes), 0) AS total_bytes
+		 FROM (
+		   SELECT filename, MAX(bytes) AS bytes
+		   FROM gallery_entries
+		   `+whereSQL+`
+		   GROUP BY filename
+		 )
+		 WHERE bytes IS NOT NULL`,
+		params...,
+	).Scan(&totalBytes)
+	if err != nil {
+		return 0, err
+	}
+	return totalBytes, nil
+}
+
+func (s *Store) getFilterOptionsOnConn(
+	ctx context.Context,
+	conn *sql.Conn,
+	galleryVersion int64,
+) (galleryschema.GalleryFilterOptions, error) {
+	s.mu.Lock()
+	if s.filterCacheSet && s.filterCacheVer == galleryVersion {
+		cached := s.filterCacheOpts
+		s.mu.Unlock()
+		return cached, nil
+	}
+	s.mu.Unlock()
+
+	opts := galleryschema.GalleryFilterOptions{
+		Models:  []string{},
+		Presets: []string{},
+		Sizes:   []string{},
+	}
+	for _, pair := range []struct {
+		kind   string
+		target *[]string
+	}{
+		{"model", &opts.Models},
+		{"preset", &opts.Presets},
+		{"size", &opts.Sizes},
+	} {
+		rows, err := conn.QueryContext(
+			ctx,
+			`SELECT value FROM gallery_filter_options
+			 WHERE kind = ? AND ref_count > 0
+			 ORDER BY LOWER(value) ASC`,
+			pair.kind,
+		)
+		if err != nil {
+			return opts, err
+		}
+		for rows.Next() {
+			var v string
+			if err := rows.Scan(&v); err != nil {
+				_ = rows.Close()
+				return opts, err
+			}
+			if v != "" {
+				*pair.target = append(*pair.target, v)
+			}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return opts, err
+		}
+		_ = rows.Close()
+	}
+
+	s.mu.Lock()
+	s.filterCacheVer = galleryVersion
+	s.filterCacheSet = true
+	s.filterCacheOpts = opts
+	s.mu.Unlock()
+	return opts, nil
+}
+
+func queryGalleryRowsOnConn(
+	ctx context.Context,
+	conn *sql.Conn,
+	sqlStr string,
+	args []any,
+) ([]galleryRow, error) {
+	rows, err := conn.QueryContext(ctx, sqlStr, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+
+	var out []galleryRow
+	for rows.Next() {
+		r, err := scanGalleryRow(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) storeGalleryPageAnchorBestEffort(
+	ctx context.Context,
+	queryKey string,
+	pageSize int,
+	galleryVersion int64,
+	page int,
+	row galleryRow,
+) {
+	if page < 1 {
+		return
+	}
+	_ = s.db.BestEffortWriteTx(ctx, func(conn *sql.Conn) error {
+		curVer, err := db.GetGalleryVersion(ctx, conn)
+		if err != nil {
+			return err
+		}
+		if curVer != galleryVersion {
+			return nil
+		}
+		nowStr := utils.UTCNow(time.Now().UTC())
+		if _, err := conn.ExecContext(
+			ctx,
+			`INSERT INTO gallery_page_anchors (
+			   query_key, page_size, page, sort_seq, image_id, created_at, updated_at, gallery_version
+			 )
+			 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+			 ON CONFLICT(query_key, page_size, page) DO UPDATE SET
+			   sort_seq = excluded.sort_seq,
+			   image_id = excluded.image_id,
+			   updated_at = excluded.updated_at,
+			   gallery_version = excluded.gallery_version`,
+			queryKey, pageSize, page, row.sortSeq, row.entry.ID, nowStr, nowStr, galleryVersion,
+		); err != nil {
+			return err
+		}
+
+		staleRows, err := conn.QueryContext(
+			ctx,
+			`SELECT page FROM gallery_page_anchors
+			 WHERE query_key = ? AND page_size = ? AND gallery_version = ?
+			 ORDER BY updated_at DESC, page DESC
+			 LIMIT -1 OFFSET ?`,
+			queryKey, pageSize, galleryVersion, galleryPageAnchorMaxPerQuery,
+		)
+		if err != nil {
+			return err
+		}
+		var stalePages []any
+		for staleRows.Next() {
+			var p int
+			if err := staleRows.Scan(&p); err != nil {
+				_ = staleRows.Close()
+				return err
+			}
+			stalePages = append(stalePages, p)
+		}
+		_ = staleRows.Close()
+
+		if len(stalePages) > 0 {
+			placeholders := strings.Repeat("?, ", len(stalePages)-1) + "?"
+			delArgs := append([]any{queryKey, pageSize, galleryVersion}, stalePages...)
+			_, _ = conn.ExecContext(
+				ctx,
+				`DELETE FROM gallery_page_anchors
+				 WHERE query_key = ? AND page_size = ? AND gallery_version = ?
+				   AND page IN (`+placeholders+`)`,
+				delArgs...,
+			)
+		}
+		return nil
+	})
+}
+
+func (s *Store) getGalleryPageRowsByAnchorOnConn(
+	ctx context.Context,
+	conn *sql.Conn,
+	whereSQL string,
+	params []any,
+	queryKey string,
+	page, pageSize, limit int,
+	galleryVersion int64,
+	timingsMs map[string]float64,
+) ([]galleryRow, error) {
+	started := time.Now()
+	var anchorPage int
+	var anchorSortSeq int64
+	var anchorID string
+	err := conn.QueryRowContext(
+		ctx,
+		`SELECT page, sort_seq, image_id
+		 FROM gallery_page_anchors
+		 WHERE query_key = ? AND page_size = ? AND gallery_version = ? AND page <= ?
+		 ORDER BY page DESC
+		 LIMIT 1`,
+		queryKey, pageSize, galleryVersion, page,
+	).Scan(&anchorPage, &anchorSortSeq, &anchorID)
+
+	hasAnchor := err == nil
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+
+	interval := galleryPageAnchorIntervalPages
+	anchorGap := interval + 1
+	if hasAnchor {
+		anchorGap = page - anchorPage
+	}
+	anchoredByOffset := false
+
+	if !hasAnchor || anchorGap > interval {
+		seedPage := max(1, ((page-1)/interval)*interval)
+		if seedPage >= page {
+			seedPage = max(1, page-1)
+		}
+		seedOffset := (seedPage - 1) * pageSize
+		seedArgs := append(append([]any{}, params...), 1, seedOffset)
+		seedRows, err := queryGalleryRowsOnConn(
+			ctx,
+			conn,
+			`SELECT `+galleryColumnsSQL+` FROM gallery_entries `+whereSQL+` ORDER BY sort_seq DESC, id DESC LIMIT ? OFFSET ?`,
+			seedArgs,
+		)
+		if err != nil {
+			return nil, err
+		}
+		if len(seedRows) == 0 {
+			timingsMs["anchor_ms"] = roundMs(time.Since(started))
+			timingsMs["anchor_scan_rows"] = 0
+			return nil, nil
+		}
+		s.storeGalleryPageAnchorBestEffort(ctx, queryKey, pageSize, galleryVersion, seedPage, seedRows[0])
+		anchorPage = seedPage
+		anchorSortSeq = seedRows[0].sortSeq
+		anchorID = seedRows[0].entry.ID
+		anchoredByOffset = true
+	}
+
+	pageDelta := max(0, page-anchorPage)
+	var scanned []galleryRow
+	var result []galleryRow
+	keysetWhere := combineWhere(whereSQL, "(sort_seq < ? OR (sort_seq = ? AND id < ?))")
+
+	if pageDelta == 0 {
+		exactWhere := combineWhere(whereSQL, "sort_seq = ? AND id = ?")
+		exactArgs := append(append([]any{}, params...), anchorSortSeq, anchorID)
+		exactRows, err := queryGalleryRowsOnConn(
+			ctx,
+			conn,
+			`SELECT `+galleryColumnsSQL+` FROM gallery_entries `+exactWhere+` LIMIT 1`,
+			exactArgs,
+		)
+		if err != nil {
+			return nil, err
+		}
+		afterLimit := max(0, limit-len(exactRows))
+		afterArgs := append(append([]any{}, params...), anchorSortSeq, anchorSortSeq, anchorID, afterLimit)
+		afterRows, err := queryGalleryRowsOnConn(
+			ctx,
+			conn,
+			`SELECT `+galleryColumnsSQL+` FROM gallery_entries `+keysetWhere+` ORDER BY sort_seq DESC, id DESC LIMIT ?`,
+			afterArgs,
+		)
+		if err != nil {
+			return nil, err
+		}
+		scanned = append(exactRows, afterRows...)
+		if len(scanned) > limit {
+			result = scanned[:limit]
+		} else {
+			result = scanned
+		}
+	} else {
+		rowsToSkip := pageDelta*pageSize - 1
+		scanLimit := rowsToSkip + limit
+		afterArgs := append(append([]any{}, params...), anchorSortSeq, anchorSortSeq, anchorID, scanLimit)
+		var err error
+		scanned, err = queryGalleryRowsOnConn(
+			ctx,
+			conn,
+			`SELECT `+galleryColumnsSQL+` FROM gallery_entries `+keysetWhere+` ORDER BY sort_seq DESC, id DESC LIMIT ?`,
+			afterArgs,
+		)
+		if err != nil {
+			return nil, err
+		}
+		if rowsToSkip < len(scanned) {
+			end := min(len(scanned), rowsToSkip+limit)
+			result = scanned[rowsToSkip:end]
+		}
+	}
+
+	if len(result) > 0 {
+		s.storeGalleryPageAnchorBestEffort(ctx, queryKey, pageSize, galleryVersion, page, result[0])
+	}
+
+	timingsMs["anchor_ms"] = roundMs(time.Since(started))
+	timingsMs["anchor_scan_rows"] = float64(len(scanned))
+	if anchoredByOffset {
+		timingsMs["anchor_seeded_by_offset"] = 1
+	}
+	return result, nil
+}
+
+func roundMs(d time.Duration) float64 {
+	return float64(int64(d.Seconds()*100000+0.5)) / 100
+}
+
+// PageOptions configures GetGalleryPage.
+type PageOptions struct {
+	Page                 int
+	PageSize             int
+	Filters              *Filters
+	IncludeTotalBytes    bool
+	IncludeCounts        bool
+	IncludeFilterOptions bool
+	Cursor               string
+	Direction            string
+}
+
+// PageResult returns the response payload and query diagnostics.
+type PageResult struct {
+	Response              galleryschema.GalleryResponse
+	QueryElapsedMs        float64
+	TimingsMs             map[string]float64
+	CountsIncluded        bool
+	FilterOptionsIncluded bool
+}
+
+// GetGalleryPage executes gallery pagination with keyset cursors, deep-page anchors,
+// optional counts, optional total_bytes, and materialized filter options.
+func (s *Store) GetGalleryPage(ctx context.Context, opts PageOptions) (*PageResult, error) {
+	reqPage := max(1, opts.Page)
+	pageSize := max(1, opts.PageSize)
+	dir := strings.ToLower(strings.TrimSpace(opts.Direction))
+	if dir == "" {
+		dir = "next"
+	}
+	if dir != "next" && dir != "prev" {
+		return nil, ErrInvalidCursorDirection
+	}
+
+	var hasCursor bool
+	var cursorSortSeq int64
+	var cursorID string
+	if trimmedCursor := strings.TrimSpace(opts.Cursor); trimmedCursor != "" {
+		var err error
+		cursorSortSeq, cursorID, err = DecodeGalleryCursor(trimmedCursor)
+		if err != nil {
+			return nil, err
+		}
+		hasCursor = true
+	}
+
+	whereSQL, params := BuildGalleryFilterWhere(opts.Filters, s.db.FTSAvailable())
+	queryKey := GalleryQueryKeyFromComponents(whereSQL, params)
+	hasFilters := whereSQL != ""
+
+	timingsMs := map[string]float64{
+		"rows_ms":           0,
+		"count_ms":          0,
+		"total_bytes_ms":    0,
+		"filter_options_ms": 0,
+	}
+
+	started := time.Now()
+	dbFile := s.db.DatabaseFile()
+	cfg := s.db.Config()
+
+	var result *PageResult
+	err := s.db.Read(ctx, func(conn *sql.Conn) error {
+		galleryVersion, err := db.GetGalleryVersion(ctx, conn)
+		if err != nil {
+			return err
+		}
+
+		effectivePage := reqPage
+		total := 0
+		totalPages := 1
+		pageHasSentinel := false
+
+		if !hasCursor && opts.IncludeCounts {
+			cStart := time.Now()
+			total, err = s.getGalleryCountOnConn(ctx, conn, dbFile, galleryVersion, whereSQL, params, queryKey)
+			if err != nil {
+				return err
+			}
+			timingsMs["count_ms"] = roundMs(time.Since(cStart))
+			totalPages = max((total+pageSize-1)/pageSize, 1)
+			effectivePage = min(reqPage, totalPages)
+		}
+
+		rStart := time.Now()
+		var rows []galleryRow
+		var hasPrev, hasNext bool
+
+		if !hasCursor {
+			offset := (effectivePage - 1) * pageSize
+			if effectivePage > 1 && offset > galleryPageAnchorSmallOffsetLimit {
+				rows, err = s.getGalleryPageRowsByAnchorOnConn(
+					ctx, conn, whereSQL, params, queryKey,
+					effectivePage, pageSize, pageSize+1, galleryVersion, timingsMs,
+				)
+			} else {
+				args := append(append([]any{}, params...), pageSize+1, offset)
+				rows, err = queryGalleryRowsOnConn(
+					ctx, conn,
+					`SELECT `+galleryColumnsSQL+` FROM gallery_entries `+whereSQL+` ORDER BY sort_seq DESC, id DESC LIMIT ? OFFSET ?`,
+					args,
+				)
+			}
+			if err != nil {
+				return err
+			}
+			pageHasSentinel = len(rows) > pageSize
+			hasNext = pageHasSentinel
+			if hasNext {
+				rows = rows[:pageSize]
+			}
+			if opts.IncludeCounts {
+				hasNext = effectivePage < totalPages
+			}
+			hasPrev = effectivePage > 1
+		} else if dir == "prev" {
+			cWhere := combineWhere(whereSQL, "(sort_seq > ? OR (sort_seq = ? AND id > ?))")
+			args := append(append([]any{}, params...), cursorSortSeq, cursorSortSeq, cursorID, pageSize+1)
+			rawRows, err := queryGalleryRowsOnConn(
+				ctx, conn,
+				`SELECT `+galleryColumnsSQL+` FROM gallery_entries `+cWhere+` ORDER BY sort_seq ASC, id ASC LIMIT ?`,
+				args,
+			)
+			if err != nil {
+				return err
+			}
+			hasPrev = len(rawRows) > pageSize
+			if hasPrev {
+				rawRows = rawRows[:pageSize]
+			}
+			// Reverse rows to DESC order
+			rows = make([]galleryRow, len(rawRows))
+			for i := range rawRows {
+				rows[i] = rawRows[len(rawRows)-1-i]
+			}
+			if len(rows) > 0 {
+				last := rows[len(rows)-1]
+				afterWhere := combineWhere(whereSQL, "(sort_seq < ? OR (sort_seq = ? AND id < ?))")
+				afterArgs := append(append([]any{}, params...), last.sortSeq, last.sortSeq, last.entry.ID)
+				var dummy int
+				err := conn.QueryRowContext(ctx, `SELECT 1 FROM gallery_entries `+afterWhere+` LIMIT 1`, afterArgs...).Scan(&dummy)
+				hasNext = err == nil
+			}
+		} else {
+			cWhere := combineWhere(whereSQL, "(sort_seq < ? OR (sort_seq = ? AND id < ?))")
+			args := append(append([]any{}, params...), cursorSortSeq, cursorSortSeq, cursorID, pageSize+1)
+			rows, err = queryGalleryRowsOnConn(
+				ctx, conn,
+				`SELECT `+galleryColumnsSQL+` FROM gallery_entries `+cWhere+` ORDER BY sort_seq DESC, id DESC LIMIT ?`,
+				args,
+			)
+			if err != nil {
+				return err
+			}
+			hasNext = len(rows) > pageSize
+			if hasNext {
+				rows = rows[:pageSize]
+			}
+			if len(rows) > 0 {
+				first := rows[0]
+				beforeWhere := combineWhere(whereSQL, "(sort_seq > ? OR (sort_seq = ? AND id > ?))")
+				beforeArgs := append(append([]any{}, params...), first.sortSeq, first.sortSeq, first.entry.ID)
+				var dummy int
+				err := conn.QueryRowContext(ctx, `SELECT 1 FROM gallery_entries `+beforeWhere+` LIMIT 1`, beforeArgs...).Scan(&dummy)
+				hasPrev = err == nil
+			}
+		}
+		timingsMs["rows_ms"] = roundMs(time.Since(rStart))
+
+		if opts.IncludeCounts && hasCursor {
+			cStart := time.Now()
+			total, err = s.getGalleryCountOnConn(ctx, conn, dbFile, galleryVersion, whereSQL, params, queryKey)
+			if err != nil {
+				return err
+			}
+			timingsMs["count_ms"] = roundMs(time.Since(cStart))
+			totalPages = max((total+pageSize-1)/pageSize, 1)
+			effectivePage = min(reqPage, totalPages)
+		} else if !opts.IncludeCounts {
+			add := 0
+			if hasNext {
+				add = 1
+			}
+			totalPages = max(reqPage+add, 1)
+			effectivePage = reqPage
+		}
+
+		if !hasCursor && reqPage == 1 && !hasFilters {
+			hasPrev = false
+			if !opts.IncludeCounts {
+				hasNext = pageHasSentinel
+			}
+		}
+
+		var totalBytes int64
+		if opts.IncludeTotalBytes {
+			bStart := time.Now()
+			totalBytes, err = s.getGalleryTotalBytesOnConn(ctx, conn, whereSQL, params)
+			if err != nil {
+				return err
+			}
+			timingsMs["total_bytes_ms"] = roundMs(time.Since(bStart))
+		}
+
+		filterOpts := galleryschema.GalleryFilterOptions{
+			Models:  []string{},
+			Presets: []string{},
+			Sizes:   []string{},
+		}
+		if opts.IncludeFilterOptions {
+			fStart := time.Now()
+			filterOpts, err = s.getFilterOptionsOnConn(ctx, conn, galleryVersion)
+			if err != nil {
+				return err
+			}
+			timingsMs["filter_options_ms"] = roundMs(time.Since(fStart))
+		}
+
+		thumbStatusMap, err := s.getThumbnailStatusMapOnConn(ctx, conn, rows)
+		if err != nil {
+			return err
+		}
+
+		var prevCursor, nextCursor *string
+		if len(rows) > 0 && hasPrev {
+			c := EncodeGalleryCursor(rows[0].sortSeq, rows[0].entry.ID)
+			prevCursor = &c
+		}
+		if len(rows) > 0 && hasNext {
+			last := rows[len(rows)-1]
+			c := EncodeGalleryCursor(last.sortSeq, last.entry.ID)
+			nextCursor = &c
+		}
+
+		now := time.Now().UTC()
+		images := make([]galleryschema.GalleryEntry, len(rows))
+		for i := range rows {
+			e := rows[i].entry
+			hydrateEntry(cfg, &e, thumbStatusMap, now)
+			images[i] = e
+		}
+
+		result = &PageResult{
+			Response: galleryschema.GalleryResponse{
+				Total:         total,
+				TotalBytes:    totalBytes,
+				Page:          effectivePage,
+				PageSize:      pageSize,
+				TotalPages:    totalPages,
+				HasPrev:       hasPrev,
+				HasNext:       hasNext,
+				NextCursor:    nextCursor,
+				PrevCursor:    prevCursor,
+				Images:        images,
+				FilterOptions: filterOpts,
+			},
+			QueryElapsedMs:        roundMs(time.Since(started)),
+			TimingsMs:             timingsMs,
+			CountsIncluded:        opts.IncludeCounts,
+			FilterOptionsIncluded: opts.IncludeFilterOptions,
+		}
+		return nil
+	}, db.WithMetricName("get_gallery_page"))
+	return result, err
+}
+
+// GetGalleryEntry fetches a single gallery entry by ID. Returns (nil, nil) if not found.
+func (s *Store) GetGalleryEntry(ctx context.Context, imageID string) (*galleryschema.GalleryEntry, error) {
+	cfg := s.db.Config()
+	var entry *galleryschema.GalleryEntry
+	err := s.db.Read(ctx, func(conn *sql.Conn) error {
+		row := conn.QueryRowContext(
+			ctx,
+			`SELECT `+galleryColumnsSQL+` FROM gallery_entries WHERE id = ?`,
+			imageID,
+		)
+		r, err := scanGalleryRow(row)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		thumbStatusMap, err := s.getThumbnailStatusMapOnConn(ctx, conn, []galleryRow{r})
+		if err != nil {
+			return err
+		}
+		hydrateEntry(cfg, &r.entry, thumbStatusMap, time.Now().UTC())
+		entry = &r.entry
+		return nil
+	}, db.WithMetricName("get_gallery_entry"))
+	return entry, err
+}
+
+// GetGalleryEntriesByIDs fetches entries in a chunked query, preserving input order and dropping missing/duplicate IDs.
+func (s *Store) GetGalleryEntriesByIDs(ctx context.Context, imageIDs []string) ([]galleryschema.GalleryEntry, error) {
+	uniqueIDs := db.UniqueSQLiteValues(imageIDs)
+	if len(uniqueIDs) == 0 {
+		return []galleryschema.GalleryEntry{}, nil
+	}
+
+	cfg := s.db.Config()
+	byID := make(map[string]galleryRow, len(uniqueIDs))
+	err := s.db.Read(ctx, func(conn *sql.Conn) error {
+		for _, chunk := range db.IterSQLiteInChunks(uniqueIDs, db.DefaultInClauseChunkSize) {
+			placeholders := strings.Repeat("?, ", len(chunk)-1) + "?"
+			args := make([]any, len(chunk))
+			for i, id := range chunk {
+				args[i] = id
+			}
+			rows, err := queryGalleryRowsOnConn(
+				ctx,
+				conn,
+				`SELECT `+galleryColumnsSQL+` FROM gallery_entries WHERE id IN (`+placeholders+`)`,
+				args,
+			)
+			if err != nil {
+				return err
+			}
+			for _, r := range rows {
+				byID[r.entry.ID] = r
+			}
+		}
+
+		allRows := make([]galleryRow, 0, len(byID))
+		for _, r := range byID {
+			allRows = append(allRows, r)
+		}
+		thumbStatusMap, err := s.getThumbnailStatusMapOnConn(ctx, conn, allRows)
+		if err != nil {
+			return err
+		}
+		now := time.Now().UTC()
+		for id, r := range byID {
+			hydrateEntry(cfg, &r.entry, thumbStatusMap, now)
+			byID[id] = r
+		}
+		return nil
+	}, db.WithMetricName("get_gallery_entries_by_ids"))
+	if err != nil {
+		return nil, err
+	}
+
+	out := make([]galleryschema.GalleryEntry, 0, len(byID))
+	for _, id := range uniqueIDs {
+		if r, ok := byID[id]; ok {
+			out = append(out, r.entry)
+		}
+	}
+	return out, nil
+}
+
+// IsGalleryFilenameReferenced checks that filename is a valid image path and referenced in gallery_entries.
+func (s *Store) IsGalleryFilenameReferenced(ctx context.Context, filename string) (bool, error) {
+	cfg := s.db.Config()
+	normalized := strings.TrimSpace(filename)
+	if normalized == "" {
+		return false, nil
+	}
+	if _, ok := media.SafeImagePath(cfg.ImagesDir, normalized); !ok {
+		return false, nil
+	}
+	var referenced bool
+	err := s.db.Read(ctx, func(conn *sql.Conn) error {
+		var dummy int
+		err := conn.QueryRowContext(
+			ctx,
+			`SELECT 1 FROM gallery_entries WHERE filename = ? LIMIT 1`,
+			normalized,
+		).Scan(&dummy)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		referenced = true
+		return nil
+	}, db.WithMetricName("is_gallery_filename_referenced"))
+	return referenced, err
+}
+
+// ResolveGalleryImagePath validates filename on disk and in gallery_entries.
+func (s *Store) ResolveGalleryImagePath(ctx context.Context, filename string) (string, bool, error) {
+	cfg := s.db.Config()
+	path, ok := media.SafeImagePath(cfg.ImagesDir, filename)
+	if !ok || !isRegularFile(path) {
+		return "", false, nil
+	}
+	referenced, err := s.IsGalleryFilenameReferenced(ctx, filename)
+	if err != nil || !referenced {
+		return "", false, err
+	}
+	return path, true, nil
+}
+
+// EnqueueThumbnailJob enqueues a thumbnail_jobs row matching Python _enqueue_thumbnail_job_on_conn.
+func (s *Store) EnqueueThumbnailJob(ctx context.Context, filename string, force bool) (bool, error) {
+	cfg := s.db.Config()
+	normalized := strings.TrimSpace(filename)
+	imgPath, ok := media.SafeImagePath(cfg.ImagesDir, normalized)
+	if normalized == "" || !ok || !isRegularFile(imgPath) {
+		return false, nil
+	}
+
+	var enqueued bool
+	err := s.db.WriteTx(ctx, func(conn *sql.Conn) error {
+		nowStr := utils.UTCNow(time.Now().UTC())
+		if !force {
+			var status string
+			var leaseExpires sql.NullString
+			err := conn.QueryRowContext(
+				ctx,
+				`SELECT status, lease_expires_at FROM thumbnail_jobs WHERE filename = ?`,
+				normalized,
+			).Scan(&status, &leaseExpires)
+			if err == nil {
+				if status == "success" || (status == "running" && leaseExpires.String > nowStr) {
+					return nil
+				}
+			} else if !errors.Is(err, sql.ErrNoRows) {
+				return err
+			}
+		}
+
+		if _, err := conn.ExecContext(
+			ctx,
+			`INSERT INTO thumbnail_jobs (
+			   filename, status, attempts, lease_owner, lease_expires_at, created_at, updated_at, error
+			 )
+			 VALUES (?, 'queued', 0, NULL, NULL, ?, ?, NULL)
+			 ON CONFLICT(filename) DO UPDATE SET
+			   status = 'queued',
+			   lease_owner = NULL,
+			   lease_expires_at = NULL,
+			   updated_at = excluded.updated_at,
+			   error = NULL`,
+			normalized, nowStr, nowStr,
+		); err != nil {
+			return err
+		}
+		enqueued = true
+		return nil
+	}, db.WithMetricName("enqueue_thumbnail_job"))
+	return enqueued, err
+}
+
+// ResolveGalleryThumbnailPathWithEnqueue resolves a ready thumbnail on disk, or enqueues thumbnail generation when missing.
+func (s *Store) ResolveGalleryThumbnailPathWithEnqueue(ctx context.Context, filename string) (string, bool, bool, error) {
+	referenced, err := s.IsGalleryFilenameReferenced(ctx, filename)
+	if err != nil || !referenced {
+		return "", false, false, err
+	}
+
+	cfg := s.db.Config()
+	thumbFilename, ok := media.ThumbnailFilenameForImage(filename)
+	if !ok {
+		return "", false, false, nil
+	}
+	thumbPath, ok := media.SafeThumbnailPath(cfg.ThumbnailsDir, thumbFilename)
+	if ok && isRegularFile(thumbPath) {
+		// Ensure gallery_entries.thumbnail_filename is populated (best-effort, matches Python ensure_thumbnail_for_image).
+		_ = s.db.BestEffortWriteTx(ctx, func(conn *sql.Conn) error {
+			_, err := conn.ExecContext(
+				ctx,
+				`UPDATE gallery_entries SET thumbnail_filename = ? WHERE filename = ? AND (thumbnail_filename IS NULL OR thumbnail_filename != ?)`,
+				thumbFilename, filename, thumbFilename,
+			)
+			return err
+		})
+		return thumbPath, true, false, nil
+	}
+
+	// Thumbnail not on disk yet: enqueue thumbnail job if source image exists so dispatcher builds it.
+	if imgPath, ok := media.SafeImagePath(cfg.ImagesDir, filename); ok && isRegularFile(imgPath) {
+		enqueued, err := s.EnqueueThumbnailJob(ctx, filename, true)
+		return "", false, enqueued && err == nil, nil
+	}
+	return "", false, false, nil
+}
+
+// ResolveGalleryThumbnailPath resolves a ready thumbnail on disk, or enqueues thumbnail generation when missing.
+func (s *Store) ResolveGalleryThumbnailPath(ctx context.Context, filename string) (string, bool, error) {
+	p, ok, _, err := s.ResolveGalleryThumbnailPathWithEnqueue(ctx, filename)
+	return p, ok, err
+}
+
+// GetGalleryFilterOptions reads materialized filter options from SQLite.
+func (s *Store) GetGalleryFilterOptions(ctx context.Context) (galleryschema.GalleryFilterOptions, error) {
+	var out galleryschema.GalleryFilterOptions
+	err := s.db.Read(ctx, func(conn *sql.Conn) error {
+		ver, err := db.GetGalleryVersion(ctx, conn)
+		if err != nil {
+			return err
+		}
+		out, err = s.getFilterOptionsOnConn(ctx, conn, ver)
+		return err
+	}, db.WithMetricName("get_gallery_filter_options"))
+	return out, err
+}
+
+// EnsureGalleryDirHelper keeps filepath import cleanly used when resolving paths.
+var _ = filepath.Base
+var _ = sort.Strings

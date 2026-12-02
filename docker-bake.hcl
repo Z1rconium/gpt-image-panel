@@ -32,12 +32,22 @@ variable "EXPORT_CACHE" {
   default = "true"
 }
 
+variable "GO_PGO" {
+  default = "auto"
+}
+
+variable "EMBED_FRONTEND" {
+  default = "true"
+}
+
 target "_common" {
   context    = "."
   dockerfile = "Dockerfile"
   args = {
-    APP_VERSION = TAG
-    VCS_REF     = VCS_REF
+    APP_VERSION    = TAG
+    VCS_REF        = VCS_REF
+    GO_PGO         = GO_PGO
+    EMBED_FRONTEND = EMBED_FRONTEND
   }
   # Attestation manifests would show up as unknown/unknown platforms on GHCR.
   attest = [

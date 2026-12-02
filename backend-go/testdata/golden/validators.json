@@ -1,0 +1,116 @@
+{
+  "is_private_ip": [
+    {
+      "ip": "127.0.0.1",
+      "private": true
+    },
+    {
+      "ip": "10.0.0.1",
+      "private": true
+    },
+    {
+      "ip": "172.16.5.4",
+      "private": true
+    },
+    {
+      "ip": "192.168.1.1",
+      "private": true
+    },
+    {
+      "ip": "169.254.169.254",
+      "private": true
+    },
+    {
+      "ip": "::1",
+      "private": true
+    },
+    {
+      "ip": "fe80::1",
+      "private": true
+    },
+    {
+      "ip": "::ffff:127.0.0.1",
+      "private": true
+    },
+    {
+      "ip": "93.184.216.34",
+      "private": false
+    },
+    {
+      "ip": "1.1.1.1",
+      "private": false
+    },
+    {
+      "ip": "not-an-ip",
+      "private": true
+    }
+  ],
+  "normalize_socks5_proxy_url": [
+    {
+      "input": "",
+      "ok": true,
+      "value": ""
+    },
+    {
+      "input": "socks5://127.0.0.1:1080",
+      "ok": true,
+      "value": "socks5://127.0.0.1:1080"
+    },
+    {
+      "error": "SOCKS5 proxy URL must use socks5://",
+      "input": "socks5h://user:secret@proxy.example.com:1080",
+      "ok": false
+    },
+    {
+      "error": "SOCKS5 proxy URL must use socks5://",
+      "input": "http://proxy.example.com:8080",
+      "ok": false
+    },
+    {
+      "error": "SOCKS5 proxy URL must include a port",
+      "input": "socks5://proxy.example.com",
+      "ok": false
+    }
+  ],
+  "normalize_webhook_url": [
+    {
+      "input": "",
+      "ok": true,
+      "value": ""
+    },
+    {
+      "input": "  ",
+      "ok": true,
+      "value": ""
+    },
+    {
+      "input": "https://hooks.example.com/hook",
+      "ok": true,
+      "value": "https://hooks.example.com/hook"
+    },
+    {
+      "error": "Webhook URL must use https://",
+      "input": "http://hooks.example.com/hook",
+      "ok": false
+    },
+    {
+      "input": "https://user:pass@hooks.example.com/hook",
+      "ok": true,
+      "value": "https://user:pass@hooks.example.com/hook"
+    }
+  ],
+  "split_allowlist": [
+    {
+      "input": "a, b\nc , , d",
+      "output": [
+        "a",
+        "b\nc",
+        "d"
+      ]
+    },
+    {
+      "input": "",
+      "output": []
+    }
+  ]
+}

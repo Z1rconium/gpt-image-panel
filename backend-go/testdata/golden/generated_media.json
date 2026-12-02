@@ -1,0 +1,113 @@
+{
+  "cases": [
+    {
+      "case": "valid_png",
+      "content_type": "image/png",
+      "data_b64": "iVBORw0KGgoAAAANSUhEUgAAAAwAAAAICAYAAADN5B7xAAAAF0lEQVR4nGPkEpE7wUACYCJF8agGYgEAmEsBFFsjlXAAAAAASUVORK5CYII=",
+      "detected_format": "png",
+      "dimensions": [
+        12,
+        8
+      ],
+      "error": null,
+      "filename": "sample.png",
+      "valid": true,
+      "validated_format": "png"
+    },
+    {
+      "case": "valid_jpeg",
+      "content_type": "image/jpeg",
+      "data_b64": "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAAIAAwDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDxGiiitjI//9k=",
+      "detected_format": "jpeg",
+      "dimensions": [
+        12,
+        8
+      ],
+      "error": null,
+      "filename": "sample.jpg",
+      "valid": true,
+      "validated_format": "jpeg"
+    },
+    {
+      "case": "valid_webp",
+      "content_type": "image/webp",
+      "data_b64": "UklGRlIAAABXRUJQVlA4WAoAAAAQAAAACwAABwAAQUxQSAoAAAABB1DkiAhERP8DVlA4ICIAAABwAQCdASoMAAgAAUAmJZQCdAFAAAD+/DeBV/fU6D4r4AAA",
+      "detected_format": "webp",
+      "dimensions": [
+        12,
+        8
+      ],
+      "error": null,
+      "filename": "sample.webp",
+      "valid": true,
+      "validated_format": "webp"
+    },
+    {
+      "case": "valid_gif",
+      "content_type": "image/gif",
+      "data_b64": "R0lGODdhDAAIAIEAAAoUHgAAAAAAAAAAACwAAAAADAAIAAAIEgABCBxIsKDBgwgTKlzIsGHBgAA7",
+      "detected_format": "gif",
+      "dimensions": [
+        12,
+        8
+      ],
+      "error": null,
+      "filename": "sample.gif",
+      "valid": true,
+      "validated_format": "gif"
+    },
+    {
+      "case": "valid_bmp",
+      "content_type": "image/bmp",
+      "data_b64": "Qk1WAQAAAAAAADYAAAAoAAAADAAAAAgAAAABABgAAAAAACABAADEDgAAxA4AAAAAAAAAAAAAHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQKHhQK",
+      "detected_format": "bmp",
+      "dimensions": [
+        12,
+        8
+      ],
+      "error": null,
+      "filename": "sample.bmp",
+      "valid": true,
+      "validated_format": "bmp"
+    },
+    {
+      "case": "valid_svg",
+      "content_type": "image/svg+xml",
+      "data_b64": "PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHdpZHRoPSIyNCIgaGVpZ2h0PSIxNiI+PHJlY3Qgd2lkdGg9IjI0IiBoZWlnaHQ9IjE2Ii8+PC9zdmc+",
+      "detected_format": "svg",
+      "dimensions": [
+        24,
+        16
+      ],
+      "error": null,
+      "filename": "sample.svg",
+      "valid": true,
+      "validated_format": "svg"
+    },
+    {
+      "case": "truncated_png",
+      "content_type": "image/png",
+      "data_b64": "iVBORw0KGgpicm9rZW4=",
+      "detected_format": "png",
+      "dimensions": null,
+      "error": "Image data must be a fully decodable supported raster image",
+      "filename": "broken.png",
+      "valid": false,
+      "validated_format": null
+    },
+    {
+      "case": "mismatch_ext",
+      "content_type": "image/png",
+      "data_b64": "iVBORw0KGgoAAAANSUhEUgAAAAwAAAAICAYAAADN5B7xAAAAF0lEQVR4nGPkEpE7wUACYCJF8agGYgEAmEsBFFsjlXAAAAAASUVORK5CYII=",
+      "detected_format": "png",
+      "dimensions": [
+        12,
+        8
+      ],
+      "error": "Image file extension does not match image data",
+      "filename": "wrong.jpg",
+      "valid": false,
+      "validated_format": null
+    }
+  ]
+}

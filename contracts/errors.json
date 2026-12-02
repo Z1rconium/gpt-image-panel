@@ -1,0 +1,2686 @@
+{
+  "model_count": 66,
+  "models": {
+    "AIAssistantSettingsRequest": [
+      {
+        "case": "bad_rounds",
+        "detail": "agent_max_tool_rounds - Input should be less than or equal to 64",
+        "errors": [
+          {
+            "loc": [
+              "agent_max_tool_rounds"
+            ],
+            "msg": "Input should be less than or equal to 64",
+            "type": "less_than_equal"
+          }
+        ],
+        "input": {
+          "agent_max_tool_rounds": 99
+        },
+        "status_code": 422
+      }
+    ],
+    "AccessRequest": [
+      {
+        "case": "missing_access_key",
+        "detail": "access_key - Field required",
+        "errors": [
+          {
+            "loc": [
+              "access_key"
+            ],
+            "msg": "Field required",
+            "type": "missing"
+          }
+        ],
+        "input": {},
+        "status_code": 422
+      },
+      {
+        "case": "empty_access_key",
+        "detail": "access_key - String should have at least 1 character",
+        "errors": [
+          {
+            "loc": [
+              "access_key"
+            ],
+            "msg": "String should have at least 1 character",
+            "type": "string_too_short"
+          }
+        ],
+        "input": {
+          "access_key": ""
+        },
+        "status_code": 422
+      },
+      {
+        "case": "extra_field",
+        "detail": "extra - Extra inputs are not permitted",
+        "errors": [
+          {
+            "loc": [
+              "extra"
+            ],
+            "msg": "Extra inputs are not permitted",
+            "type": "extra_forbidden"
+          }
+        ],
+        "input": {
+          "access_key": "secret",
+          "extra": 1
+        },
+        "status_code": 422
+      },
+      {
+        "case": "wrong_type",
+        "detail": "access_key - Input should be a valid string",
+        "errors": [
+          {
+            "loc": [
+              "access_key"
+            ],
+            "msg": "Input should be a valid string",
+            "type": "string_type"
+          }
+        ],
+        "input": {
+          "access_key": 123
+        },
+        "status_code": 422
+      }
+    ],
+    "AgentAssetAttachment": [
+      {
+        "case": "missing_all",
+        "detail": "kind - Field required; collection_id - Field required",
+        "errors": [
+          {
+            "loc": [
+              "kind"
+            ],
+            "msg": "Field required",
+            "type": "missing"
+          },
+          {
+            "loc": [
+              "collection_id"
+            ],
+            "msg": "Field required",
+            "type": "missing"
+          }
+        ],
+        "input": {},
+        "status_code": 422
+      },
+      {
+        "case": "bad_kind",
+        "detail": "kind - Input should be 'asset'",
+        "errors": [
+          {
+            "loc": [
+              "kind"
+            ],
+            "msg": "Input should be 'asset'",
+            "type": "literal_error"
+          }
+        ],
+        "input": {
+          "collection_id": "c1",
+          "kind": "gallery"
+        },
+        "status_code": 422
+      }
+    ],
+    "AgentAttachment": [
+      {
+        "case": "missing_image_id",
+        "detail": "image_id - Field required",
+        "errors": [
+          {
+            "loc": [
+              "image_id"
+            ],
+            "msg": "Field required",
+            "type": "missing"
+          }
+        ],
+        "input": {},
+        "status_code": 422
+      },
+      {
+        "case": "extra",
+        "detail": "x - Extra inputs are not permitted",
+        "errors": [
+          {
+            "loc": [
+              "x"
+            ],
+            "msg": "Extra inputs are not permitted",
+            "type": "extra_forbidden"
+          }
+        ],
+        "input": {
+          "image_id": "1",
+          "x": 1
+        },
+        "status_code": 422
+      }
+    ],
+    "AgentBranchSelectRequest": [
+      {
+        "case": "missing_revision",
+        "detail": "expected_revision - Field required",
+        "errors": [
+          {
+            "loc": [
+              "expected_revision"
+            ],
+            "msg": "Field required",
+            "type": "missing"
+          }
+        ],
+        "input": {},
+        "status_code": 422
+      },
+      {
+        "case": "neg_revision",
+        "detail": "expected_revision - Input should be greater than or equal to 0",
+        "errors": [
+          {
+            "loc": [
+              "expected_revision"
+            ],
+            "msg": "Input should be greater than or equal to 0",
+            "type": "greater_than_equal"
+          }
+        ],
+        "input": {
+          "expected_revision": -1
+        },
+        "status_code": 422
+      }
+    ],
+    "AgentConversationCreateRequest": [
+      {
+        "case": "title_too_long",
+        "detail": "title - String should have at most 200 characters",
+        "errors": [
+          {
+            "loc": [
+              "title"
+            ],
+            "msg": "String should have at most 200 characters",
+            "type": "string_too_long"
+          }
+        ],
+        "input": {
+          "title": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+        },
+        "status_code": 422
+      },
+      {
+        "case": "extra_field",
+        "detail": "extra - Extra inputs are not permitted",
+        "errors": [
+          {
+            "loc": [
+              "extra"
+            ],
+            "msg": "Extra inputs are not permitted",
+            "type": "extra_forbidden"
+          }
+        ],
+        "input": {
+          "extra": 1,
+          "title": "hi"
+        },
+        "status_code": 422
+      }
+    ],
+    "AgentConversationRenameRequest": [
+      {
+        "case": "missing",
+        "detail": "title - Field required",
+        "errors": [
+          {
+            "loc": [
+              "title"
+            ],
+            "msg": "Field required",
+            "type": "missing"
+          }
+        ],
+        "input": {},
+        "status_code": 422
+      },
+      {
+        "case": "blank",
+        "detail": "title - title must not be empty",
+        "errors": [
+          {
+            "loc": [
+              "title"
+            ],
+            "msg": "Value error, title must not be empty",
+            "type": "value_error"
+          }
+        ],
+        "input": {
+          "title": "  "
+        },
+        "status_code": 422
+      }
+    ],
+    "AgentImageParams": [
+      {
+        "case": "bad_size",
+        "detail": "size - size width and height must be multiples of 16",
+        "errors": [
+          {
+            "loc": [
+              "size"
+            ],
+            "msg": "Value error, size width and height must be multiples of 16",
+            "type": "value_error"
+          }
+        ],
+        "input": {
+          "size": "100x100"
+        },
+        "status_code": 422
+      },
+      {
+        "case": "extra",
+        "detail": "x - Extra inputs are not permitted",
+        "errors": [
+          {
+            "loc": [
+              "x"
+            ],
+            "msg": "Extra inputs are not permitted",
+            "type": "extra_forbidden"
+          }
+        ],
+        "input": {
+          "x": 1
+        },
+        "status_code": 422
+      }
+    ],
+    "AgentTurnRequest": [
+      {
+        "case": "missing_required",
+        "detail": "client_turn_id - Field required; text - Field required",
+        "errors": [
+          {
+            "loc": [
+              "client_turn_id"
+            ],
+            "msg": "Field required",
+            "type": "missing"
+          },
+          {
+            "loc": [
+              "text"
+            ],
+            "msg": "Field required",
+            "type": "missing"
+          }
+        ],
+        "input": {},
+        "status_code": 422
+      },
+      {
+        "case": "short_client_turn_id",
+        "detail": "client_turn_id - String should have at least 8 characters",
+        "errors": [
+          {
+            "loc": [
+              "client_turn_id"
+            ],
+            "msg": "String should have at least 8 characters",
+            "type": "string_too_short"
+          }
+        ],
+        "input": {
+          "client_turn_id": "abc",
+          "text": "hello"
+        },
+        "status_code": 422
+      },
+      {
+        "case": "bad_client_turn_id_chars",
+        "detail": "client_turn_id - String should match pattern '^[A-Za-z0-9_-]+$'",
+        "errors": [
+          {
+            "loc": [
+              "client_turn_id"
+            ],
+            "msg": "String should match pattern '^[A-Za-z0-9_-]+$'",
+            "type": "string_pattern_mismatch"
+          }
+        ],
+        "input": {
+          "client_turn_id": "bad turn id!",
+          "text": "hello"
+        },
+        "status_code": 422
+      },
+      {
+        "case": "whitespace_text",
+        "detail": "text - text must not be empty",
+        "errors": [
+          {
+            "loc": [
+              "text"
+            ],
+            "msg": "Value error, text must not be empty",
+            "type": "value_error"
+          }
+        ],
+        "input": {
+          "client_turn_id": "turn-12345678",
+          "text": "   "
+        },
+        "status_code": 422
+      },
+      {
+        "case": "bad_action",
+        "detail": "action - Input should be 'continue', 'edit' or 'regenerate'",
+        "errors": [
+          {
+            "loc": [
+              "action"
+            ],
+            "msg": "Input should be 'continue', 'edit' or 'regenerate'",
+            "type": "literal_error"
+          }
+        ],
+        "input": {
+          "action": "fork",
+          "client_turn_id": "turn-12345678",
+          "text": "hi"
+        },
+        "status_code": 422
+      },
+      {
+        "case": "edit_missing_branch_fields",
+        "detail": "edit/regenerate require source_turn_id and branch_revision",
+        "errors": [
+          {
+            "loc": [],
+            "msg": "Value error, edit/regenerate require source_turn_id and branch_revision",
+            "type": "value_error"
+          }
+        ],
+        "input": {
+          "action": "edit",
+          "client_turn_id": "turn-12345678",
+          "text": "hi"
+        },
+        "status_code": 422
+      },
+      {
+        "case": "extra_field",
+        "detail": "extra - Extra inputs are not permitted",
+        "errors": [
+          {
+            "loc": [
+              "extra"
+            ],
+            "msg": "Extra inputs are not permitted",
+            "type": "extra_forbidden"
+          }
+        ],
+        "input": {
+          "client_turn_id": "turn-12345678",
+          "extra": 1,
+          "text": "hi"
+        },
+        "status_code": 422
+      }
+    ],
+    "AssistantEditPlanRequest": [
+      {
+        "case": "missing",
+        "detail": "goal - Field required",
+        "errors": [
+          {
+            "loc": [
+              "goal"
+            ],
+            "msg": "Field required",
+            "type": "missing"
+          }
+        ],
+        "input": {},
+        "status_code": 422
+      },
+      {
+        "case": "blank_goal",
+        "detail": "goal - goal must not be empty",
+        "errors": [
+          {
+            "loc": [
+              "goal"
+            ],
+            "msg": "Value error, goal must not be empty",
+            "type": "value_error"
+          }
+        ],
+        "input": {
+          "goal": " "
+        },
+        "status_code": 422
+      }
+    ],
+    "AssistantGalleryBatchRequest": [
+      {
+        "case": "neither_target",
+        "detail": "Provide exactly one of ids or selection_token",
+        "errors": [
+          {
+            "loc": [],
+            "msg": "Value error, Provide exactly one of ids or selection_token",
+            "type": "value_error"
+          }
+        ],
+        "input": {},
+        "status_code": 422
+      },
+      {
+        "case": "bad_lang",
+        "detail": "target_language - Input should be 'en' or 'zh-CN'",
+        "errors": [
+          {
+            "loc": [
+              "target_language"
+            ],
+            "msg": "Input should be 'en' or 'zh-CN'",
+            "type": "literal_error"
+          }
+        ],
+        "input": {
+          "ids": [
+            "1"
+          ],
+          "target_language": "jp"
+        },
+        "status_code": 422
+      }
+    ],
+    "AssistantJobDiagnoseRequest": [
+      {
+        "case": "extra",
+        "detail": "extra - Extra inputs are not permitted",
+        "errors": [
+          {
+            "loc": [
+              "extra"
+            ],
+            "msg": "Extra inputs are not permitted",
+            "type": "extra_forbidden"
+          }
+        ],
+        "input": {
+          "extra": 1
+        },
+        "status_code": 422
+      }
+    ],
+    "AssistantPromptCheckRequest": [
+      {
+        "case": "missing",
+        "detail": "prompt - Field required",
+        "errors": [
+          {
+            "loc": [
+              "prompt"
+            ],
+            "msg": "Field required",
+            "type": "missing"
+          }
+        ],
+        "input": {},
+        "status_code": 422
+      },
+      {
+        "case": "extra",
+        "detail": "x - Extra inputs are not permitted",
+        "errors": [
+          {
+            "loc": [
+              "x"
+            ],
+            "msg": "Extra inputs are not permitted",
+            "type": "extra_forbidden"
+          }
+        ],
+        "input": {
+          "prompt": "hi",
+          "x": 1
+        },
+        "status_code": 422
+      }
+    ],
+    "AssistantPromptRewriteRequest": [
+      {
+        "case": "missing",
+        "detail": "prompt - Field required",
+        "errors": [
+          {
+            "loc": [
+              "prompt"
+            ],
+            "msg": "Field required",
+            "type": "missing"
+          }
+        ],
+        "input": {},
+        "status_code": 422
+      },
+      {
+        "case": "blank",
+        "detail": "prompt - prompt must not be empty",
+        "errors": [
+          {
+            "loc": [
+              "prompt"
+            ],
+            "msg": "Value error, prompt must not be empty",
+            "type": "value_error"
+          }
+        ],
+        "input": {
+          "prompt": " "
+        },
+        "status_code": 422
+      }
+    ],
+    "AssistantPromptVariantsRequest": [
+      {
+        "case": "count_too_high",
+        "detail": "count - Input should be less than or equal to 6",
+        "errors": [
+          {
+            "loc": [
+              "count"
+            ],
+            "msg": "Input should be less than or equal to 6",
+            "type": "less_than_equal"
+          }
+        ],
+        "input": {
+          "count": 9,
+          "prompt": "hi"
+        },
+        "status_code": 422
+      }
+    ],
+    "AssistantRecommendParamsRequest": [
+      {
+        "case": "missing",
+        "detail": "prompt - Field required; api_path - Field required",
+        "errors": [
+          {
+            "loc": [
+              "prompt"
+            ],
+            "msg": "Field required",
+            "type": "missing"
+          },
+          {
+            "loc": [
+              "api_path"
+            ],
+            "msg": "Field required",
+            "type": "missing"
+          }
+        ],
+        "input": {},
+        "status_code": 422
+      },
+      {
+        "case": "bad_api_path",
+        "detail": "api_path - Input should be '/v1/images/generations', '/v1/responses' or '/v1/chat/completions'",
+        "errors": [
+          {
+            "loc": [
+              "api_path"
+            ],
+            "msg": "Input should be '/v1/images/generations', '/v1/responses' or '/v1/chat/completions'",
+            "type": "literal_error"
+          }
+        ],
+        "input": {
+          "api_path": "/bad",
+          "prompt": "hi"
+        },
+        "status_code": 422
+      }
+    ],
+    "CredentialProbeRequest": [
+      {
+        "case": "extra",
+        "detail": "x - Extra inputs are not permitted",
+        "errors": [
+          {
+            "loc": [
+              "x"
+            ],
+            "msg": "Extra inputs are not permitted",
+            "type": "extra_forbidden"
+          }
+        ],
+        "input": {
+          "x": 1
+        },
+        "status_code": 422
+      }
+    ],
+    "EditRequest": [
+      {
+        "case": "missing_prompt",
+        "detail": "prompt - Field required",
+        "errors": [
+          {
+            "loc": [
+              "prompt"
+            ],
+            "msg": "Field required",
+            "type": "missing"
+          }
+        ],
+        "input": {},
+        "status_code": 422
+      },
+      {
+        "case": "extra_field",
+        "detail": "bogus - Extra inputs are not permitted",
+        "errors": [
+          {
+            "loc": [
+              "bogus"
+            ],
+            "msg": "Extra inputs are not permitted",
+            "type": "extra_forbidden"
+          }
+        ],
+        "input": {
+          "bogus": true,
+          "prompt": "hi"
+        },
+        "status_code": 422
+      },
+      {
+        "case": "svg_forbidden",
+        "detail": "SVG is generation-only",
+        "errors": [
+          {
+            "loc": [],
+            "msg": "Value error, SVG is generation-only",
+            "type": "value_error"
+          }
+        ],
+        "input": {
+          "output_format": "svg",
+          "prompt": "hi"
+        },
+        "status_code": 422
+      },
+      {
+        "case": "chroma_forbidden",
+        "detail": "Local chroma removal is only available for image generation",
+        "errors": [
+          {
+            "loc": [],
+            "msg": "Value error, Local chroma removal is only available for image generation",
+            "type": "value_error"
+          }
+        ],
+        "input": {
+          "background": "chroma_green",
+          "prompt": "hi"
+        },
+        "status_code": 422
+      },
+      {
+        "case": "bad_paste_back_type",
+        "detail": "paste_back - Input should be a valid boolean, unable to interpret input",
+        "errors": [
+          {
+            "loc": [
+              "paste_back"
+            ],
+            "msg": "Input should be a valid boolean, unable to interpret input",
+            "type": "bool_parsing"
+          }
+        ],
+        "input": {
+          "paste_back": "not_a_bool",
+          "prompt": "hi"
+        },
+        "status_code": 422
+      }
+    ],
+    "GalleryBatchFavoriteRequest": [
+      {
+        "case": "missing_favorite",
+        "detail": "favorite - Field required",
+        "errors": [
+          {
+            "loc": [
+              "favorite"
+            ],
+            "msg": "Field required",
+            "type": "missing"
+          }
+        ],
+        "input": {
+          "ids": [
+            "a"
+          ]
+        },
+        "status_code": 422
+      }
+    ],
+    "GalleryBatchRequest": [
+      {
+        "case": "neither_ids_nor_token",
+        "detail": "Provide exactly one of ids or selection_token",
+        "errors": [
+          {
+            "loc": [],
+            "msg": "Value error, Provide exactly one of ids or selection_token",
+            "type": "value_error"
+          }
+        ],
+        "input": {},
+        "status_code": 422
+      },
+      {
+        "case": "both_ids_and_token",
+        "detail": "Provide exactly one of ids or selection_token",
+        "errors": [
+          {
+            "loc": [],
+            "msg": "Value error, Provide exactly one of ids or selection_token",
+            "type": "value_error"
+          }
+        ],
+        "input": {
+          "ids": [
+            "a"
+          ],
+          "selection_token": "tok"
+        },
+        "status_code": 422
+      },
+      {
+        "case": "empty_ids_list",
+        "detail": "ids - ids must include at least one gallery entry id",
+        "errors": [
+          {
+            "loc": [
+              "ids"
+            ],
+            "msg": "Value error, ids must include at least one gallery entry id",
+            "type": "value_error"
+          }
+        ],
+        "input": {
+          "ids": []
+        },
+        "status_code": 422
+      },
+      {
+        "case": "duplicate_ids",
+        "detail": "ids - ids must not contain duplicates",
+        "errors": [
+          {
+            "loc": [
+              "ids"
+            ],
+            "msg": "Value error, ids must not contain duplicates",
+            "type": "value_error"
+          }
+        ],
+        "input": {
+          "ids": [
+            "a",
+            "a"
+          ]
+        },
+        "status_code": 422
+      },
+      {
+        "case": "extra_field",
+        "detail": "extra - Extra inputs are not permitted",
+        "errors": [
+          {
+            "loc": [
+              "extra"
+            ],
+            "msg": "Extra inputs are not permitted",
+            "type": "extra_forbidden"
+          }
+        ],
+        "input": {
+          "extra": 1,
+          "ids": [
+            "a"
+          ]
+        },
+        "status_code": 422
+      }
+    ],
+    "GalleryCollectionCreateRequest": [
+      {
+        "case": "missing_name",
+        "detail": "name - Field required",
+        "errors": [
+          {
+            "loc": [
+              "name"
+            ],
+            "msg": "Field required",
+            "type": "missing"
+          }
+        ],
+        "input": {},
+        "status_code": 422
+      },
+      {
+        "case": "whitespace_name",
+        "detail": "name - Collection name must not be empty",
+        "errors": [
+          {
+            "loc": [
+              "name"
+            ],
+            "msg": "Value error, Collection name must not be empty",
+            "type": "value_error"
+          }
+        ],
+        "input": {
+          "name": "   "
+        },
+        "status_code": 422
+      },
+      {
+        "case": "too_long_after_collapse",
+        "detail": "name - Collection name must be at most 60 characters",
+        "errors": [
+          {
+            "loc": [
+              "name"
+            ],
+            "msg": "Value error, Collection name must be at most 60 characters",
+            "type": "value_error"
+          }
+        ],
+        "input": {
+          "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        },
+        "status_code": 422
+      },
+      {
+        "case": "extra_field",
+        "detail": "extra - Extra inputs are not permitted",
+        "errors": [
+          {
+            "loc": [
+              "extra"
+            ],
+            "msg": "Extra inputs are not permitted",
+            "type": "extra_forbidden"
+          }
+        ],
+        "input": {
+          "extra": 1,
+          "name": "Test"
+        },
+        "status_code": 422
+      }
+    ],
+    "GalleryCollectionItemsOrderRequest": [
+      {
+        "case": "dup",
+        "detail": "ids - ids must not contain duplicates",
+        "errors": [
+          {
+            "loc": [
+              "ids"
+            ],
+            "msg": "Value error, ids must not contain duplicates",
+            "type": "value_error"
+          }
+        ],
+        "input": {
+          "ids": [
+            "a",
+            "a"
+          ]
+        },
+        "status_code": 422
+      }
+    ],
+    "GalleryCollectionOrderRequest": [
+      {
+        "case": "dup",
+        "detail": "ids - ids must not contain duplicates",
+        "errors": [
+          {
+            "loc": [
+              "ids"
+            ],
+            "msg": "Value error, ids must not contain duplicates",
+            "type": "value_error"
+          }
+        ],
+        "input": {
+          "ids": [
+            "a",
+            "a"
+          ]
+        },
+        "status_code": 422
+      }
+    ],
+    "GalleryCollectionUpdateRequest": [
+      {
+        "case": "bad_alias",
+        "detail": "asset_alias - Asset alias may only contain letters, numbers, underscores, and hyphens",
+        "errors": [
+          {
+            "loc": [
+              "asset_alias"
+            ],
+            "msg": "Value error, Asset alias may only contain letters, numbers, underscores, and hyphens",
+            "type": "value_error"
+          }
+        ],
+        "input": {
+          "asset_alias": "bad alias!"
+        },
+        "status_code": 422
+      }
+    ],
+    "GalleryExportRequest": [
+      {
+        "case": "multiple_targets",
+        "detail": "Provide only one of ids, selection_token or collection_id",
+        "errors": [
+          {
+            "loc": [],
+            "msg": "Value error, Provide only one of ids, selection_token or collection_id",
+            "type": "value_error"
+          }
+        ],
+        "input": {
+          "collection_id": "c1",
+          "ids": [
+            "a"
+          ]
+        },
+        "status_code": 422
+      }
+    ],
+    "GalleryFavoriteRequest": [
+      {
+        "case": "missing",
+        "detail": "favorite - Field required",
+        "errors": [
+          {
+            "loc": [
+              "favorite"
+            ],
+            "msg": "Field required",
+            "type": "missing"
+          }
+        ],
+        "input": {},
+        "status_code": 422
+      },
+      {
+        "case": "extra",
+        "detail": "x - Extra inputs are not permitted",
+        "errors": [
+          {
+            "loc": [
+              "x"
+            ],
+            "msg": "Extra inputs are not permitted",
+            "type": "extra_forbidden"
+          }
+        ],
+        "input": {
+          "favorite": true,
+          "x": 1
+        },
+        "status_code": 422
+      }
+    ],
+    "GallerySearchRequest": [
+      {
+        "case": "page_zero",
+        "detail": "page - Input should be greater than or equal to 1",
+        "errors": [
+          {
+            "loc": [
+              "page"
+            ],
+            "msg": "Input should be greater than or equal to 1",
+            "type": "greater_than_equal"
+          }
+        ],
+        "input": {
+          "page": 0
+        },
+        "status_code": 422
+      },
+      {
+        "case": "page_size_too_high",
+        "detail": "page_size - Input should be less than or equal to 100",
+        "errors": [
+          {
+            "loc": [
+              "page_size"
+            ],
+            "msg": "Input should be less than or equal to 100",
+            "type": "less_than_equal"
+          }
+        ],
+        "input": {
+          "page_size": 101
+        },
+        "status_code": 422
+      },
+      {
+        "case": "page_invalid_type",
+        "detail": "page - Input should be a valid integer, unable to parse string as an integer",
+        "errors": [
+          {
+            "loc": [
+              "page"
+            ],
+            "msg": "Input should be a valid integer, unable to parse string as an integer",
+            "type": "int_parsing"
+          }
+        ],
+        "input": {
+          "page": "nope"
+        },
+        "status_code": 422
+      },
+      {
+        "case": "direction_too_long",
+        "detail": "direction - String should have at most 8 characters",
+        "errors": [
+          {
+            "loc": [
+              "direction"
+            ],
+            "msg": "String should have at most 8 characters",
+            "type": "string_too_long"
+          }
+        ],
+        "input": {
+          "direction": "forward-way-too-long"
+        },
+        "status_code": 422
+      },
+      {
+        "case": "extra_field",
+        "detail": "extra - Extra inputs are not permitted",
+        "errors": [
+          {
+            "loc": [
+              "extra"
+            ],
+            "msg": "Extra inputs are not permitted",
+            "type": "extra_forbidden"
+          }
+        ],
+        "input": {
+          "extra": "x"
+        },
+        "status_code": 422
+      }
+    ],
+    "GallerySelectionFilterRequest": [
+      {
+        "case": "extra",
+        "detail": "x - Extra inputs are not permitted",
+        "errors": [
+          {
+            "loc": [
+              "x"
+            ],
+            "msg": "Extra inputs are not permitted",
+            "type": "extra_forbidden"
+          }
+        ],
+        "input": {
+          "x": 1
+        },
+        "status_code": 422
+      }
+    ],
+    "GallerySelectionTokenRequest": [
+      {
+        "case": "extra",
+        "detail": "x - Extra inputs are not permitted",
+        "errors": [
+          {
+            "loc": [
+              "x"
+            ],
+            "msg": "Extra inputs are not permitted",
+            "type": "extra_forbidden"
+          }
+        ],
+        "input": {
+          "x": 1
+        },
+        "status_code": 422
+      }
+    ],
+    "GallerySyncRequest": [
+      {
+        "case": "extra",
+        "detail": "x - Extra inputs are not permitted",
+        "errors": [
+          {
+            "loc": [
+              "x"
+            ],
+            "msg": "Extra inputs are not permitted",
+            "type": "extra_forbidden"
+          }
+        ],
+        "input": {
+          "x": 1
+        },
+        "status_code": 422
+      }
+    ],
+    "GalleryThumbnailStatusRequest": [
+      {
+        "case": "empty",
+        "detail": "ids - List should have at least 1 item after validation, not 0",
+        "errors": [
+          {
+            "loc": [
+              "ids"
+            ],
+            "msg": "List should have at least 1 item after validation, not 0",
+            "type": "too_short"
+          }
+        ],
+        "input": {
+          "ids": []
+        },
+        "status_code": 422
+      },
+      {
+        "case": "dup",
+        "detail": "ids - ids must not contain duplicates",
+        "errors": [
+          {
+            "loc": [
+              "ids"
+            ],
+            "msg": "Value error, ids must not contain duplicates",
+            "type": "value_error"
+          }
+        ],
+        "input": {
+          "ids": [
+            "a",
+            "a"
+          ]
+        },
+        "status_code": 422
+      }
+    ],
+    "GenerateRequest": [
+      {
+        "case": "missing_prompt",
+        "detail": "prompt - Field required",
+        "errors": [
+          {
+            "loc": [
+              "prompt"
+            ],
+            "msg": "Field required",
+            "type": "missing"
+          }
+        ],
+        "input": {},
+        "status_code": 422
+      },
+      {
+        "case": "empty_prompt",
+        "detail": "prompt - String should have at least 1 character",
+        "errors": [
+          {
+            "loc": [
+              "prompt"
+            ],
+            "msg": "String should have at least 1 character",
+            "type": "string_too_short"
+          }
+        ],
+        "input": {
+          "prompt": ""
+        },
+        "status_code": 422
+      },
+      {
+        "case": "whitespace_prompt",
+        "detail": "prompt - prompt must not be empty",
+        "errors": [
+          {
+            "loc": [
+              "prompt"
+            ],
+            "msg": "Value error, prompt must not be empty",
+            "type": "value_error"
+          }
+        ],
+        "input": {
+          "prompt": "   "
+        },
+        "status_code": 422
+      },
+      {
+        "case": "extra_field",
+        "detail": "unknown_flag - Extra inputs are not permitted",
+        "errors": [
+          {
+            "loc": [
+              "unknown_flag"
+            ],
+            "msg": "Extra inputs are not permitted",
+            "type": "extra_forbidden"
+          }
+        ],
+        "input": {
+          "prompt": "hi",
+          "unknown_flag": 1
+        },
+        "status_code": 422
+      },
+      {
+        "case": "n_too_low",
+        "detail": "n - Input should be greater than or equal to 1",
+        "errors": [
+          {
+            "loc": [
+              "n"
+            ],
+            "msg": "Input should be greater than or equal to 1",
+            "type": "greater_than_equal"
+          }
+        ],
+        "input": {
+          "n": 0,
+          "prompt": "hi"
+        },
+        "status_code": 422
+      },
+      {
+        "case": "n_too_high",
+        "detail": "n - Input should be less than or equal to 10",
+        "errors": [
+          {
+            "loc": [
+              "n"
+            ],
+            "msg": "Input should be less than or equal to 10",
+            "type": "less_than_equal"
+          }
+        ],
+        "input": {
+          "n": 11,
+          "prompt": "hi"
+        },
+        "status_code": 422
+      },
+      {
+        "case": "n_invalid_type",
+        "detail": "n - Input should be a valid integer, unable to parse string as an integer",
+        "errors": [
+          {
+            "loc": [
+              "n"
+            ],
+            "msg": "Input should be a valid integer, unable to parse string as an integer",
+            "type": "int_parsing"
+          }
+        ],
+        "input": {
+          "n": "abc",
+          "prompt": "hi"
+        },
+        "status_code": 422
+      },
+      {
+        "case": "bad_quality",
+        "detail": "quality - Input should be 'auto', 'low', 'medium', 'high', 'xhigh' or 'max'",
+        "errors": [
+          {
+            "loc": [
+              "quality"
+            ],
+            "msg": "Input should be 'auto', 'low', 'medium', 'high', 'xhigh' or 'max'",
+            "type": "literal_error"
+          }
+        ],
+        "input": {
+          "prompt": "hi",
+          "quality": "ultra"
+        },
+        "status_code": 422
+      },
+      {
+        "case": "bad_output_format",
+        "detail": "output_format - Input should be 'png', 'jpeg', 'webp', 'svg' or 'gif'",
+        "errors": [
+          {
+            "loc": [
+              "output_format"
+            ],
+            "msg": "Input should be 'png', 'jpeg', 'webp', 'svg' or 'gif'",
+            "type": "literal_error"
+          }
+        ],
+        "input": {
+          "output_format": "bmp",
+          "prompt": "hi"
+        },
+        "status_code": 422
+      },
+      {
+        "case": "bad_size_format",
+        "detail": "size must be 'auto' or formatted as WIDTHxHEIGHT",
+        "errors": [
+          {
+            "loc": [],
+            "msg": "Value error, size must be 'auto' or formatted as WIDTHxHEIGHT",
+            "type": "value_error"
+          }
+        ],
+        "input": {
+          "prompt": "hi",
+          "size": "not-a-size"
+        },
+        "status_code": 422
+      },
+      {
+        "case": "bad_size_multiple_of_16",
+        "detail": "size width and height must be multiples of 16",
+        "errors": [
+          {
+            "loc": [],
+            "msg": "Value error, size width and height must be multiples of 16",
+            "type": "value_error"
+          }
+        ],
+        "input": {
+          "prompt": "hi",
+          "size": "1001x1001"
+        },
+        "status_code": 422
+      },
+      {
+        "case": "bad_size_too_small",
+        "detail": "size total pixels must be at least 655360",
+        "errors": [
+          {
+            "loc": [],
+            "msg": "Value error, size total pixels must be at least 655360",
+            "type": "value_error"
+          }
+        ],
+        "input": {
+          "prompt": "hi",
+          "size": "256x256"
+        },
+        "status_code": 422
+      },
+      {
+        "case": "frame_fields_non_gif",
+        "detail": "frame fields are GIF-only",
+        "errors": [
+          {
+            "loc": [],
+            "msg": "Value error, frame fields are GIF-only",
+            "type": "value_error"
+          }
+        ],
+        "input": {
+          "frame_count": 4,
+          "prompt": "hi"
+        },
+        "status_code": 422
+      },
+      {
+        "case": "svg_n_gt_1",
+        "detail": "SVG requires n=1",
+        "errors": [
+          {
+            "loc": [],
+            "msg": "Value error, SVG requires n=1",
+            "type": "value_error"
+          }
+        ],
+        "input": {
+          "n": 2,
+          "output_format": "svg",
+          "prompt": "hi"
+        },
+        "status_code": 422
+      },
+      {
+        "case": "gif_bad_duration_step",
+        "detail": "frame_duration_ms must be a multiple of 10",
+        "errors": [
+          {
+            "loc": [],
+            "msg": "Value error, frame_duration_ms must be a multiple of 10",
+            "type": "value_error"
+          }
+        ],
+        "input": {
+          "frame_duration_ms": 25,
+          "output_format": "gif",
+          "prompt": "hi"
+        },
+        "status_code": 422
+      }
+    ],
+    "NodeImageSettingsRequest": [
+      {
+        "case": "extra",
+        "detail": "x - Extra inputs are not permitted",
+        "errors": [
+          {
+            "loc": [
+              "x"
+            ],
+            "msg": "Extra inputs are not permitted",
+            "type": "extra_forbidden"
+          }
+        ],
+        "input": {
+          "x": 1
+        },
+        "status_code": 422
+      }
+    ],
+    "OverallConfigUpdateItem": [
+      {
+        "case": "clear_with_value",
+        "detail": "clear_override cannot be combined with value",
+        "errors": [
+          {
+            "loc": [],
+            "msg": "Value error, clear_override cannot be combined with value",
+            "type": "value_error"
+          }
+        ],
+        "input": {
+          "clear_override": true,
+          "name": "K",
+          "value": "v"
+        },
+        "status_code": 422
+      }
+    ],
+    "OverallConfigUpdateRequest": [
+      {
+        "case": "extra_field",
+        "detail": "extra - Extra inputs are not permitted",
+        "errors": [
+          {
+            "loc": [
+              "extra"
+            ],
+            "msg": "Extra inputs are not permitted",
+            "type": "extra_forbidden"
+          }
+        ],
+        "input": {
+          "extra": 1,
+          "updates": []
+        },
+        "status_code": 422
+      },
+      {
+        "case": "item_missing_name",
+        "detail": "updates.0.name - Field required",
+        "errors": [
+          {
+            "loc": [
+              "updates",
+              "0",
+              "name"
+            ],
+            "msg": "Field required",
+            "type": "missing"
+          }
+        ],
+        "input": {
+          "updates": [
+            {}
+          ]
+        },
+        "status_code": 422
+      },
+      {
+        "case": "item_empty_name",
+        "detail": "updates.0.name - String should have at least 1 character",
+        "errors": [
+          {
+            "loc": [
+              "updates",
+              "0",
+              "name"
+            ],
+            "msg": "String should have at least 1 character",
+            "type": "string_too_short"
+          }
+        ],
+        "input": {
+          "updates": [
+            {
+              "name": ""
+            }
+          ]
+        },
+        "status_code": 422
+      },
+      {
+        "case": "item_clear_and_value",
+        "detail": "updates.0 - clear_override cannot be combined with value",
+        "errors": [
+          {
+            "loc": [
+              "updates",
+              "0"
+            ],
+            "msg": "Value error, clear_override cannot be combined with value",
+            "type": "value_error"
+          }
+        ],
+        "input": {
+          "updates": [
+            {
+              "clear_override": true,
+              "name": "ENABLE_METRICS",
+              "value": true
+            }
+          ]
+        },
+        "status_code": 422
+      },
+      {
+        "case": "item_extra_field",
+        "detail": "updates.0.extra - Extra inputs are not permitted",
+        "errors": [
+          {
+            "loc": [
+              "updates",
+              "0",
+              "extra"
+            ],
+            "msg": "Extra inputs are not permitted",
+            "type": "extra_forbidden"
+          }
+        ],
+        "input": {
+          "updates": [
+            {
+              "extra": 1,
+              "name": "ENABLE_METRICS"
+            }
+          ]
+        },
+        "status_code": 422
+      }
+    ],
+    "PresetCreateRequest": [
+      {
+        "case": "bad_url",
+        "detail": "api_url - API URL must use https://",
+        "errors": [
+          {
+            "loc": [
+              "api_url"
+            ],
+            "msg": "Value error, API URL must use https://",
+            "type": "value_error"
+          }
+        ],
+        "input": {
+          "api_url": "http://127.0.0.1/api"
+        },
+        "status_code": 422
+      },
+      {
+        "case": "extra",
+        "detail": "x - Extra inputs are not permitted",
+        "errors": [
+          {
+            "loc": [
+              "x"
+            ],
+            "msg": "Extra inputs are not permitted",
+            "type": "extra_forbidden"
+          }
+        ],
+        "input": {
+          "x": 1
+        },
+        "status_code": 422
+      }
+    ],
+    "PresetExportItem": [
+      {
+        "case": "missing",
+        "detail": "name - Field required; api_url - Field required",
+        "errors": [
+          {
+            "loc": [
+              "name"
+            ],
+            "msg": "Field required",
+            "type": "missing"
+          },
+          {
+            "loc": [
+              "api_url"
+            ],
+            "msg": "Field required",
+            "type": "missing"
+          }
+        ],
+        "input": {},
+        "status_code": 422
+      },
+      {
+        "case": "bad_url",
+        "detail": "api_url - API URL must use https://",
+        "errors": [
+          {
+            "loc": [
+              "api_url"
+            ],
+            "msg": "Value error, API URL must use https://",
+            "type": "value_error"
+          }
+        ],
+        "input": {
+          "api_url": "ftp://example.com",
+          "name": "p"
+        },
+        "status_code": 422
+      }
+    ],
+    "PresetExportPackage": [
+      {
+        "case": "empty_presets",
+        "detail": "presets - List should have at least 1 item after validation, not 0",
+        "errors": [
+          {
+            "loc": [
+              "presets"
+            ],
+            "msg": "List should have at least 1 item after validation, not 0",
+            "type": "too_short"
+          }
+        ],
+        "input": {
+          "presets": []
+        },
+        "status_code": 422
+      },
+      {
+        "case": "bad_format",
+        "detail": "format - Input should be 'gpt-image-panel-presets'; presets - List should have at least 1 item after validation, not 0",
+        "errors": [
+          {
+            "loc": [
+              "format"
+            ],
+            "msg": "Input should be 'gpt-image-panel-presets'",
+            "type": "literal_error"
+          },
+          {
+            "loc": [
+              "presets"
+            ],
+            "msg": "List should have at least 1 item after validation, not 0",
+            "type": "too_short"
+          }
+        ],
+        "input": {
+          "format": "other",
+          "presets": []
+        },
+        "status_code": 422
+      }
+    ],
+    "PresetExportRequest": [
+      {
+        "case": "missing",
+        "detail": "preset_id - Field required",
+        "errors": [
+          {
+            "loc": [
+              "preset_id"
+            ],
+            "msg": "Field required",
+            "type": "missing"
+          }
+        ],
+        "input": {},
+        "status_code": 422
+      },
+      {
+        "case": "empty_id",
+        "detail": "preset_id - String should have at least 1 character",
+        "errors": [
+          {
+            "loc": [
+              "preset_id"
+            ],
+            "msg": "String should have at least 1 character",
+            "type": "string_too_short"
+          }
+        ],
+        "input": {
+          "preset_id": ""
+        },
+        "status_code": 422
+      }
+    ],
+    "PresetImportApplyItem": [
+      {
+        "case": "bad_index",
+        "detail": "index - Input should be greater than or equal to 0",
+        "errors": [
+          {
+            "loc": [
+              "index"
+            ],
+            "msg": "Input should be greater than or equal to 0",
+            "type": "greater_than_equal"
+          }
+        ],
+        "input": {
+          "index": -1
+        },
+        "status_code": 422
+      },
+      {
+        "case": "bad_action",
+        "detail": "action - Input should be 'create', 'update' or 'skip'",
+        "errors": [
+          {
+            "loc": [
+              "action"
+            ],
+            "msg": "Input should be 'create', 'update' or 'skip'",
+            "type": "literal_error"
+          }
+        ],
+        "input": {
+          "action": "delete",
+          "index": 0
+        },
+        "status_code": 422
+      }
+    ],
+    "PresetImportApplyRequest": [
+      {
+        "case": "extra",
+        "detail": "x - Extra inputs are not permitted",
+        "errors": [
+          {
+            "loc": [
+              "x"
+            ],
+            "msg": "Extra inputs are not permitted",
+            "type": "extra_forbidden"
+          }
+        ],
+        "input": {
+          "x": 1
+        },
+        "status_code": 422
+      }
+    ],
+    "PresetImportPreviewRequest": [
+      {
+        "case": "extra",
+        "detail": "x - Extra inputs are not permitted",
+        "errors": [
+          {
+            "loc": [
+              "x"
+            ],
+            "msg": "Extra inputs are not permitted",
+            "type": "extra_forbidden"
+          }
+        ],
+        "input": {
+          "x": 1
+        },
+        "status_code": 422
+      }
+    ],
+    "PresetOrderRequest": [
+      {
+        "case": "empty",
+        "detail": "preset_ids - List should have at least 1 item after validation, not 0",
+        "errors": [
+          {
+            "loc": [
+              "preset_ids"
+            ],
+            "msg": "List should have at least 1 item after validation, not 0",
+            "type": "too_short"
+          }
+        ],
+        "input": {
+          "preset_ids": []
+        },
+        "status_code": 422
+      }
+    ],
+    "PromptOptimizeRequest": [
+      {
+        "case": "missing",
+        "detail": "prompt - Field required",
+        "errors": [
+          {
+            "loc": [
+              "prompt"
+            ],
+            "msg": "Field required",
+            "type": "missing"
+          }
+        ],
+        "input": {},
+        "status_code": 422
+      },
+      {
+        "case": "bad_lang",
+        "detail": "target_language - Input should be 'en', 'zh-CN' or 'same'",
+        "errors": [
+          {
+            "loc": [
+              "target_language"
+            ],
+            "msg": "Input should be 'en', 'zh-CN' or 'same'",
+            "type": "literal_error"
+          }
+        ],
+        "input": {
+          "prompt": "hi",
+          "target_language": "fr"
+        },
+        "status_code": 422
+      }
+    ],
+    "PromptOptimizerSettingsRequest": [
+      {
+        "case": "bad_timeout",
+        "detail": "timeout_seconds - Input should be greater than or equal to 1",
+        "errors": [
+          {
+            "loc": [
+              "timeout_seconds"
+            ],
+            "msg": "Input should be greater than or equal to 1",
+            "type": "greater_than_equal"
+          }
+        ],
+        "input": {
+          "timeout_seconds": 0
+        },
+        "status_code": 422
+      }
+    ],
+    "PromptOptimizerSystemPromptRequest": [
+      {
+        "case": "missing",
+        "detail": "system_prompt - Field required",
+        "errors": [
+          {
+            "loc": [
+              "system_prompt"
+            ],
+            "msg": "Field required",
+            "type": "missing"
+          }
+        ],
+        "input": {},
+        "status_code": 422
+      },
+      {
+        "case": "blank",
+        "detail": "system_prompt - system_prompt must not be empty",
+        "errors": [
+          {
+            "loc": [
+              "system_prompt"
+            ],
+            "msg": "Value error, system_prompt must not be empty",
+            "type": "value_error"
+          }
+        ],
+        "input": {
+          "system_prompt": " "
+        },
+        "status_code": 422
+      }
+    ],
+    "PromptSnippetCreateRequest": [
+      {
+        "case": "missing_all",
+        "detail": "title - Field required; prompt - Field required",
+        "errors": [
+          {
+            "loc": [
+              "title"
+            ],
+            "msg": "Field required",
+            "type": "missing"
+          },
+          {
+            "loc": [
+              "prompt"
+            ],
+            "msg": "Field required",
+            "type": "missing"
+          }
+        ],
+        "input": {},
+        "status_code": 422
+      },
+      {
+        "case": "empty_title",
+        "detail": "title - String should have at least 1 character",
+        "errors": [
+          {
+            "loc": [
+              "title"
+            ],
+            "msg": "String should have at least 1 character",
+            "type": "string_too_short"
+          }
+        ],
+        "input": {
+          "prompt": "p",
+          "title": ""
+        },
+        "status_code": 422
+      },
+      {
+        "case": "whitespace_prompt",
+        "detail": "prompt - value must not be empty",
+        "errors": [
+          {
+            "loc": [
+              "prompt"
+            ],
+            "msg": "Value error, value must not be empty",
+            "type": "value_error"
+          }
+        ],
+        "input": {
+          "prompt": "   ",
+          "title": "t"
+        },
+        "status_code": 422
+      },
+      {
+        "case": "extra_field",
+        "detail": "extra - Extra inputs are not permitted",
+        "errors": [
+          {
+            "loc": [
+              "extra"
+            ],
+            "msg": "Extra inputs are not permitted",
+            "type": "extra_forbidden"
+          }
+        ],
+        "input": {
+          "extra": 1,
+          "prompt": "p",
+          "title": "t"
+        },
+        "status_code": 422
+      }
+    ],
+    "PromptSnippetSearchRequest": [
+      {
+        "case": "extra",
+        "detail": "x - Extra inputs are not permitted",
+        "errors": [
+          {
+            "loc": [
+              "x"
+            ],
+            "msg": "Extra inputs are not permitted",
+            "type": "extra_forbidden"
+          }
+        ],
+        "input": {
+          "x": 1
+        },
+        "status_code": 422
+      }
+    ],
+    "PromptSnippetUpdateRequest": [
+      {
+        "case": "blank_title",
+        "detail": "title - value must not be empty",
+        "errors": [
+          {
+            "loc": [
+              "title"
+            ],
+            "msg": "Value error, value must not be empty",
+            "type": "value_error"
+          }
+        ],
+        "input": {
+          "title": " "
+        },
+        "status_code": 422
+      }
+    ],
+    "ProviderAuth": [
+      {
+        "case": "extra",
+        "detail": "x - Extra inputs are not permitted",
+        "errors": [
+          {
+            "loc": [
+              "x"
+            ],
+            "msg": "Extra inputs are not permitted",
+            "type": "extra_forbidden"
+          }
+        ],
+        "input": {
+          "x": 1
+        },
+        "status_code": 422
+      }
+    ],
+    "ProviderCancel": [
+      {
+        "case": "extra",
+        "detail": "url_path - Field required; x - Extra inputs are not permitted",
+        "errors": [
+          {
+            "loc": [
+              "url_path"
+            ],
+            "msg": "Field required",
+            "type": "missing"
+          },
+          {
+            "loc": [
+              "x"
+            ],
+            "msg": "Extra inputs are not permitted",
+            "type": "extra_forbidden"
+          }
+        ],
+        "input": {
+          "x": 1
+        },
+        "status_code": 422
+      }
+    ],
+    "ProviderCancelV2": [
+      {
+        "case": "missing_required",
+        "detail": "cancel needs either url_path or task_id_path with url_template",
+        "errors": [
+          {
+            "loc": [],
+            "msg": "Value error, cancel needs either url_path or task_id_path with url_template",
+            "type": "value_error"
+          }
+        ],
+        "input": {},
+        "status_code": 422
+      }
+    ],
+    "ProviderCapabilitiesV2": [
+      {
+        "case": "extra",
+        "detail": "x - Extra inputs are not permitted",
+        "errors": [
+          {
+            "loc": [
+              "x"
+            ],
+            "msg": "Extra inputs are not permitted",
+            "type": "extra_forbidden"
+          }
+        ],
+        "input": {
+          "x": 1
+        },
+        "status_code": 422
+      }
+    ],
+    "ProviderConfig": [
+      {
+        "case": "missing_required",
+        "detail": "submit - Field required; poll - Field required; result - Field required",
+        "errors": [
+          {
+            "loc": [
+              "submit"
+            ],
+            "msg": "Field required",
+            "type": "missing"
+          },
+          {
+            "loc": [
+              "poll"
+            ],
+            "msg": "Field required",
+            "type": "missing"
+          },
+          {
+            "loc": [
+              "result"
+            ],
+            "msg": "Field required",
+            "type": "missing"
+          }
+        ],
+        "input": {},
+        "status_code": 422
+      },
+      {
+        "case": "bad_version",
+        "detail": "version - Input should be 1; auth.mode - Extra inputs are not permitted; submit - Field required; poll.url_path - Field required; poll.status_path - Field required; poll.done - Field required; poll.path - Extra inputs are not permitted; result.images_path - Field required",
+        "errors": [
+          {
+            "loc": [
+              "version"
+            ],
+            "msg": "Input should be 1",
+            "type": "literal_error"
+          },
+          {
+            "loc": [
+              "auth",
+              "mode"
+            ],
+            "msg": "Extra inputs are not permitted",
+            "type": "extra_forbidden"
+          },
+          {
+            "loc": [
+              "submit",
+              "body"
+            ],
+            "msg": "Field required",
+            "type": "missing"
+          },
+          {
+            "loc": [
+              "poll",
+              "url_path"
+            ],
+            "msg": "Field required",
+            "type": "missing"
+          },
+          {
+            "loc": [
+              "poll",
+              "status_path"
+            ],
+            "msg": "Field required",
+            "type": "missing"
+          },
+          {
+            "loc": [
+              "poll",
+              "done"
+            ],
+            "msg": "Field required",
+            "type": "missing"
+          },
+          {
+            "loc": [
+              "poll",
+              "path"
+            ],
+            "msg": "Extra inputs are not permitted",
+            "type": "extra_forbidden"
+          },
+          {
+            "loc": [
+              "result",
+              "images_path"
+            ],
+            "msg": "Field required",
+            "type": "missing"
+          }
+        ],
+        "input": {
+          "auth": {
+            "mode": "bearer"
+          },
+          "poll": {
+            "path": "/poll/{{task_id}}"
+          },
+          "result": {},
+          "submit": {
+            "path": "/submit"
+          },
+          "version": 99
+        },
+        "status_code": 422
+      }
+    ],
+    "ProviderConfigV2": [
+      {
+        "case": "missing_required",
+        "detail": "version - Field required; submit - Field required; result - Field required",
+        "errors": [
+          {
+            "loc": [
+              "version"
+            ],
+            "msg": "Field required",
+            "type": "missing"
+          },
+          {
+            "loc": [
+              "submit"
+            ],
+            "msg": "Field required",
+            "type": "missing"
+          },
+          {
+            "loc": [
+              "result"
+            ],
+            "msg": "Field required",
+            "type": "missing"
+          }
+        ],
+        "input": {},
+        "status_code": 422
+      },
+      {
+        "case": "bad_version",
+        "detail": "version - Input should be 2; auth.mode - Extra inputs are not permitted; submit - Field required; poll.done - Field required; poll.path - Extra inputs are not permitted; poll.done_values - Extra inputs are not permitted; poll.failed_values - Extra inputs are not permitted",
+        "errors": [
+          {
+            "loc": [
+              "version"
+            ],
+            "msg": "Input should be 2",
+            "type": "literal_error"
+          },
+          {
+            "loc": [
+              "auth",
+              "mode"
+            ],
+            "msg": "Extra inputs are not permitted",
+            "type": "extra_forbidden"
+          },
+          {
+            "loc": [
+              "submit",
+              "body"
+            ],
+            "msg": "Field required",
+            "type": "missing"
+          },
+          {
+            "loc": [
+              "poll",
+              "done"
+            ],
+            "msg": "Field required",
+            "type": "missing"
+          },
+          {
+            "loc": [
+              "poll",
+              "path"
+            ],
+            "msg": "Extra inputs are not permitted",
+            "type": "extra_forbidden"
+          },
+          {
+            "loc": [
+              "poll",
+              "done_values"
+            ],
+            "msg": "Extra inputs are not permitted",
+            "type": "extra_forbidden"
+          },
+          {
+            "loc": [
+              "poll",
+              "failed_values"
+            ],
+            "msg": "Extra inputs are not permitted",
+            "type": "extra_forbidden"
+          }
+        ],
+        "input": {
+          "auth": {
+            "mode": "bearer"
+          },
+          "poll": {
+            "done_values": [
+              "done"
+            ],
+            "failed_values": [
+              "err"
+            ],
+            "path": "/poll/{{task_id}}",
+            "status_path": "$.status"
+          },
+          "result": {
+            "image_kind": "url",
+            "images_path": "$.images"
+          },
+          "submit": {
+            "path": "/submit"
+          },
+          "version": 1
+        },
+        "status_code": 422
+      }
+    ],
+    "ProviderEditFilesV2": [
+      {
+        "case": "bad_images_field",
+        "detail": "images - edit_submit.files.images must be a form field name (letters, digits, . _ -)",
+        "errors": [
+          {
+            "loc": [
+              "images"
+            ],
+            "msg": "Value error, edit_submit.files.images must be a form field name (letters, digits, . _ -)",
+            "type": "value_error"
+          }
+        ],
+        "input": {
+          "images": "bad field!"
+        },
+        "status_code": 422
+      }
+    ],
+    "ProviderEditSubmitV2": [
+      {
+        "case": "bad_path",
+        "detail": "path - edit_submit.path must be a plain path starting with '/' that may contain {{model}}",
+        "errors": [
+          {
+            "loc": [
+              "path"
+            ],
+            "msg": "Value error, edit_submit.path must be a plain path starting with '/' that may contain {{model}}",
+            "type": "value_error"
+          }
+        ],
+        "input": {
+          "path": "relative/path"
+        },
+        "status_code": 422
+      }
+    ],
+    "ProviderMappingValidateRequest": [
+      {
+        "case": "extra",
+        "detail": "x - Extra inputs are not permitted",
+        "errors": [
+          {
+            "loc": [
+              "x"
+            ],
+            "msg": "Extra inputs are not permitted",
+            "type": "extra_forbidden"
+          }
+        ],
+        "input": {
+          "x": 1
+        },
+        "status_code": 422
+      }
+    ],
+    "ProviderPoll": [
+      {
+        "case": "missing_path",
+        "detail": "url_path - Field required; status_path - Field required; done - Field required",
+        "errors": [
+          {
+            "loc": [
+              "url_path"
+            ],
+            "msg": "Field required",
+            "type": "missing"
+          },
+          {
+            "loc": [
+              "status_path"
+            ],
+            "msg": "Field required",
+            "type": "missing"
+          },
+          {
+            "loc": [
+              "done"
+            ],
+            "msg": "Field required",
+            "type": "missing"
+          }
+        ],
+        "input": {},
+        "status_code": 422
+      }
+    ],
+    "ProviderPollV2": [
+      {
+        "case": "missing_required",
+        "detail": "status_path - Field required; done - Field required",
+        "errors": [
+          {
+            "loc": [
+              "status_path"
+            ],
+            "msg": "Field required",
+            "type": "missing"
+          },
+          {
+            "loc": [
+              "done"
+            ],
+            "msg": "Field required",
+            "type": "missing"
+          }
+        ],
+        "input": {},
+        "status_code": 422
+      }
+    ],
+    "ProviderResult": [
+      {
+        "case": "bad_timeout",
+        "detail": "images_path - Field required; timeout_seconds - Extra inputs are not permitted",
+        "errors": [
+          {
+            "loc": [
+              "images_path"
+            ],
+            "msg": "Field required",
+            "type": "missing"
+          },
+          {
+            "loc": [
+              "timeout_seconds"
+            ],
+            "msg": "Extra inputs are not permitted",
+            "type": "extra_forbidden"
+          }
+        ],
+        "input": {
+          "timeout_seconds": 0
+        },
+        "status_code": 422
+      }
+    ],
+    "ProviderResultV2": [
+      {
+        "case": "missing_required",
+        "detail": "images_path - Field required",
+        "errors": [
+          {
+            "loc": [
+              "images_path"
+            ],
+            "msg": "Field required",
+            "type": "missing"
+          }
+        ],
+        "input": {},
+        "status_code": 422
+      }
+    ],
+    "ProviderSubmit": [
+      {
+        "case": "missing_path",
+        "detail": "Field required",
+        "errors": [
+          {
+            "loc": [
+              "body"
+            ],
+            "msg": "Field required",
+            "type": "missing"
+          }
+        ],
+        "input": {},
+        "status_code": 422
+      },
+      {
+        "case": "bad_method",
+        "detail": "Field required; method - Extra inputs are not permitted",
+        "errors": [
+          {
+            "loc": [
+              "body"
+            ],
+            "msg": "Field required",
+            "type": "missing"
+          },
+          {
+            "loc": [
+              "method"
+            ],
+            "msg": "Extra inputs are not permitted",
+            "type": "extra_forbidden"
+          }
+        ],
+        "input": {
+          "method": "DELETE",
+          "path": "/x"
+        },
+        "status_code": 422
+      }
+    ],
+    "ProviderSubmitV2": [
+      {
+        "case": "missing_path",
+        "detail": "Field required",
+        "errors": [
+          {
+            "loc": [
+              "body"
+            ],
+            "msg": "Field required",
+            "type": "missing"
+          }
+        ],
+        "input": {},
+        "status_code": 422
+      }
+    ],
+    "R2BackupSettingsRequest": [
+      {
+        "case": "lax_string_int_rejected",
+        "detail": "sync_interval_hours - Input should be a valid integer",
+        "errors": [
+          {
+            "loc": [
+              "sync_interval_hours"
+            ],
+            "msg": "Input should be a valid integer",
+            "type": "int_type"
+          }
+        ],
+        "input": {
+          "sync_interval_hours": "5"
+        },
+        "status_code": 422
+      }
+    ],
+    "SettingsRequest": [
+      {
+        "case": "missing_api_url",
+        "detail": "api_url - Field required",
+        "errors": [
+          {
+            "loc": [
+              "api_url"
+            ],
+            "msg": "Field required",
+            "type": "missing"
+          }
+        ],
+        "input": {},
+        "status_code": 422
+      },
+      {
+        "case": "http_api_url",
+        "detail": "api_url - API URL must use https://",
+        "errors": [
+          {
+            "loc": [
+              "api_url"
+            ],
+            "msg": "Value error, API URL must use https://",
+            "type": "value_error"
+          }
+        ],
+        "input": {
+          "api_url": "http://example.com"
+        },
+        "status_code": 422
+      }
+    ]
+  }
+}

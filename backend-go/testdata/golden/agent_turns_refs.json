@@ -1,0 +1,145 @@
+{
+  "cases": [
+    {
+      "alias": "hero",
+      "matched": true,
+      "span": [
+        0,
+        5
+      ],
+      "text": "@hero look here"
+    },
+    {
+      "alias": "hero",
+      "matched": true,
+      "span": [
+        5,
+        10
+      ],
+      "text": "Look @hero, please"
+    },
+    {
+      "alias": "hero",
+      "matched": false,
+      "span": null,
+      "text": "email@hero should not match"
+    },
+    {
+      "alias": "hero",
+      "matched": true,
+      "span": [
+        29,
+        34
+      ],
+      "text": "@hero-extra should not match @hero"
+    },
+    {
+      "alias": "hero",
+      "matched": false,
+      "span": null,
+      "text": "@hero-1!"
+    },
+    {
+      "alias": "hero",
+      "matched": false,
+      "span": null,
+      "text": "(@角色_A)和@hero"
+    },
+    {
+      "alias": "hero",
+      "matched": true,
+      "span": [
+        0,
+        5
+      ],
+      "text": "@HERO case insensitive"
+    },
+    {
+      "alias": "hero-1",
+      "matched": false,
+      "span": null,
+      "text": "@hero look here"
+    },
+    {
+      "alias": "hero-1",
+      "matched": false,
+      "span": null,
+      "text": "Look @hero, please"
+    },
+    {
+      "alias": "hero-1",
+      "matched": false,
+      "span": null,
+      "text": "email@hero should not match"
+    },
+    {
+      "alias": "hero-1",
+      "matched": false,
+      "span": null,
+      "text": "@hero-extra should not match @hero"
+    },
+    {
+      "alias": "hero-1",
+      "matched": true,
+      "span": [
+        0,
+        7
+      ],
+      "text": "@hero-1!"
+    },
+    {
+      "alias": "hero-1",
+      "matched": false,
+      "span": null,
+      "text": "(@角色_A)和@hero"
+    },
+    {
+      "alias": "hero-1",
+      "matched": false,
+      "span": null,
+      "text": "@HERO case insensitive"
+    },
+    {
+      "alias": "角色_A",
+      "matched": false,
+      "span": null,
+      "text": "@hero look here"
+    },
+    {
+      "alias": "角色_A",
+      "matched": false,
+      "span": null,
+      "text": "Look @hero, please"
+    },
+    {
+      "alias": "角色_A",
+      "matched": false,
+      "span": null,
+      "text": "email@hero should not match"
+    },
+    {
+      "alias": "角色_A",
+      "matched": false,
+      "span": null,
+      "text": "@hero-extra should not match @hero"
+    },
+    {
+      "alias": "角色_A",
+      "matched": false,
+      "span": null,
+      "text": "@hero-1!"
+    },
+    {
+      "alias": "角色_A",
+      "matched": false,
+      "span": null,
+      "text": "(@角色_A)和@hero"
+    },
+    {
+      "alias": "角色_A",
+      "matched": false,
+      "span": null,
+      "text": "@HERO case insensitive"
+    }
+  ]
+}

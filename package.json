@@ -3,10 +3,10 @@
     "frontend:dev": "npm --prefix frontend run dev",
     "frontend:build": "npm --prefix frontend run build",
     "frontend:check": "npm --prefix frontend run check",
-    "backend:dev": "granian --interface asgi backend.app.main:app --host 0.0.0.0 --port 9090 --reload",
-    "test:contract": ".venv/bin/python -m pytest backend/tests/test_*_contract.py -q",
+    "backend:dev": "cd backend-go && GRANIAN_HOST=0.0.0.0 GRANIAN_PORT=9090 go run -tags sqlite_fts5 ./cmd/gpt-image-panel serve",
+    "test:contract": ".venv/bin/python -m pytest backend/tests -q",
     "test:e2e": "npm --prefix frontend run test:e2e",
-    "test:e2e:perf": "npm --prefix frontend run test:e2e:perf",
-    "test:perf": "RUN_PERFORMANCE_TESTS=true .venv/bin/python -m pytest backend/tests/test_performance.py -q"
+    "test:e2e:live": "npm --prefix frontend run test:e2e:live",
+    "test:e2e:perf": "npm --prefix frontend run test:e2e:perf"
   }
 }

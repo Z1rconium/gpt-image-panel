@@ -54,6 +54,11 @@ playwright-report/
 /frontend/.playwright-browsers/
 .commandcode
 
+# Go build outputs
+backend-go/bin/
+backend-go/internal/api/frontendembed/dist/*
+!backend-go/internal/api/frontendembed/dist/.gitkeep
+
 # Local review artifacts
 /reviews/
 

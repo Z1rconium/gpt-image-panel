@@ -1,28 +1,21 @@
-import socket
-
 import pytest
 
-from backend.tests.support.contract import client, patch_upstream
+from backend.tests.support.contract import _go_test_client
+from backend.tests.support.fake_upstream import FakeUpstreamServer
 
-__all__ = ["client", "patch_upstream"]
+
+@pytest.fixture()
+def fake_upstream():
+    with FakeUpstreamServer() as server:
+        yield server
 
 
-@pytest.fixture(autouse=True)
-def example_host_dns(monkeypatch):
-    """Mock service fixtures must not depend on the host's DNS or VPN fake IPs.
+@pytest.fixture()
+def live_upstream(fake_upstream):
+    yield fake_upstream
 
-    Keep validation itself intact. Security tests can override getaddrinfo (or
-    resolve_hostname) explicitly to exercise private addresses and rebinding.
-    """
-    original = socket.getaddrinfo
-    fixture_hosts = {
-        "example.com",
-        "api.example.com",
-        "queue.example.com",
-        "account.r2.cloudflarestorage.com",
-    }
 
-    def getaddrinfo(host, *args, **kwargs):
-        return original("93.184.216.34" if host in fixture_hosts else host, *args, **kwargs)
-
-    monkeypatch.setattr(socket, "getaddrinfo", getaddrinfo)
+@pytest.fixture()
+def client(tmp_path, fake_upstream):
+    with _go_test_client(tmp_path, upstream_base_url=fake_upstream.base_url) as go_client:
+        yield go_client

@@ -18,10 +18,9 @@
 
   <p>
     <img alt="CI passing" src="https://img.shields.io/badge/CI-passing-2cc653?logo=github&logoColor=white" />
-    <img alt="Release v2.0.1" src="https://img.shields.io/badge/release-v2.0.1-0e8dcc" />
-    <img alt="Python 3.11+" src="https://img.shields.io/badge/Python-3.11+-3776AB?logo=python&logoColor=white" />
+    <img alt="Release v3.0.0-beta.1" src="https://img.shields.io/badge/release-v3.0.0--beta.1-0e8dcc" />
+    <img alt="Go 1.24" src="https://img.shields.io/badge/Go-1.24-00ADD8?logo=go&logoColor=white" />
     <img alt="Node.js 24" src="https://img.shields.io/badge/Node.js-24-339933?logo=node.js&logoColor=white" />
-    <img alt="FastAPI 0.115+" src="https://img.shields.io/badge/FastAPI-0.115+-009688?logo=fastapi&logoColor=white" />
     <img alt="SvelteKit 3" src="https://img.shields.io/badge/SvelteKit-3-FF3E00?logo=svelte&logoColor=white" />
     <img alt="License CC BY-NC 4.0" src="https://img.shields.io/badge/License-CC_BY--NC_4.0-6f42c1" />
     <img alt="Image GHCR" src="https://img.shields.io/badge/GHCR-gpt--image--linux-1f6f8b?logo=github&logoColor=white" />
@@ -85,11 +84,12 @@ docker run -d --name gpt-image-panel \
   gpt-image-panel
 ```
 
-The image installs from the hashed `requirements.lock`, so every build gets identical versions. If Docker Hub is slow, override the base images:
+The multi-stage image compiles the frontend bundle and a CGO-enabled Go binary with libvips and SQLite FTS5. If Docker Hub is slow, override the base images:
 
 ```bash
 docker build \
-  --build-arg PYTHON_BASE_IMAGE=docker.m.daocloud.io/library/python:3.12-slim \
+  --build-arg GO_BASE_IMAGE=docker.m.daocloud.io/library/golang:1.24-bookworm \
+  --build-arg DEBIAN_BASE_IMAGE=docker.m.daocloud.io/library/debian:bookworm-slim \
   --build-arg NODE_BASE_IMAGE=docker.m.daocloud.io/library/node:24-alpine \
   -t gpt-image-panel .
 ```
@@ -251,20 +251,20 @@ Dockerfile  docker-compose.yml  .env.example
 
 ### Architecture
 
-- **Backend**: FastAPI under `backend/app/`; ASGI entrypoint `backend.app.main:app`, served by Granian.
+- **Backend**: Go (`backend-go/`); standalone single-process binary (`cmd/gpt-image-panel`) handling HTTP/SSE, SQLite migrations (`EnsureSchema`), background dispatchers, libvips image processing, and static asset serving.
 - **Frontend**: SvelteKit static app; production backend serves `frontend/build/`.
 - **Storage**: images in `images/`, thumbnails in `images/thumbs/`, SQLite in `data/app.sqlite3`, logs in `data/logs/`.
-- **Multi-worker coordination**: jobs, leases, SSE slots, and scheduler ownership use SQLite leases. File writes use UUID filenames, atomic `Path.replace()`, and orphan GC TTL cleanup rather than process-local locks.
-- **Stack**: Python 3.11+, FastAPI, Granian, aiohttp, boto3, SQLite, Pydantic v2, Pillow, CairoSVG · SvelteKit 3, TypeScript, Tailwind CSS 4 · Playwright, pytest. Browser baseline: Chrome 111+, Safari 16.4+, Firefox 128+.
+- **Coordination**: jobs, leases, SSE slots, and scheduler ownership use SQLite leases (`immediate` write transactions, `0700`/`0600` file permissions, UUID filenames, orphan GC TTL cleanup).
+- **Stack**: Go 1.24, go-sqlite3 (`sqlite_fts5`), libvips, librsvg, AWS SDK v2 · SvelteKit 3, TypeScript, Tailwind CSS 4 · Playwright, pytest (black-box contract tests). Browser baseline: Chrome 111+, Safari 16.4+, Firefox 128+.
 
 ### Local development
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install -r backend/requirements-dev.txt
+cd backend-go
+go test -tags sqlite_fts5 ./...
+cd ..
 npm --prefix frontend install
-npm run backend:dev
+ALLOW_UNAUTHENTICATED=true npm run backend:dev
 ```
 
 In another terminal:
@@ -273,36 +273,37 @@ In another terminal:
 npm run frontend:dev
 ```
 
-Open `http://localhost:5173`. Vite proxies `/api` and `/health` to FastAPI at `127.0.0.1:9090`.
+Open `http://localhost:5173`. Vite proxies `/api` and `/health` to the Go backend at `127.0.0.1:9090`.
 
 Production-style smoke test:
 
 ```bash
 npm run frontend:build
-ALLOW_UNAUTHENTICATED=true .venv/bin/granian --interface asgi backend.app.main:app --host 127.0.0.1 --port 9090
+cd backend-go && CGO_ENABLED=1 go build -tags sqlite_fts5 -o bin/gpt-image-panel ./cmd/gpt-image-panel && cd ..
+ALLOW_UNAUTHENTICATED=true ./backend-go/bin/gpt-image-panel serve
 ```
 
 ### Testing
 
 ```bash
+cd backend-go && go vet -tags "sqlite_fts5 testhooks" ./... && go test -race -tags "sqlite_fts5 testhooks" ./... && cd ..
 npm run frontend:check
 npm --prefix frontend run test:unit
-.venv/bin/python -m pytest backend/tests -q
+python -m pip install -r backend/requirements-contract.txt
 npm run test:contract
 npm run test:e2e
 ```
 
-`frontend:check`, `test:unit`, and the backend suite run without a build. Bundle and worker checks inspect the production build, so run `npm run frontend:build` first:
+`go test`, `frontend:check`, `test:unit`, and the black-box HTTP contract suite run against the compiled Go binary (`gpt-image-panel-testhooks`). Bundle and worker checks inspect the production build, so run `npm run frontend:build` first:
 
 ```bash
 npm --prefix frontend run check:bundle
 npm --prefix frontend run check:worker-build
 ```
 
-Opt-in performance suites:
+Opt-in frontend performance suite:
 
 ```bash
-npm run test:perf
 npm run test:e2e:perf
 ```
 
@@ -311,11 +312,19 @@ If Playwright browsers are missing: `npm --prefix frontend exec playwright insta
 ### Contributor boundaries
 
 - Keep browser calls same-origin through `/api/*` — no direct frontend calls to upstream APIs, R2, webhook targets, or arbitrary image URLs.
-- Keep ownership boundaries: routers in `backend/app/api/routers/`, DTOs in `schemas/`, persistence in `repositories/`, upstream clients in `integrations/`, mirrored frontend types in `frontend/src/lib/api/types/`.
-- Keep public contracts stable unless a breaking change is intentional: paths, methods, status codes, cookies, SSE event names, response shapes, queue lifecycle, and cancellation semantics.
+- Keep ownership boundaries under `backend-go/internal/`: routers in `api/routers/`, DTOs/validators in `schemas/`, persistence in `store/`, upstream/cloud clients in `integrations/`, business orchestration in `services/`, mirrored frontend types in `frontend/src/lib/api/types/`.
+- Keep public contracts stable unless a breaking change is intentional: paths, methods, status codes, cookies, SSE event names, response shapes, queue lifecycle, and cancellation semantics (`contracts/` holds frozen v2 snapshots for reference).
 - Keep validation centralized: image byte validation, safe paths, SSRF-sensitive URL handling, and secret masking.
-- When adding an environment variable, update `core/settings.py`, `core/overall_config.py` when user-visible, `.env.example`, `docker-compose.yml` when configurable in Compose, and `CONFIGURATION.md`.
-- Never commit runtime artifacts: `images/`, `data/`, `frontend/build/`, `.svelte-kit/`, Playwright reports, dependency folders, databases, or logs.
+- When adding an environment variable, update `backend-go/internal/config/`, `CONFIGURATION.md`, `.env.example`, and `docker-compose.yml` when configurable in Compose.
+- Never commit runtime artifacts: `images/`, `data/`, `backend-go/bin/`, `frontend/build/`, `.svelte-kit/`, Playwright reports, dependency folders, databases, or logs.
+
+## Roadmap
+
+The Python-to-Go backend migration (`plan/go-backend-migration-plan.zh-CN.md`) completed **P0–P7 in `v3.0.0-beta.1`**:
+
+- **P0–P5 (Complete)**: L1/L2 contracts & golden vectors, Go edge gateway, gallery/access reads, SQLite-leased background dispatchers (libvips thumbnails, GC, export/import, R2, NodeImage), image generation core, AI Assistant, Agent, and settings.
+- **P6 (Complete)**: Go took over all 43 SQLite schema migrations (`EnsureSchema` / `gpt-image-panel migrate`), pure-Go multi-stage `Dockerfile`, legacy `GRANIAN_*` & `python -c ... /health` compatibility shims, black-box `pytest` contract suite, and removal of the Python runtime.
+- **P7 (Complete, `v3.0.0-beta.1`)**: Go-native optimizations behind per-item ADRs (`plan/adr/0001`–`0006`) and rollback switches — single-instance in-process SSE bus & memory slot limiter with automatic SQLite multi-instance fallback, 2ms progress-write group commit, PGO build pipeline, `.br`/`.gz` precompressed & optional `embed.FS` static serving, `GOMAXPROCS`-scaled concurrency defaults, container cgroup `GOMEMLIMIT`/`GOMAXPROCS` auto-tuning, L7 live-backend Playwright E2E, and L8 k6/Go benchmarks.
 
 ## License
 

@@ -1,3 +1,8 @@
+import io
+import json
+from pathlib import Path
+import zipfile
+
 from PIL import Image
 
 from backend.tests.support.contract import *  # noqa: F403
@@ -10,9 +15,8 @@ def _create_collection(client, name: str) -> dict:
 
 
 def test_collection_alias_schema_matches_trimmed_validation(client):
-    from backend.app.schemas.gallery import GalleryCollectionUpdateRequest
-
-    alias_schema = GalleryCollectionUpdateRequest.model_json_schema()["properties"]["asset_alias"]
+    openapi = json.loads((Path(__file__).resolve().parents[2] / "contracts" / "openapi.json").read_text())
+    alias_schema = openapi["components"]["schemas"]["GalleryCollectionUpdateRequest"]["properties"]["asset_alias"]
     string_schema = next(option for option in alias_schema["anyOf"] if option["type"] == "string")
     assert string_schema["maxLength"] == 32
     album = _create_collection(client, "Alias validation")
@@ -130,7 +134,7 @@ def test_gallery_collection_items_filter_and_cascade(client):
     assert [image["id"] for image in remaining["images"]] == ["col-2"]
 
     assert client.delete(f"/api/gallery/collections/{album['id']}").status_code == 204
-    assert gallery_queries.get_gallery_entry("col-2") is not None
+    assert client.get("/api/gallery/col-2").status_code == 200
     assert client.get("/api/gallery/col-2/collections").json()["collection_ids"] == []
     assert client.post(
         f"/api/gallery/collections/{album['id']}/items",
@@ -222,7 +226,7 @@ def test_gallery_collection_assets_and_references(client):
     _fake_gallery_entry("ref-2", "alice side", "1024x1024", "ref-2.png")
 
     svg_bytes = b'<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024"><circle cx="512" cy="512" r="300" fill="coral"/></svg>'
-    gallery_mutations.add_to_gallery_sync(
+    _fake_gallery_entry(
         image_id="ref-3",
         prompt="alice vector",
         size="1024x1024",
@@ -244,7 +248,7 @@ def test_gallery_collection_assets_and_references(client):
         duration=[100, 200], loop=0,
     )
     gif_bytes = out.getvalue()
-    gallery_mutations.add_to_gallery_sync(
+    _fake_gallery_entry(
         image_id="ref-4",
         prompt="alice animated",
         size="1024x1024",
@@ -357,7 +361,7 @@ def test_collection_archive_skips_missing_members_and_keeps_other_collections_un
     pack = _create_collection(client, 'Partial')
     client.patch(f"/api/gallery/collections/{pack['id']}", json={'asset_alias': 'partial'})
     client.post(f"/api/gallery/collections/{pack['id']}/items", json={'ids': ['present', 'missing']})
-    media.safe_image_path('missing.png').unlink()
+    (client.images_dir / 'missing.png').unlink()
     job = client.post('/api/gallery/export-jobs', json={'collection_id': pack['id']}).json()
     finished = _wait_for_gallery_export_job(client, job['job_id'])
     archive = client.get(finished['download_url']).content
@@ -380,7 +384,7 @@ def test_import_collection_invalid_metadata_fails_before_images(client):
     response = _post_import_archive(client, archive.getvalue())
     assert response.status_code == 202
     assert _wait_for_gallery_import_job(client, response.json()['job_id'])['status'] == 'error'
-    assert gallery_queries.get_gallery_entry('invalid-collection-image') is None
+    assert client.get('/api/gallery/invalid-collection-image').status_code == 404
     assert client.get('/api/gallery/collections').json() == []
 
 
@@ -509,13 +513,19 @@ def test_archive_rejects_more_than_collection_limit(client):
 
 
 def test_restore_gallery_collections_deduplicates_duplicate_names_linearly(client):
-    from backend.app.repositories.gallery.collections import restore_gallery_collections
-
-    duplicate_batch = [
-        {'name': 'Same Pack', 'asset_alias': 'same_alias', 'image_ids': [], 'is_default': False}
-        for _ in range(1000)
-    ]
-    restore_gallery_collections(duplicate_batch, {})
+    metadata = {
+        'images': [],
+        'collections': [
+            {'name': 'Same Pack', 'asset_alias': 'same_alias', 'image_ids': [], 'is_default': False}
+            for _ in range(1000)
+        ],
+    }
+    archive = io.BytesIO()
+    with zipfile.ZipFile(archive, 'w') as zf:
+        zf.writestr('metadata.json', json.dumps(metadata))
+    response = _post_import_archive(client, archive.getvalue())
+    assert response.status_code == 202, response.text
+    assert _wait_for_gallery_import_job(client, response.json()['job_id'], timeout=30)['status'] == 'success'
     rows = client.get('/api/gallery/collections').json()
     assert len(rows) == 1000
     assert rows[0]['name'] == 'Same Pack'

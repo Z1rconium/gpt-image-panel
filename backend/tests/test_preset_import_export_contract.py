@@ -66,14 +66,13 @@ def _preset_payload(name, **overrides):
 # ── export ───────────────────────────────────────────────────────────────────
 
 
-def test_export_package_contains_no_secrets(client, monkeypatch):
+def test_export_package_contains_no_secrets(client):
     settings, preset = _active_preset(client)
-    monkeypatch.setenv("EXPORT_TEST_KEY", "export-super-secret-key")
     saved = client.post(
         "/api/settings",
         json={
             **_settings_payload(settings),
-            "api_key": "${EXPORT_TEST_KEY}",
+            "api_key": "${TEST_OPENAI_API_KEY}",
             "provider_kind": "async_json",
             "provider_config": _v2_mapping(),
         },
@@ -88,7 +87,7 @@ def test_export_package_contains_no_secrets(client, monkeypatch):
     assert exported["provider_kind"] == "async_json"
     assert exported["provider_config"]["version"] == 2
     assert "api_key" not in json.dumps(package)
-    assert "export-super-secret-key" not in json.dumps(package)
+    assert "env-secret" not in json.dumps(package)
 
 
 def test_export_unknown_preset_is_404(client):
@@ -199,12 +198,11 @@ def test_import_creates_new_presets_and_persists(client):
     assert {preset["name"] for preset in reloaded["presets"]} >= {"Imported A", "Imported B"}
 
 
-def test_import_update_requires_explicit_target_and_clears_key_on_origin_change(client, monkeypatch):
+def test_import_update_requires_explicit_target_and_clears_key_on_origin_change(client):
     settings, active = _active_preset(client)
-    monkeypatch.setenv("UPDATE_ORIGIN_TEST_KEY", "update-origin-secret")
     saved = client.post(
         "/api/settings",
-        json={**_settings_payload(settings), "api_key": "${UPDATE_ORIGIN_TEST_KEY}"},
+        json={**_settings_payload(settings), "api_key": "${TEST_OPENAI_API_KEY}"},
     )
     assert saved.status_code == 200, saved.text
 

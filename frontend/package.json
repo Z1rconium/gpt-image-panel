@@ -5,6 +5,7 @@
   "scripts": {
     "dev": "vite --host 127.0.0.1 --port 5173",
     "build": "vite build",
+    "precompress": "node scripts/precompress.mjs",
     "build:analyze": "ANALYZE=true vite build",
     "preview": "vite preview --host 127.0.0.1 --port 4173",
     "check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
@@ -14,6 +15,7 @@
     "test:unit:watch": "vitest",
     "test:e2e:install": "node scripts/run-playwright.mjs install chromium",
     "test:e2e": "node scripts/run-playwright.mjs test",
+    "test:e2e:live": "node scripts/run-playwright.mjs test --config playwright.live-backend.config.ts",
     "test:e2e:production": "node scripts/run-playwright.mjs test --config playwright.production-e2e.config.ts",
     "test:e2e:perf": "RUN_PERFORMANCE_TESTS=true node scripts/run-playwright.mjs test",
     "test:perf:production": "node scripts/run-playwright.mjs test --config playwright.perf.config.ts"

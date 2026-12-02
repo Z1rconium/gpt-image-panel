@@ -1,0 +1,65 @@
+{
+  "cases": [
+    {
+      "extracted_tags": [],
+      "input": "Use @round-1-image-2 and @第1轮图3 with @round-1-input-1",
+      "mentions": [
+        "round-1-image-2",
+        "round-1-image-3",
+        "round-1-input-1"
+      ],
+      "rewritten": "Use <ref id=\"round-1-image-2\"/> and <ref id=\"round-1-image-3\"/> with <ref id=\"round-1-input-1\"/>",
+      "stripped": "Use @round-1-image-2 and @第1轮图3 with @round-1-input-1"
+    },
+    {
+      "extracted_tags": [],
+      "input": "Alias @1轮图23 and boundary @第1轮图23abc vs @第1轮图234",
+      "mentions": [
+        "round-1-image-23",
+        "round-1-image-234"
+      ],
+      "rewritten": "Alias <ref id=\"round-1-image-23\"/> and boundary <ref id=\"round-1-image-23\"/>abc vs <ref id=\"round-1-image-234\"/>",
+      "stripped": "Alias @1轮图23 and boundary @第1轮图23abc vs @第1轮图234"
+    },
+    {
+      "extracted_tags": [],
+      "input": "Oversized digits @第1轮图12345678901 should not match",
+      "mentions": [],
+      "rewritten": "Oversized digits @第1轮图12345678901 should not match",
+      "stripped": "Oversized digits @第1轮图12345678901 should not match"
+    },
+    {
+      "extracted_tags": [],
+      "input": "Duplicate @round-1-image-2 and @第1轮图2",
+      "mentions": [
+        "round-1-image-2"
+      ],
+      "rewritten": "Duplicate <ref id=\"round-1-image-2\"/> and <ref id=\"round-1-image-2\"/>",
+      "stripped": "Duplicate @round-1-image-2 and @第1轮图2"
+    },
+    {
+      "extracted_tags": [
+        "round-2-image-1"
+      ],
+      "input": "<ref id=\"round-2-image-1\"/> and <removed_ref id=\"round-1-image-1\"/> text",
+      "mentions": [],
+      "rewritten": "<ref id=\"round-2-image-1\"/> and <removed_ref id=\"round-1-image-1\"/> text",
+      "stripped": " and  text"
+    }
+  ],
+  "stream_stripper": {
+    "deltas": [
+      "Hello <ref ",
+      "id=\"round-1-image-1\"",
+      "/> world <removed_ref",
+      " id=\"round-2-image-1\"/>!"
+    ],
+    "flush": "",
+    "outputs": [
+      "Hello ",
+      "",
+      " world ",
+      "!"
+    ]
+  }
+}

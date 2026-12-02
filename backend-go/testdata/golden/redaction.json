@@ -1,0 +1,76 @@
+{
+  "mask_socks5_proxy_url": [
+    {
+      "input": "",
+      "output": ""
+    },
+    {
+      "input": "socks5://user:secret@127.0.0.1:1080",
+      "output": "socks5://user:***@127.0.0.1:1080"
+    },
+    {
+      "input": "socks5://127.0.0.1:1080",
+      "output": "socks5://127.0.0.1:1080"
+    },
+    {
+      "input": "${TEST_UPSTREAM_PROXY_URL}",
+      "output": "${TEST_UPSTREAM_PROXY_URL}"
+    }
+  ],
+  "mask_url": [
+    {
+      "input": "https://user:pass@api.example.com:8443/v1/gen?api_key=abc#frag",
+      "mask_url_default": "https://[REDACTED]@api.example.com:8443/v1/gen?[REDACTED]#[REDACTED]",
+      "redact_url": "https://***@api.example.com:8443/***?***#***"
+    },
+    {
+      "input": "http://[::1]:8080/test?x=1",
+      "redact_url": "http://[::1]:8080/***?***"
+    },
+    {
+      "input": "not a url",
+      "redact_url": "***"
+    }
+  ],
+  "mask_webhook_url": [
+    {
+      "input": "",
+      "output": ""
+    },
+    {
+      "input": "https://user@hooks.example.com/a/b?token=1#h",
+      "output": "https://***@hooks.example.com/***?***#***"
+    },
+    {
+      "input": "http://insecure.example.com/hook",
+      "output": "***"
+    },
+    {
+      "input": "${TEST_WEBHOOK_URL}",
+      "output": "${TEST_WEBHOOK_URL}"
+    }
+  ],
+  "redact_sensitive_text": [
+    {
+      "input": "Authorization: Bearer sk-abc123def456 at https://u:p@api.example.com/x?token=xyz",
+      "output": "Authorization: [REDACTED] at https://[REDACTED]@api.example.com/x?[REDACTED]",
+      "secret_values": [
+        "sk-super-secret-1234"
+      ]
+    },
+    {
+      "input": "failed with key sk-super-secret-1234 and api_key=rawvalue123",
+      "output": "failed with key [REDACTED] and api_key=[REDACTED]",
+      "secret_values": [
+        "sk-super-secret-1234"
+      ]
+    },
+    {
+      "input": "plain error message without hints",
+      "output": "plain error message without hints",
+      "secret_values": [
+        "sk-super-secret-1234"
+      ]
+    }
+  ]
+}

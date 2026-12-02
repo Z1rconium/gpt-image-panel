@@ -1,0 +1,78 @@
+{
+  "cases": [
+    {
+      "case": "valid_px",
+      "height": 256,
+      "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"512px\" height=\"256px\"><rect width=\"100\" height=\"100\" fill=\"url(#grad1)\"/></svg>",
+      "valid": true,
+      "width": 512
+    },
+    {
+      "case": "valid_viewbox",
+      "height": 600,
+      "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 800 600\"><circle cx=\"10\" cy=\"10\" r=\"5\" style=\"fill: url( '#g2' )\"/></svg>",
+      "valid": true,
+      "width": 800
+    },
+    {
+      "case": "forbidden_script",
+      "error": "Invalid or unsafe SVG image",
+      "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"100\"><script>alert(1)</script></svg>",
+      "valid": false
+    },
+    {
+      "case": "forbidden_foreignobject",
+      "error": "Invalid or unsafe SVG image",
+      "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"100\"><foreignObject/></svg>",
+      "valid": false
+    },
+    {
+      "case": "forbidden_onload",
+      "error": "Invalid or unsafe SVG image",
+      "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"100\" onload=\"alert(1)\"/>",
+      "valid": false
+    },
+    {
+      "case": "external_href",
+      "error": "Invalid or unsafe SVG image",
+      "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"100\"><use href=\"https://evil.example.com/a.svg#x\"/></svg>",
+      "valid": false
+    },
+    {
+      "case": "unsafe_css_import",
+      "error": "Invalid or unsafe SVG image",
+      "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"100\"><style>@import url(#ok);</style></svg>",
+      "valid": false
+    },
+    {
+      "case": "external_url_func",
+      "error": "Invalid or unsafe SVG image",
+      "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"100\"><rect fill=\"url(https://evil.example.com/bg.png)\"/></svg>",
+      "valid": false
+    },
+    {
+      "case": "nested_parens_url",
+      "error": "Invalid or unsafe SVG image",
+      "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"100\" height=\"100\"><rect fill=\"url(#a(b))\"/></svg>",
+      "valid": false
+    },
+    {
+      "case": "dtd_rejected",
+      "error": "Invalid or unsafe SVG image",
+      "svg": "<!DOCTYPE svg PUBLIC \"-//W3C//DTD SVG 1.1//EN\" \"http://www.w3.org/Graphics/SVG/1.1/DTD/svg11.dtd\"><svg xmlns=\"http://www.w3.org/2000/svg\" width=\"10\" height=\"10\"/>",
+      "valid": false
+    },
+    {
+      "case": "non_svg_root",
+      "error": "Invalid or unsafe SVG image",
+      "svg": "<html xmlns=\"http://www.w3.org/1999/xhtml\"/>",
+      "valid": false
+    },
+    {
+      "case": "zero_dims",
+      "error": "Invalid or unsafe SVG image",
+      "svg": "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"0\" height=\"100\"/>",
+      "valid": false
+    }
+  ]
+}

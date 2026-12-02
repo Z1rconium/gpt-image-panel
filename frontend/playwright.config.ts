@@ -4,6 +4,7 @@ const devPort = Number(process.env.PLAYWRIGHT_DEV_PORT || 5173);
 
 export default defineConfig({
   testDir: './tests/e2e',
+  testIgnore: ['**/live-backend.spec.ts'],
   timeout: 30_000,
   expect: {
     timeout: 5_000

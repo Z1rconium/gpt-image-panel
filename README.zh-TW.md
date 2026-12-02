@@ -18,10 +18,9 @@
 
   <p>
     <img alt="CI passing" src="https://img.shields.io/badge/CI-passing-2cc653?logo=github&logoColor=white" />
-    <img alt="Release v2.0.1" src="https://img.shields.io/badge/release-v2.0.1-0e8dcc" />
-    <img alt="Python 3.11+" src="https://img.shields.io/badge/Python-3.11+-3776AB?logo=python&logoColor=white" />
+    <img alt="Release v3.0.0-beta.1" src="https://img.shields.io/badge/release-v3.0.0--beta.1-0e8dcc" />
+    <img alt="Go 1.24" src="https://img.shields.io/badge/Go-1.24-00ADD8?logo=go&logoColor=white" />
     <img alt="Node.js 24" src="https://img.shields.io/badge/Node.js-24-339933?logo=node.js&logoColor=white" />
-    <img alt="FastAPI 0.115+" src="https://img.shields.io/badge/FastAPI-0.115+-009688?logo=fastapi&logoColor=white" />
     <img alt="SvelteKit 3" src="https://img.shields.io/badge/SvelteKit-3-FF3E00?logo=svelte&logoColor=white" />
     <img alt="License CC BY-NC 4.0" src="https://img.shields.io/badge/License-CC_BY--NC_4.0-6f42c1" />
     <img alt="Image GHCR" src="https://img.shields.io/badge/GHCR-gpt--image--linux-1f6f8b?logo=github&logoColor=white" />
@@ -85,11 +84,12 @@ docker run -d --name gpt-image-panel \
   gpt-image-panel
 ```
 
-映像使用含雜湊的 `requirements.lock` 安裝相依套件，每次建置版本完全一致。若 Docker Hub 存取緩慢，可替換基礎映像：
+多階段映像會編譯前端建置產物與啟用 CGO（libvips 與 SQLite FTS5）的 Go 執行檔。若 Docker Hub 存取緩慢，可替換基礎映像：
 
 ```bash
 docker build \
-  --build-arg PYTHON_BASE_IMAGE=docker.m.daocloud.io/library/python:3.12-slim \
+  --build-arg GO_BASE_IMAGE=docker.m.daocloud.io/library/golang:1.24-bookworm \
+  --build-arg DEBIAN_BASE_IMAGE=docker.m.daocloud.io/library/debian:bookworm-slim \
   --build-arg NODE_BASE_IMAGE=docker.m.daocloud.io/library/node:24-alpine \
   -t gpt-image-panel .
 ```
@@ -251,20 +251,20 @@ Dockerfile  docker-compose.yml  .env.example
 
 ### 架構
 
-- **後端**：`backend/app/` 下的 FastAPI；ASGI 入口 `backend.app.main:app`，由 Granian 提供服務。
+- **後端**：Go（`backend-go/`）；獨立單一執行檔 `cmd/gpt-image-panel` 負責 HTTP/SSE、SQLite 遷移（`EnsureSchema`）、背景排程、libvips 圖片處理與靜態資源服務。
 - **前端**：SvelteKit 靜態應用程式；生產環境由後端提供 `frontend/build/`。
 - **儲存**：圖片在 `images/`，縮圖在 `images/thumbs/`，SQLite 在 `data/app.sqlite3`，日誌在 `data/logs/`。
-- **多 Worker 協調**：工作、租約、SSE 槽位與排程器歸屬均使用 SQLite 租約。檔案寫入使用 UUID 檔名、原子 `Path.replace()` 與孤兒檔案 GC 的 TTL 清理，而不依賴行程內鎖。
-- **技術堆疊**：Python 3.11+、FastAPI、Granian、aiohttp、boto3、SQLite、Pydantic v2、Pillow、CairoSVG · SvelteKit 3、TypeScript、Tailwind CSS 4 · Playwright、pytest。瀏覽器基準：Chrome 111+、Safari 16.4+、Firefox 128+。
+- **協同機制**：工作、租約、SSE 槽位與排程器歸屬均使用 SQLite 租約（`immediate` 寫入交易、`0700`/`0600` 檔案權限、UUID 檔名與孤兒檔案 GC TTL 清理）。
+- **技術堆疊**：Go 1.24、go-sqlite3（`sqlite_fts5`）、libvips、librsvg、AWS SDK v2 · SvelteKit 3、TypeScript、Tailwind CSS 4 · Playwright、pytest（黑箱契約測試）。瀏覽器基準：Chrome 111+、Safari 16.4+、Firefox 128+。
 
 ### 本機開發
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-python -m pip install -r backend/requirements-dev.txt
+cd backend-go
+go test -tags sqlite_fts5 ./...
+cd ..
 npm --prefix frontend install
-npm run backend:dev
+ALLOW_UNAUTHENTICATED=true npm run backend:dev
 ```
 
 另開一個終端機：
@@ -273,26 +273,28 @@ npm run backend:dev
 npm run frontend:dev
 ```
 
-開啟 `http://localhost:5173`。Vite 會把 `/api` 與 `/health` 代理到 `127.0.0.1:9090` 的 FastAPI。
+開啟 `http://localhost:5173`。Vite 會把 `/api` 與 `/health` 代理到 `127.0.0.1:9090` 的 Go 後端。
 
 生產模式快速驗證：
 
 ```bash
 npm run frontend:build
-ALLOW_UNAUTHENTICATED=true .venv/bin/granian --interface asgi backend.app.main:app --host 127.0.0.1 --port 9090
+cd backend-go && CGO_ENABLED=1 go build -tags sqlite_fts5 -o bin/gpt-image-panel ./cmd/gpt-image-panel && cd ..
+ALLOW_UNAUTHENTICATED=true ./backend-go/bin/gpt-image-panel serve
 ```
 
 ### 測試
 
 ```bash
+cd backend-go && go vet -tags "sqlite_fts5 testhooks" ./... && go test -race -tags "sqlite_fts5 testhooks" ./... && cd ..
 npm run frontend:check
 npm --prefix frontend run test:unit
-.venv/bin/python -m pytest backend/tests -q
+python -m pip install -r backend/requirements-contract.txt
 npm run test:contract
 npm run test:e2e
 ```
 
-`frontend:check`、`test:unit` 與後端測試套件無需建置即可執行。打包與 Worker 檢查針對生產建置，需先執行 `npm run frontend:build`：
+`go test`、`frontend:check`、`test:unit` 與黑箱 HTTP 契約套件（針對編譯後的 `gpt-image-panel-testhooks`）均可執行。打包與 Worker 檢查針對生產建置，需先執行 `npm run frontend:build`：
 
 ```bash
 npm --prefix frontend run check:bundle
@@ -302,7 +304,6 @@ npm --prefix frontend run check:worker-build
 選用的效能測試：
 
 ```bash
-npm run test:perf
 npm run test:e2e:perf
 ```
 
@@ -311,11 +312,19 @@ npm run test:e2e:perf
 ### 貢獻者約定
 
 - 瀏覽器請求一律經 `/api/*` 同源存取——前端不得直接呼叫上游 API、R2、webhook 目標或任意圖片 URL。
-- 保持職責邊界：路由在 `backend/app/api/routers/`，DTO 在 `schemas/`，持久化在 `repositories/`，上游用戶端在 `integrations/`，前端鏡像型別在 `frontend/src/lib/api/types/`。
-- 除非有意做破壞性變更，否則保持公共契約穩定：路徑、方法、狀態碼、cookie、SSE 事件名稱、回應結構、佇列生命週期與取消語意。
+- 保持 `backend-go/internal/` 職責邊界：路由在 `api/routers/`，DTO 與驗證在 `schemas/`，持久化在 `store/`，上游與雲端儲存用戶端在 `integrations/`，業務編排在 `services/`，前端鏡像型別在 `frontend/src/lib/api/types/`。
+- 除非有意做破壞性變更，否則保持公共契約穩定：路徑、方法、狀態碼、cookie、SSE 事件名稱、回應結構、佇列生命週期與取消語意（`contracts/` 保留凍結的 v2 快照供參考）。
 - 保持驗證集中：圖片位元組驗證、安全路徑、SSRF 相關 URL 處理與密鑰去識別化。
-- 新增環境變數時，需同步更新 `core/settings.py`、使用者可見時更新 `core/overall_config.py`、`.env.example`、可在 Compose 設定時更新 `docker-compose.yml`，以及 `CONFIGURATION.md`。
-- 切勿提交執行階段產物：`images/`、`data/`、`frontend/build/`、`.svelte-kit/`、Playwright 報告、相依套件目錄、資料庫或日誌。
+- 新增環境變數時，需同步更新 `backend-go/internal/config/`、`CONFIGURATION.md`、`.env.example`，以及可在 Compose 設定時更新 `docker-compose.yml`。
+- 切勿提交執行階段產物：`images/`、`data/`、`backend-go/bin/`、`frontend/build/`、`.svelte-kit/`、Playwright 報告、相依套件目錄、資料庫或日誌。
+
+## 路線圖
+
+Python 至 Go 的後端遷移（`plan/go-backend-migration-plan.zh-CN.md`）已於 **`v3.0.0-beta.1` 完成 P0–P7 全階段落地**：
+
+- **P0–P5（已完成）**：L1/L2 契約與 golden 向量、Go 邊緣閘道、圖庫與存取查詢、基於 SQLite 租約的背景任務（libvips 縮圖、GC、匯入匯出、R2、NodeImage）、圖像生成核心、AI Assistant、Agent 與設定寫入。
+- **P6（已完成）**：Go 接管全部 43 個 SQLite schema 遷移（`EnsureSchema` / `gpt-image-panel migrate`）、純 Go 多階段 `Dockerfile`、`GRANIAN_*` 與 `python -c ... /health` 相容墊片、獨立黑箱 `pytest` 契約測試，並正式移除 Python 執行時期。
+- **P7（已完成，`v3.0.0-beta.1`）**：逐項 ADR（`plan/adr/0001`–`0006`）驅動的 Go 原生最佳化與獨立回滾開關——單執行個體行程內 SSE 匯流排與記憶體限流器（支援多執行個體自動降級 SQLite）、2ms 進度寫入 Group Commit、PGO 建置管線、`.br`/`.gz` 預壓縮與可選 `embed.FS` 單一執行檔靜態服務、`GOMAXPROCS` 並發預設值縮放、容器 cgroup `GOMEMLIMIT`/`GOMAXPROCS` 自動感測，以及 L7 真實後端 Playwright E2E 與 L8 k6/Go 基準驗證。
 
 ## 授權條款
 

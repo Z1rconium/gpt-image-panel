@@ -1,0 +1,52 @@
+{
+  "cases": [
+    {
+      "api_path": "/v1/images/generations",
+      "case": "openai_default",
+      "model": "gpt-image-2",
+      "ok": true,
+      "output_format": "png",
+      "paste_back": null,
+      "response_format": "url"
+    },
+    {
+      "api_path": "/v1/images/generations",
+      "case": "openai_26_svg",
+      "model": "gpt-image-2.6-flare",
+      "ok": true,
+      "output_format": "svg",
+      "paste_back": null,
+      "response_format": null
+    },
+    {
+      "case": "openai_26_svg_partial_rejected",
+      "error": "SVG/GIF does not support partial_images",
+      "ok": false
+    },
+    {
+      "case": "async_stream_rejected",
+      "error": "Streaming preview is not available for async providers",
+      "ok": false
+    },
+    {
+      "case": "async_format_rejected",
+      "error": "Provider mapping does not send animation controls for this operation",
+      "ok": false
+    },
+    {
+      "case": "edit_mask_markup_conflict",
+      "error": "Mask and markup cannot be combined",
+      "ok": false
+    },
+    {
+      "api_path": "/v1/images/generations",
+      "case": "edit_25_bad_source_mime",
+      "model": "gpt-image-2.5",
+      "ok": true,
+      "output_format": "png",
+      "paste_back": null,
+      "response_format": "url"
+    }
+  ],
+  "preset_resolution_id": "p-async"
+}

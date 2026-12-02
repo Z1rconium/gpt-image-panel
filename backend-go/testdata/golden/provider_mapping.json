@@ -1,0 +1,131 @@
+{
+  "json_paths": [
+    {
+      "path": "$.id",
+      "select_all": [
+        "job-1"
+      ],
+      "select_first": "job-1",
+      "tokens": [
+        "id"
+      ],
+      "valid": true
+    },
+    {
+      "path": "$.data.images[*].url",
+      "select_all": [
+        "https://cdn.example.com/a.png",
+        "https://cdn.example.com/b.png"
+      ],
+      "select_first": "https://cdn.example.com/a.png",
+      "tokens": [
+        "data",
+        "images",
+        "*",
+        "url"
+      ],
+      "valid": true
+    },
+    {
+      "path": "$.data.images[1].url",
+      "select_all": [
+        "https://cdn.example.com/b.png"
+      ],
+      "select_first": "https://cdn.example.com/b.png",
+      "tokens": [
+        "data",
+        "images",
+        1,
+        "url"
+      ],
+      "valid": true
+    },
+    {
+      "path": "$.missing",
+      "select_all": [],
+      "select_first": null,
+      "tokens": [
+        "missing"
+      ],
+      "valid": true
+    },
+    {
+      "error": "path must start with '$': 'bad_path'",
+      "path": "bad_path",
+      "valid": false
+    }
+  ],
+  "rendered_auto": {
+    "model": "m1",
+    "prefix": "p:cat",
+    "prompt": "cat"
+  },
+  "rendered_with_dims": {
+    "model": "m1",
+    "prefix": "p:cat",
+    "prompt": "cat",
+    "size": {
+      "h": 1024,
+      "w": 1024
+    }
+  },
+  "sample_doc": {
+    "data": {
+      "images": [
+        {
+          "url": "https://cdn.example.com/a.png"
+        },
+        {
+          "url": "https://cdn.example.com/b.png"
+        }
+      ]
+    },
+    "id": "job-1",
+    "status": "COMPLETED"
+  },
+  "template": {
+    "model": "{{model}}",
+    "prefix": "p:{{prompt}}",
+    "prompt": "{{prompt}}",
+    "size": {
+      "h": "{{height}}",
+      "w": "{{width}}"
+    }
+  },
+  "template_variables": [
+    "height",
+    "model",
+    "prompt",
+    "width"
+  ],
+  "v1_capabilities": {
+    "animation": false,
+    "complexity": false,
+    "edit": false,
+    "formats": [
+      "jpeg",
+      "png",
+      "webp"
+    ],
+    "generate": true,
+    "markup": false,
+    "mask": false,
+    "stream": false,
+    "transparent_background": false
+  },
+  "v2_capabilities": {
+    "animation": false,
+    "complexity": true,
+    "edit": true,
+    "formats": [
+      "png",
+      "webp"
+    ],
+    "generate": true,
+    "markup": true,
+    "mask": true,
+    "stream": false,
+    "transparent_background": true
+  },
+  "v2_resolved_version": 2
+}

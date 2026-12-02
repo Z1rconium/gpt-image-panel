@@ -1,0 +1,39 @@
+{
+  "cases": [
+    {
+      "base_interval": 0.35,
+      "changed": false,
+      "current_delay": 0.35,
+      "max_backoff_seconds": 2.0,
+      "next_delay": 0.7
+    },
+    {
+      "base_interval": 0.35,
+      "changed": false,
+      "current_delay": 0.7,
+      "max_backoff_seconds": 2.0,
+      "next_delay": 1.4
+    },
+    {
+      "base_interval": 0.35,
+      "changed": false,
+      "current_delay": 1.4,
+      "max_backoff_seconds": 2.0,
+      "next_delay": 2.0
+    },
+    {
+      "base_interval": 0.35,
+      "changed": true,
+      "current_delay": 2.0,
+      "max_backoff_seconds": 2.0,
+      "next_delay": 0.35
+    },
+    {
+      "base_interval": -1.0,
+      "changed": false,
+      "current_delay": 0.0,
+      "max_backoff_seconds": 0.5,
+      "next_delay": 0.0
+    }
+  ]
+}

@@ -1,0 +1,1473 @@
+{
+  "count": 122,
+  "routes": [
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "GET"
+      ],
+      "name": "index",
+      "path": "/",
+      "response_model": null,
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "POST"
+      ],
+      "name": "unlock_access",
+      "path": "/api/access",
+      "response_model": "backend.app.schemas.access.AccessStatusResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "GET"
+      ],
+      "name": "get_access_status",
+      "path": "/api/access/status",
+      "response_model": "backend.app.schemas.access.AccessStatusResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "GET"
+      ],
+      "name": "list_agent_conversations",
+      "path": "/api/agent/conversations",
+      "response_model": "backend.app.schemas.agent.AgentConversationListResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "POST"
+      ],
+      "name": "create_agent_conversation",
+      "path": "/api/agent/conversations",
+      "response_model": "backend.app.schemas.agent.AgentConversationSummary",
+      "status_code": 201,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "DELETE"
+      ],
+      "name": "delete_agent_conversation",
+      "path": "/api/agent/conversations/{conversation_id}",
+      "response_model": "backend.app.schemas.common.MessageResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "GET"
+      ],
+      "name": "get_agent_conversation",
+      "path": "/api/agent/conversations/{conversation_id}",
+      "response_model": "backend.app.schemas.agent.AgentConversationDetail",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "PATCH"
+      ],
+      "name": "rename_agent_conversation",
+      "path": "/api/agent/conversations/{conversation_id}",
+      "response_model": "backend.app.schemas.agent.AgentConversationSummary",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "PATCH"
+      ],
+      "name": "select_agent_branch",
+      "path": "/api/agent/conversations/{conversation_id}/branch",
+      "response_model": "backend.app.schemas.agent.AgentConversationDetail",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "POST"
+      ],
+      "name": "start_agent_turn",
+      "path": "/api/agent/conversations/{conversation_id}/turns",
+      "response_model": "backend.app.schemas.agent.AgentTurnAccepted",
+      "status_code": 202,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "GET"
+      ],
+      "name": "get_agent_turn",
+      "path": "/api/agent/turns/{turn_id}",
+      "response_model": "backend.app.schemas.agent.AgentTurnStatus",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "POST"
+      ],
+      "name": "cancel_agent_turn",
+      "path": "/api/agent/turns/{turn_id}/cancel",
+      "response_model": "backend.app.schemas.agent.AgentTurnStatus",
+      "status_code": 202,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "GET"
+      ],
+      "name": "stream_agent_turn_events",
+      "path": "/api/agent/turns/{turn_id}/events",
+      "response_model": null,
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "POST"
+      ],
+      "name": "plan_edit",
+      "path": "/api/assistant/edit/plan",
+      "response_model": "backend.app.schemas.assistant.AssistantEditPlanResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "POST"
+      ],
+      "name": "batch_analyze_gallery",
+      "path": "/api/assistant/gallery/batch/analyze",
+      "response_model": "backend.app.schemas.assistant.AssistantGalleryBatchJobStatus",
+      "status_code": 202,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "GET"
+      ],
+      "name": "get_batch_analyze_job",
+      "path": "/api/assistant/gallery/batch/analyze/{job_id}",
+      "response_model": "backend.app.schemas.assistant.AssistantGalleryBatchJobStatus",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "GET"
+      ],
+      "name": "stream_assistant_batch_analyze_job",
+      "path": "/api/assistant/gallery/batch/analyze/{job_id}/events",
+      "response_model": null,
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "POST"
+      ],
+      "name": "analyze_gallery_image",
+      "path": "/api/assistant/gallery/{image_id}/analyze",
+      "response_model": "backend.app.schemas.assistant.AssistantGalleryImageResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "POST"
+      ],
+      "name": "describe_gallery_image",
+      "path": "/api/assistant/gallery/{image_id}/describe",
+      "response_model": "backend.app.schemas.assistant.AssistantGalleryImageResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "GET"
+      ],
+      "name": "get_gallery_metadata",
+      "path": "/api/assistant/gallery/{image_id}/metadata",
+      "response_model": "backend.app.schemas.assistant.AssistantGalleryMetadataResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "POST"
+      ],
+      "name": "prompt_gallery_image",
+      "path": "/api/assistant/gallery/{image_id}/prompt",
+      "response_model": "backend.app.schemas.assistant.AssistantGalleryImageResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "POST"
+      ],
+      "name": "recommend_generate_params",
+      "path": "/api/assistant/generate/recommend-params",
+      "response_model": "backend.app.schemas.assistant.AssistantRecommendParamsResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "POST"
+      ],
+      "name": "assistant_health",
+      "path": "/api/assistant/health",
+      "response_model": "backend.app.schemas.assistant.AssistantHealthResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "POST"
+      ],
+      "name": "assistant_image_prompt",
+      "path": "/api/assistant/image/prompt",
+      "response_model": "backend.app.schemas.assistant.AssistantImagePromptResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "POST"
+      ],
+      "name": "assistant_optimize_image_prompt",
+      "path": "/api/assistant/image/prompt/optimize",
+      "response_model": "backend.app.schemas.assistant.AssistantImagePromptOptimizeResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "POST"
+      ],
+      "name": "diagnose_job",
+      "path": "/api/assistant/jobs/{job_id}/diagnose",
+      "response_model": "backend.app.schemas.assistant.AssistantJobDiagnoseResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "POST"
+      ],
+      "name": "check_prompt",
+      "path": "/api/assistant/prompt/check",
+      "response_model": "backend.app.schemas.assistant.AssistantPromptCheckResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "POST"
+      ],
+      "name": "rewrite_prompt",
+      "path": "/api/assistant/prompt/rewrite",
+      "response_model": "backend.app.schemas.assistant.AssistantPromptRewriteResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "POST"
+      ],
+      "name": "prompt_variants",
+      "path": "/api/assistant/prompt/variants",
+      "response_model": "backend.app.schemas.assistant.AssistantPromptVariantsResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "GET"
+      ],
+      "name": "download_all_images",
+      "path": "/api/download-all",
+      "response_model": null,
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "GET"
+      ],
+      "name": "download_image",
+      "path": "/api/download/{filename}",
+      "response_model": null,
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "POST"
+      ],
+      "name": "edit_image",
+      "path": "/api/edits",
+      "response_model": "backend.app.schemas.generation.GenerateJobResponse",
+      "status_code": 202,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "POST"
+      ],
+      "name": "edit_image_from_gallery",
+      "path": "/api/edits/from-gallery/{image_id}",
+      "response_model": "backend.app.schemas.generation.GenerateJobResponse",
+      "status_code": 202,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "DELETE"
+      ],
+      "name": "delete_all_gallery_handler",
+      "path": "/api/gallery",
+      "response_model": "backend.app.schemas.common.MessageResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "GET"
+      ],
+      "name": "get_gallery_handler",
+      "path": "/api/gallery",
+      "response_model": "backend.app.schemas.gallery.GalleryResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "POST"
+      ],
+      "name": "delete_gallery_batch",
+      "path": "/api/gallery/batch/delete",
+      "response_model": "backend.app.schemas.gallery.GalleryBatchResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "POST"
+      ],
+      "name": "download_gallery_batch",
+      "path": "/api/gallery/batch/download",
+      "response_model": null,
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "PATCH"
+      ],
+      "name": "update_gallery_batch_favorite",
+      "path": "/api/gallery/batch/favorite",
+      "response_model": "backend.app.schemas.gallery.GalleryBatchResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "POST"
+      ],
+      "name": "upload_gallery_batch_to_nodeimage",
+      "path": "/api/gallery/batch/nodeimage-upload",
+      "response_model": "backend.app.schemas.nodeimage.NodeImageUploadJobStatus",
+      "status_code": 202,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "POST"
+      ],
+      "name": "create_gallery_batch_selection_token",
+      "path": "/api/gallery/batch/selection-tokens",
+      "response_model": "backend.app.schemas.gallery.GallerySelectionTokenResponse",
+      "status_code": 201,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "GET"
+      ],
+      "name": "list_collections",
+      "path": "/api/gallery/collections",
+      "response_model": "list[backend.app.schemas.gallery.GalleryCollection]",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "POST"
+      ],
+      "name": "create_collection",
+      "path": "/api/gallery/collections",
+      "response_model": "backend.app.schemas.gallery.GalleryCollection",
+      "status_code": 201,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "PUT"
+      ],
+      "name": "reorder_collections",
+      "path": "/api/gallery/collections/order",
+      "response_model": "list[backend.app.schemas.gallery.GalleryCollection]",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "DELETE"
+      ],
+      "name": "delete_collection",
+      "path": "/api/gallery/collections/{collection_id}",
+      "response_model": null,
+      "status_code": 204,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "PATCH"
+      ],
+      "name": "update_collection",
+      "path": "/api/gallery/collections/{collection_id}",
+      "response_model": "backend.app.schemas.gallery.GalleryCollection",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "POST"
+      ],
+      "name": "add_collection_items",
+      "path": "/api/gallery/collections/{collection_id}/items",
+      "response_model": "backend.app.schemas.gallery.GalleryCollectionItemsResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "PUT"
+      ],
+      "name": "reorder_collection_items",
+      "path": "/api/gallery/collections/{collection_id}/items/order",
+      "response_model": "backend.app.schemas.gallery.GalleryCollection",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "POST"
+      ],
+      "name": "remove_collection_items",
+      "path": "/api/gallery/collections/{collection_id}/items/remove",
+      "response_model": "backend.app.schemas.gallery.GalleryCollectionItemsResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "GET"
+      ],
+      "name": "get_collection_references",
+      "path": "/api/gallery/collections/{collection_id}/references",
+      "response_model": "backend.app.schemas.gallery.GalleryCollectionReferencesResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "POST"
+      ],
+      "name": "create_gallery_direct_export_job",
+      "path": "/api/gallery/direct-export-jobs",
+      "response_model": "backend.app.schemas.gallery.GalleryExportJobStatus",
+      "status_code": 202,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "GET"
+      ],
+      "name": "get_gallery_direct_export_job",
+      "path": "/api/gallery/direct-export-jobs/{job_id}",
+      "response_model": "backend.app.schemas.gallery.GalleryExportJobStatus",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "GET"
+      ],
+      "name": "stream_gallery_direct_export_job",
+      "path": "/api/gallery/direct-export-jobs/{job_id}/events",
+      "response_model": null,
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "POST"
+      ],
+      "name": "create_gallery_export_job",
+      "path": "/api/gallery/export-jobs",
+      "response_model": "backend.app.schemas.gallery.GalleryExportJobStatus",
+      "status_code": 202,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "GET"
+      ],
+      "name": "get_gallery_export_job",
+      "path": "/api/gallery/export-jobs/{job_id}",
+      "response_model": "backend.app.schemas.gallery.GalleryExportJobStatus",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "GET"
+      ],
+      "name": "download_gallery_export_job",
+      "path": "/api/gallery/export-jobs/{job_id}/download",
+      "response_model": null,
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "GET"
+      ],
+      "name": "stream_gallery_export_job",
+      "path": "/api/gallery/export-jobs/{job_id}/events",
+      "response_model": null,
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "GET"
+      ],
+      "name": "get_gallery_import_job",
+      "path": "/api/gallery/import-jobs/{job_id}",
+      "response_model": "backend.app.schemas.gallery.GalleryImportJobStatus",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "GET"
+      ],
+      "name": "stream_gallery_import_job",
+      "path": "/api/gallery/import-jobs/{job_id}/events",
+      "response_model": null,
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "DELETE"
+      ],
+      "name": "cancel_gallery_nodeimage_upload_job",
+      "path": "/api/gallery/nodeimage-upload-jobs/{job_id}",
+      "response_model": "backend.app.schemas.nodeimage.NodeImageUploadJobStatus",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "GET"
+      ],
+      "name": "get_gallery_nodeimage_upload_job",
+      "path": "/api/gallery/nodeimage-upload-jobs/{job_id}",
+      "response_model": "backend.app.schemas.nodeimage.NodeImageUploadJobStatus",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "POST"
+      ],
+      "name": "request_gallery_nodeimage_upload_cancellation",
+      "path": "/api/gallery/nodeimage-upload-jobs/{job_id}/cancel",
+      "response_model": "backend.app.schemas.nodeimage.NodeImageUploadJobStatus",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "GET"
+      ],
+      "name": "stream_gallery_nodeimage_upload_job",
+      "path": "/api/gallery/nodeimage-upload-jobs/{job_id}/events",
+      "response_model": null,
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "POST"
+      ],
+      "name": "search_gallery_handler",
+      "path": "/api/gallery/search",
+      "response_model": "backend.app.schemas.gallery.GalleryResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "POST"
+      ],
+      "name": "create_gallery_sync_job",
+      "path": "/api/gallery/sync-jobs",
+      "response_model": "backend.app.schemas.gallery.GallerySyncJobStatus",
+      "status_code": 202,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "GET"
+      ],
+      "name": "get_gallery_sync_job",
+      "path": "/api/gallery/sync-jobs/{job_id}",
+      "response_model": "backend.app.schemas.gallery.GallerySyncJobStatus",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "GET"
+      ],
+      "name": "stream_gallery_sync_job",
+      "path": "/api/gallery/sync-jobs/{job_id}/events",
+      "response_model": null,
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "POST"
+      ],
+      "name": "get_gallery_thumbnail_statuses",
+      "path": "/api/gallery/thumbnails/status",
+      "response_model": "list[backend.app.schemas.gallery.GalleryThumbnailState]",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "DELETE"
+      ],
+      "name": "delete_gallery_item",
+      "path": "/api/gallery/{image_id}",
+      "response_model": "backend.app.schemas.common.MessageResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "GET"
+      ],
+      "name": "get_gallery_item",
+      "path": "/api/gallery/{image_id}",
+      "response_model": "backend.app.schemas.gallery.GalleryEntry",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "GET"
+      ],
+      "name": "get_image_collections",
+      "path": "/api/gallery/{image_id}/collections",
+      "response_model": "backend.app.schemas.gallery.GalleryImageCollectionsResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "PATCH"
+      ],
+      "name": "update_gallery_favorite",
+      "path": "/api/gallery/{image_id}/favorite",
+      "response_model": "backend.app.schemas.gallery.GalleryEntry",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "POST"
+      ],
+      "name": "upload_gallery_item_to_nodeimage",
+      "path": "/api/gallery/{image_id}/nodeimage-upload",
+      "response_model": "backend.app.schemas.nodeimage.NodeImageUploadResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "POST"
+      ],
+      "name": "generate",
+      "path": "/api/generate",
+      "response_model": "backend.app.schemas.generation.GenerateJobResponse",
+      "status_code": 202,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "GET"
+      ],
+      "name": "list_generate_jobs",
+      "path": "/api/generate/jobs",
+      "response_model": "list[backend.app.schemas.generation.GenerateJobStatus]",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "GET"
+      ],
+      "name": "stream_generate_jobs",
+      "path": "/api/generate/jobs/events",
+      "response_model": null,
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "DELETE"
+      ],
+      "name": "clear_generate_job_history",
+      "path": "/api/generate/jobs/history",
+      "response_model": "backend.app.schemas.common.MessageResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "DELETE"
+      ],
+      "name": "cancel_generate_job",
+      "path": "/api/generate/{job_id}",
+      "response_model": "backend.app.schemas.common.MessageResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "GET"
+      ],
+      "name": "get_generate_job",
+      "path": "/api/generate/{job_id}",
+      "response_model": "backend.app.schemas.generation.GenerateJobStatus",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "GET"
+      ],
+      "name": "get_generate_job_diagnostics",
+      "path": "/api/generate/{job_id}/diagnostics",
+      "response_model": "backend.app.schemas.generation.JobDiagnosticsResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "GET"
+      ],
+      "name": "stream_generate_job",
+      "path": "/api/generate/{job_id}/events",
+      "response_model": null,
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "GET"
+      ],
+      "name": "get_generate_job_markup",
+      "path": "/api/generate/{job_id}/markup",
+      "response_model": null,
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "POST"
+      ],
+      "name": "restore_generate_job_markup",
+      "path": "/api/generate/{job_id}/markup/restore",
+      "response_model": null,
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "GET"
+      ],
+      "name": "get_generate_job_mask",
+      "path": "/api/generate/{job_id}/mask",
+      "response_model": null,
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "POST"
+      ],
+      "name": "restore_generate_job_mask",
+      "path": "/api/generate/{job_id}/mask/restore",
+      "response_model": null,
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "GET"
+      ],
+      "name": "serve_image",
+      "path": "/api/image/{filename}",
+      "response_model": null,
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "POST"
+      ],
+      "name": "import_gallery_archive",
+      "path": "/api/import",
+      "response_model": null,
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "GET"
+      ],
+      "name": "get_metrics",
+      "path": "/api/metrics",
+      "response_model": null,
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "GET"
+      ],
+      "name": "get_prometheus_metrics",
+      "path": "/api/metrics/prometheus",
+      "response_model": null,
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "GET"
+      ],
+      "name": "list_prompt_snippets",
+      "path": "/api/prompt-snippets",
+      "response_model": "backend.app.schemas.snippets.PromptSnippetListResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "POST"
+      ],
+      "name": "create_prompt_snippet",
+      "path": "/api/prompt-snippets",
+      "response_model": "backend.app.schemas.snippets.PromptSnippet",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "POST"
+      ],
+      "name": "search_prompt_snippets",
+      "path": "/api/prompt-snippets/search",
+      "response_model": "backend.app.schemas.snippets.PromptSnippetListResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "DELETE"
+      ],
+      "name": "delete_prompt_snippet",
+      "path": "/api/prompt-snippets/{snippet_id}",
+      "response_model": "backend.app.schemas.common.MessageResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "PATCH"
+      ],
+      "name": "update_prompt_snippet",
+      "path": "/api/prompt-snippets/{snippet_id}",
+      "response_model": "backend.app.schemas.snippets.PromptSnippet",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "POST"
+      ],
+      "name": "optimize_prompt_endpoint",
+      "path": "/api/prompt/optimize",
+      "response_model": "backend.app.schemas.assistant.PromptOptimizeResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "POST"
+      ],
+      "name": "prompt_optimizer_health",
+      "path": "/api/prompt/optimizer-health",
+      "response_model": "backend.app.schemas.settings.PromptOptimizerHealthResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "GET"
+      ],
+      "name": "get_prompt_optimizer_system_prompt",
+      "path": "/api/prompt/optimizer-system-prompt",
+      "response_model": "backend.app.schemas.assistant.PromptOptimizerSystemPromptResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "POST"
+      ],
+      "name": "update_prompt_optimizer_system_prompt",
+      "path": "/api/prompt/optimizer-system-prompt",
+      "response_model": "backend.app.schemas.assistant.PromptOptimizerSystemPromptResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "GET"
+      ],
+      "name": "get_settings",
+      "path": "/api/settings",
+      "response_model": "backend.app.schemas.settings.SettingsResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "POST"
+      ],
+      "name": "update_settings",
+      "path": "/api/settings",
+      "response_model": "backend.app.schemas.settings.SettingsResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "GET"
+      ],
+      "name": "get_overall_config",
+      "path": "/api/settings/overall-config",
+      "response_model": "backend.app.schemas.overall_config.OverallConfigResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "PUT"
+      ],
+      "name": "update_overall_config",
+      "path": "/api/settings/overall-config",
+      "response_model": "backend.app.schemas.overall_config.OverallConfigResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "POST"
+      ],
+      "name": "create_settings_preset",
+      "path": "/api/settings/presets",
+      "response_model": "backend.app.schemas.settings.SettingsResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "POST"
+      ],
+      "name": "export_settings_preset",
+      "path": "/api/settings/presets/export",
+      "response_model": "backend.app.schemas.presets.PresetExportPackage",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "POST"
+      ],
+      "name": "import_settings_presets",
+      "path": "/api/settings/presets/import",
+      "response_model": "backend.app.schemas.settings.SettingsResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "POST"
+      ],
+      "name": "preview_settings_presets_import",
+      "path": "/api/settings/presets/import/preview",
+      "response_model": "backend.app.schemas.presets.PresetImportPreviewResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "PUT"
+      ],
+      "name": "update_settings_preset_order",
+      "path": "/api/settings/presets/order",
+      "response_model": "backend.app.schemas.settings.SettingsResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "DELETE"
+      ],
+      "name": "delete_settings_preset",
+      "path": "/api/settings/presets/{preset_id}",
+      "response_model": "backend.app.schemas.settings.SettingsResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "POST"
+      ],
+      "name": "activate_settings_preset",
+      "path": "/api/settings/presets/{preset_id}/activate",
+      "response_model": "backend.app.schemas.settings.SettingsResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "POST"
+      ],
+      "name": "check_settings_preset_health",
+      "path": "/api/settings/presets/{preset_id}/health",
+      "response_model": "backend.app.schemas.presets.PresetHealthResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "GET"
+      ],
+      "name": "get_settings_provider_mapping_prompt",
+      "path": "/api/settings/provider-mapping/prompt",
+      "response_model": "backend.app.schemas.provider_mapping.ProviderMappingPromptResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "POST"
+      ],
+      "name": "validate_settings_provider_mapping",
+      "path": "/api/settings/provider-mapping/validate",
+      "response_model": "backend.app.schemas.provider_mapping.ProviderMappingValidateResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "POST"
+      ],
+      "name": "check_r2_settings_health",
+      "path": "/api/settings/r2/health",
+      "response_model": "backend.app.schemas.settings.R2HealthResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "GET"
+      ],
+      "name": "serve_thumbnail",
+      "path": "/api/thumb/{filename}",
+      "response_model": null,
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "GET"
+      ],
+      "name": "version",
+      "path": "/api/version",
+      "response_model": "backend.app.schemas.access.VersionResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "GET"
+      ],
+      "name": "latest_version",
+      "path": "/api/version/latest",
+      "response_model": "backend.app.schemas.access.LatestVersionResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "route",
+      "methods": [
+        "GET",
+        "HEAD"
+      ],
+      "name": "swagger_ui_html",
+      "path": "/docs",
+      "response_model": null,
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "route",
+      "methods": [
+        "GET",
+        "HEAD"
+      ],
+      "name": "swagger_ui_redirect",
+      "path": "/docs/oauth2-redirect",
+      "response_model": null,
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "GET"
+      ],
+      "name": "favicon",
+      "path": "/favicon.ico",
+      "response_model": null,
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "GET"
+      ],
+      "name": "health",
+      "path": "/health",
+      "response_model": null,
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "route",
+      "methods": [
+        "GET",
+        "HEAD"
+      ],
+      "name": "openapi",
+      "path": "/openapi.json",
+      "response_model": null,
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "route",
+      "methods": [
+        "GET",
+        "HEAD"
+      ],
+      "name": "redoc_html",
+      "path": "/redoc",
+      "response_model": null,
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "GET"
+      ],
+      "name": "frontend_asset_or_spa",
+      "path": "/{full_path:path}",
+      "response_model": null,
+      "status_code": null,
+      "tags": []
+    }
+  ]
+}

@@ -1,5 +1,17 @@
 # Changelog
 
+## v3.0.0-beta.1
+
+Pre-release cutover to the single-binary Go backend (Phases 6–7 of the backend migration). All HTTP endpoints, SSE streams, SQLite schema/migrations, background dispatchers, libvips image processing, and SVG rasterization run natively in Go (`gpt-image-panel`), with Python removed from the runtime image and Phase 7 native optimizations enabled behind per-item rollback switches (`plan/adr/`).
+
+- **Zero-downtime data compatibility**: SQLite schema remains at version `43` with no new migrations, keeping `./data` and `./images` directly reversible to `v2.0.1` if needed.
+- **Standalone Go CLI & deployment compatibility**: added `gpt-image-panel migrate` and `gpt-image-panel healthcheck`; preserves port `9090`, uid `1001`, all environment variables, `/health`, `/api/metrics`, `GRANIAN_HOST`/`GRANIAN_PORT` recognition (logging notices for ignored `GRANIAN_*` options and `GRANIAN_WORKERS>1`), and a temporary `/usr/local/bin/python` healthcheck shim (deprecated).
+- **Auto-scaled concurrency & container quotas**: internal defaults for `ImageCPUConcurrency` (`clamp(procs/2, 2, 8)`), `ThumbnailCPUConcurrency` (`clamp(procs/2, 1, 4)`), `FileIOConcurrency` (`clamp(procs, 4, 16)`), and the SQLite read pool (`max(MaxActiveGenerateJobs/2+2, clamp(procs*2, 4, 16))`) scale with `GOMAXPROCS` (`GO_AUTO_CONCURRENCY_DEFAULTS=false` restores fixed defaults), `visionpreviews` enforces `ImageCPUConcurrency`, and startup reads cgroup v2/v1 limits to configure `GOMEMLIMIT` (85% of container limit) and `GOMAXPROCS` when unset (`GO_AUTO_CONTAINER_LIMITS=false` disables; ADR-0006).
+- **Single-instance SSE fast paths**: added `worker_heartbeats`-backed single-instance detection (`InstanceTopology`), suspending SQLite SSE edge polling in `KeyedFeed` (`GO_SSE_INPROCESS_BUS=false` to revert) and tracking SSE connection slots in memory (`GO_SSE_INMEMORY_LIMITER=false` to revert) with automatic multi-instance SQLite fallback (ADR-0001, ADR-0002).
+- **Progress write group commit**: coalesces concurrent `image_job_units` progress writes (`2ms` window, max batch `32`) into single SQLite transactions while preserving per-unit `claim_token` fencing (`GO_PROGRESS_GROUP_COMMIT=false` to revert; ADR-0003).
+- **Precompressed static assets & `embed.FS` single binary**: added build-time `.br`/`.gz` precompression (`frontend/scripts/precompress.mjs`, excluding `index.html` for per-request CSP nonces), `Accept-Encoding` negotiation in `StaticHandler` (`GO_STATIC_PRECOMPRESSED=false` to revert), and optional `-tags embed_frontend` single-binary embedding (`EMBED_FRONTEND=false` at build time or `GO_STATIC_EMBEDDED=false` / explicit `FRONTEND_BUILD_DIR` at runtime; ADR-0005).
+- **PGO build pipeline & verification**: added `BenchmarkPGOWorkload`, `backend-go/scripts/collect-pgo.sh`, baseline `backend-go/cmd/gpt-image-panel/default.pgo`, `GO_PGO` build arg (`auto` by default, `off` to revert), optional loopback-only `GO_PPROF_ADDR` profiling server (ADR-0004), `golangci-lint` + `depguard` CI checks, L7 live-backend Playwright E2E, and L8 Go/k6 performance benchmarks.
+
 ## v2.0.1
 
 - Fix: normalize Prompt Optimizer, AI Assistant, and Agent upstream URLs consistently for `/chat/completions` and `/responses`, supporting both bare/versioned base URLs (such as `/v1beta/openai` or `/api/v3`) and full non-`/v1` endpoint paths without duplicating `/v1`.

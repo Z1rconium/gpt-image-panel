@@ -1,6 +1,6 @@
 services:
   web:
-    image: ${GPT_IMAGE_PANEL_IMAGE:-ghcr.io/z1rconium/gpt-image-linux:v2.0.1}
+    image: ${GPT_IMAGE_PANEL_IMAGE:-ghcr.io/z1rconium/gpt-image-linux:v3.0.0-beta.1}
     container_name: gpt-image-panel-web
     ports:
       - "127.0.0.1:9090:9090"
@@ -78,7 +78,7 @@ services:
       - TURNSTILE_TIMEOUT_SECONDS
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:9090/health')"]
+      test: ["CMD", "/usr/local/bin/gpt-image-panel", "healthcheck"]
       interval: 30s
       timeout: 10s
       retries: 3

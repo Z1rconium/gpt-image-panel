@@ -1,0 +1,630 @@
+package imagejobs
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/media"
+	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/observability"
+	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/utils"
+	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/db"
+)
+
+// Store provides SQLite persistence for generate_jobs, image_job_units, and edit_source_reservations.
+type Store struct {
+	db      *db.DB
+	metrics *observability.MetricsStore
+	batcher *ProgressBatcher
+}
+
+// NewStore creates an imagejobs Store.
+func NewStore(database *db.DB, metrics *observability.MetricsStore) *Store {
+	s := &Store{db: database, metrics: metrics}
+	s.batcher = NewProgressBatcher(s, defaultProgressBatchWindow, defaultProgressMaxBatch)
+	return s
+}
+
+func (s *Store) incMetric(name string, delta int64) {
+	if s.metrics != nil && delta > 0 {
+		s.metrics.Increment(name, delta)
+	}
+}
+
+func upsertGenerateJobOnConn(ctx context.Context, conn *sql.Conn, job *JobRecord) (int64, error) {
+	phSQL := strings.Repeat("?,", len(generateJobColumns)-1) + "?"
+	updParts := make([]string, 0, len(generateJobColumns)-1)
+	for _, col := range generateJobColumns {
+		if col == "job_id" {
+			continue
+		}
+		if col == "webhook_url" {
+			updParts = append(updParts, "webhook_url = COALESCE(excluded.webhook_url, generate_jobs.webhook_url)")
+		} else {
+			updParts = append(updParts, col+" = excluded."+col)
+		}
+	}
+	sqlStr := `INSERT INTO generate_jobs (` + generateJobColumnsSQL + `) VALUES (` + phSQL + `)
+		ON CONFLICT(job_id) DO UPDATE SET ` + strings.Join(updParts, ", ") + `
+		WHERE generate_jobs.status IN ('queued', 'running')`
+	res, err := conn.ExecContext(ctx, sqlStr, job.sqlValues()...)
+	if err != nil {
+		return 0, err
+	}
+	affected, _ := res.RowsAffected()
+	if !ActiveStatuses[job.Status] {
+		if _, rerr := conn.ExecContext(ctx, `DELETE FROM edit_source_reservations WHERE job_id = ?`, job.JobID); rerr != nil {
+			return affected, rerr
+		}
+	}
+	return affected, nil
+}
+
+func updateGenerateJobOnConn(ctx context.Context, conn *sql.Conn, job *JobRecord) (*JobRecord, int64, error) {
+	job.normalize()
+	vals := job.sqlValues()
+	setParts := make([]string, 0, len(generateJobColumns)-1)
+	args := make([]any, 0, len(generateJobColumns))
+	for i, col := range generateJobColumns {
+		if col == "job_id" {
+			continue
+		}
+		setParts = append(setParts, col+" = ?")
+		args = append(args, vals[i])
+	}
+	args = append(args, job.JobID)
+	res, err := conn.ExecContext(
+		ctx,
+		`UPDATE generate_jobs SET `+strings.Join(setParts, ", ")+` WHERE job_id = ? AND status IN ('queued', 'running')`,
+		args...,
+	)
+	if err != nil {
+		return nil, 0, err
+	}
+	aff, _ := res.RowsAffected()
+	cur, err := getGenerateJobOnConn(ctx, conn, job.JobID)
+	return cur, aff, err
+}
+
+func getGenerateJobOnConn(ctx context.Context, conn *sql.Conn, jobID string) (*JobRecord, error) {
+	row := conn.QueryRowContext(ctx, `SELECT `+generateJobColumnsSQL+` FROM generate_jobs WHERE job_id = ?`, jobID)
+	rec, err := scanJobRecord(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	return rec, err
+}
+
+// UpsertGenerateJobGuarded writes job only if creating a new row or updating an active row.
+func (s *Store) UpsertGenerateJobGuarded(ctx context.Context, job *JobRecord) (*JobRecord, bool, error) {
+	var wrote bool
+	err := s.db.WriteTx(ctx, func(conn *sql.Conn) error {
+		aff, err := upsertGenerateJobOnConn(ctx, conn, job)
+		if err != nil {
+			return err
+		}
+		wrote = aff > 0
+		return nil
+	}, db.WithMetricName("upsert_generate_job"))
+	if err != nil {
+		return job, false, err
+	}
+	if !wrote {
+		s.incMetric("image_jobs.parent_write_skipped_terminal", 1)
+	}
+	return job, wrote, nil
+}
+
+// GetGenerateJob reads one generate_jobs row by jobID.
+func (s *Store) GetGenerateJob(ctx context.Context, jobID string) (*JobRecord, error) {
+	var out *JobRecord
+	err := s.db.Read(ctx, func(conn *sql.Conn) error {
+		var err error
+		out, err = getGenerateJobOnConn(ctx, conn, jobID)
+		return err
+	}, db.WithMetricName("get_generate_job"))
+	return out, err
+}
+
+// GetGenerateJobsByIDs batch fetches jobs keyed by job_id.
+func (s *Store) GetGenerateJobsByIDs(ctx context.Context, jobIDs []string) (map[string]*JobRecord, error) {
+	uniq := db.UniqueSQLiteValues(jobIDs)
+	out := make(map[string]*JobRecord, len(uniq))
+	if len(uniq) == 0 {
+		return out, nil
+	}
+	err := s.db.Read(ctx, func(conn *sql.Conn) error {
+		for _, chunk := range db.IterSQLiteInChunks(uniq, db.DefaultInClauseChunkSize) {
+			ph := strings.Repeat("?,", len(chunk)-1) + "?"
+			args := make([]any, len(chunk))
+			for i, id := range chunk {
+				args[i] = id
+			}
+			rows, err := conn.QueryContext(ctx, `SELECT `+generateJobColumnsSQL+` FROM generate_jobs WHERE job_id IN (`+ph+`)`, args...)
+			if err != nil {
+				return err
+			}
+			for rows.Next() {
+				rec, serr := scanJobRecord(rows)
+				if serr != nil {
+					_ = rows.Close()
+					return serr
+				}
+				out[rec.JobID] = rec
+			}
+			if rerr := rows.Err(); rerr != nil {
+				_ = rows.Close()
+				return rerr
+			}
+			_ = rows.Close()
+		}
+		return nil
+	}, db.WithMetricName("get_generate_jobs_by_ids"))
+	return out, err
+}
+
+// PopGenerateJobWebhook atomically reads and clears webhook_url for one-shot delivery.
+func (s *Store) PopGenerateJobWebhook(ctx context.Context, jobID string) (string, error) {
+	var popped string
+	err := s.db.WriteTx(ctx, func(conn *sql.Conn) error {
+		var wh sql.NullString
+		err := conn.QueryRowContext(ctx, `SELECT webhook_url FROM generate_jobs WHERE job_id = ?`, jobID).Scan(&wh)
+		if errors.Is(err, sql.ErrNoRows) || !wh.Valid || wh.String == "" {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		res, err := conn.ExecContext(
+			ctx,
+			`UPDATE generate_jobs SET webhook_url = NULL WHERE job_id = ? AND webhook_url = ?`,
+			jobID, wh.String,
+		)
+		if err != nil {
+			return err
+		}
+		if aff, _ := res.RowsAffected(); aff > 0 {
+			popped = wh.String
+		}
+		return nil
+	}, db.WithMetricName("pop_generate_job_webhook"))
+	return popped, err
+}
+
+// GetGenerateSSEEdges reads list (rowCount, maxUpdatedAt) and per-job updated_at edges on one read connection.
+func (s *Store) GetGenerateSSEEdges(
+	ctx context.Context,
+	listStatuses []string,
+	jobIDs []string,
+	includeListEdge bool,
+) (rowCount int, maxUpdatedAt string, jobEdges map[string]string, err error) {
+	jobEdges = make(map[string]string)
+	err = s.db.Read(ctx, func(conn *sql.Conn) error {
+		if includeListEdge {
+			sqlStr := `SELECT COUNT(*), COALESCE(MAX(updated_at), '') FROM generate_jobs`
+			var args []any
+			if len(listStatuses) > 0 {
+				uniq := db.UniqueSQLiteValues(listStatuses)
+				sort.Strings(uniq)
+				sqlStr += ` WHERE status IN (` + strings.Repeat("?,", len(uniq)-1) + `?` + `)`
+				for _, st := range uniq {
+					args = append(args, st)
+				}
+			}
+			var rc int64
+			var mu string
+			if qerr := conn.QueryRowContext(ctx, sqlStr, args...).Scan(&rc, &mu); qerr != nil {
+				return qerr
+			}
+			rowCount = int(rc)
+			maxUpdatedAt = mu
+		}
+		uniqIDs := db.UniqueSQLiteValues(jobIDs)
+		if len(uniqIDs) > 0 {
+			for _, chunk := range db.IterSQLiteInChunks(uniqIDs, db.DefaultInClauseChunkSize) {
+				ph := strings.Repeat("?,", len(chunk)-1) + "?"
+				args := make([]any, len(chunk))
+				for i, id := range chunk {
+					args[i] = id
+				}
+				rows, qerr := conn.QueryContext(ctx, `SELECT job_id, updated_at FROM generate_jobs WHERE job_id IN (`+ph+`)`, args...)
+				if qerr != nil {
+					return qerr
+				}
+				for rows.Next() {
+					var id, upd string
+					if serr := rows.Scan(&id, &upd); serr != nil {
+						_ = rows.Close()
+						return serr
+					}
+					jobEdges[id] = upd
+				}
+				_ = rows.Close()
+			}
+		}
+		return nil
+	}, db.WithMetricName("get_generate_sse_edges"))
+	return rowCount, maxUpdatedAt, jobEdges, err
+}
+
+// ListGenerateJobs lists generate_jobs ordered by updated_at DESC, job_id DESC with optional keyset/offset seek.
+func (s *Store) ListGenerateJobs(ctx context.Context, statuses []string, limit, offset int, beforeUpdatedAt, beforeJobID string) ([]*JobRecord, error) {
+	if offset < 0 {
+		offset = 0
+	}
+	seekUpd := strings.TrimSpace(beforeUpdatedAt)
+	seekID := strings.TrimSpace(beforeJobID)
+	if (seekUpd == "") != (seekID == "") {
+		seekUpd, seekID = "", ""
+	}
+	uniqStatuses := db.UniqueSQLiteValues(statuses)
+	sort.Strings(uniqStatuses)
+
+	queryRows := func(conn *sql.Conn, lim *int, sUpd, sID string) ([]*JobRecord, error) {
+		var where []string
+		var args []any
+		if len(uniqStatuses) > 0 {
+			where = append(where, `status IN (`+strings.Repeat("?,", len(uniqStatuses)-1)+`?)`)
+			for _, st := range uniqStatuses {
+				args = append(args, st)
+			}
+		}
+		if sUpd != "" && sID != "" {
+			where = append(where, `(updated_at < ? OR (updated_at = ? AND job_id < ?))`)
+			args = append(args, sUpd, sUpd, sID)
+		}
+		q := `SELECT ` + generateJobColumnsSQL + ` FROM generate_jobs`
+		if len(where) > 0 {
+			q += ` WHERE ` + strings.Join(where, " AND ")
+		}
+		q += ` ORDER BY updated_at DESC, job_id DESC`
+		if lim != nil {
+			q += ` LIMIT ?`
+			args = append(args, *lim)
+		}
+		rows, err := conn.QueryContext(ctx, q, args...)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		var out []*JobRecord
+		for rows.Next() {
+			rec, serr := scanJobRecord(rows)
+			if serr != nil {
+				return nil, serr
+			}
+			out = append(out, rec)
+		}
+		return out, rows.Err()
+	}
+
+	var out []*JobRecord
+	err := s.db.Read(ctx, func(conn *sql.Conn) error {
+		rem := offset
+		for rem > 0 {
+			skipLim := min(rem, 500)
+			skipped, err := queryRows(conn, &skipLim, seekUpd, seekID)
+			if err != nil {
+				return err
+			}
+			if len(skipped) == 0 {
+				out = []*JobRecord{}
+				return nil
+			}
+			rem -= len(skipped)
+			last := skipped[len(skipped)-1]
+			seekUpd = last.UpdatedAt
+			seekID = last.JobID
+			if len(skipped) < skipLim {
+				out = []*JobRecord{}
+				return nil
+			}
+		}
+		var limPtr *int
+		if limit > 0 {
+			limPtr = &limit
+		}
+		var err error
+		out, err = queryRows(conn, limPtr, seekUpd, seekID)
+		return err
+	}, db.WithMetricName("list_generate_jobs"))
+	if err == nil && out == nil {
+		out = []*JobRecord{}
+	}
+	return out, err
+}
+
+// ClearGenerateJobHistory deletes non-active jobs, their units, reservations, and persisted masks.
+func (s *Store) ClearGenerateJobHistory(ctx context.Context) (int, error) {
+	cfg := s.db.Config()
+	var deleted int
+	var jobIDs []string
+	err := s.db.WriteTx(ctx, func(conn *sql.Conn) error {
+		rows, err := conn.QueryContext(ctx, `SELECT job_id FROM generate_jobs WHERE status NOT IN ('queued', 'running')`)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var id string
+			if serr := rows.Scan(&id); serr != nil {
+				_ = rows.Close()
+				return serr
+			}
+			jobIDs = append(jobIDs, id)
+		}
+		_ = rows.Close()
+		if len(jobIDs) == 0 {
+			return nil
+		}
+		for _, id := range jobIDs {
+			if _, err := conn.ExecContext(ctx, `DELETE FROM edit_source_reservations WHERE job_id = ?`, id); err != nil {
+				return err
+			}
+			if _, err := conn.ExecContext(ctx, `DELETE FROM image_job_units WHERE parent_job_id = ?`, id); err != nil {
+				return err
+			}
+		}
+		res, err := conn.ExecContext(ctx, `DELETE FROM generate_jobs WHERE status NOT IN ('queued', 'running')`)
+		if err != nil {
+			return err
+		}
+		aff, _ := res.RowsAffected()
+		deleted = int(aff)
+		return nil
+	}, db.WithMetricName("clear_generate_job_history"))
+	if err != nil {
+		return 0, err
+	}
+	if cfg != nil {
+		deletePersistedMasksForJobs(cfg.MasksDir, jobIDs)
+	}
+	return deleted, nil
+}
+
+// TrimGenerateJobs deletes oldest terminal jobs beyond maxJobs and cleans their persisted masks.
+func (s *Store) TrimGenerateJobs(ctx context.Context, maxJobs int) error {
+	cfg := s.db.Config()
+	var total int
+	err := s.db.Read(ctx, func(conn *sql.Conn) error {
+		return conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM generate_jobs`).Scan(&total)
+	}, db.WithMetricName("count_generate_jobs"))
+	if err != nil || total <= maxJobs {
+		return err
+	}
+	var jobIDs []string
+	err = s.db.WriteTx(ctx, func(conn *sql.Conn) error {
+		rem := total - maxJobs
+		rows, qerr := conn.QueryContext(
+			ctx,
+			`SELECT job_id FROM generate_jobs WHERE status NOT IN ('queued', 'running') ORDER BY updated_at ASC, created_at ASC LIMIT ?`,
+			rem,
+		)
+		if qerr != nil {
+			return qerr
+		}
+		for rows.Next() {
+			var id string
+			if serr := rows.Scan(&id); serr != nil {
+				_ = rows.Close()
+				return serr
+			}
+			jobIDs = append(jobIDs, id)
+		}
+		_ = rows.Close()
+		for _, id := range jobIDs {
+			if _, err := conn.ExecContext(ctx, `DELETE FROM edit_source_reservations WHERE job_id = ?`, id); err != nil {
+				return err
+			}
+			if _, err := conn.ExecContext(ctx, `DELETE FROM image_job_units WHERE parent_job_id = ?`, id); err != nil {
+				return err
+			}
+			if _, err := conn.ExecContext(ctx, `DELETE FROM generate_jobs WHERE job_id = ?`, id); err != nil {
+				return err
+			}
+		}
+		return nil
+	}, db.WithMetricName("trim_generate_jobs"))
+	if err != nil {
+		return err
+	}
+	if cfg != nil {
+		deletePersistedMasksForJobs(cfg.MasksDir, jobIDs)
+	}
+	return nil
+}
+
+// ListPersistedMaskJobStems returns the set of PNG filename stems expected in MASKS_DIR
+// for generate_jobs with mask_applied = 1 or markup_applied = 1.
+func (s *Store) ListPersistedMaskJobStems(ctx context.Context) (map[string]bool, error) {
+	stems := make(map[string]bool)
+	err := s.db.Read(ctx, func(conn *sql.Conn) error {
+		rows, err := conn.QueryContext(
+			ctx,
+			`SELECT job_id, mask_applied, markup_applied
+			 FROM generate_jobs
+			 WHERE mask_applied = 1 OR markup_applied = 1`,
+		)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			var jobID string
+			var maskApp, markupApp sql.NullInt64
+			if err := rows.Scan(&jobID, &maskApp, &markupApp); err != nil {
+				return err
+			}
+			if maskApp.Valid && maskApp.Int64 != 0 {
+				stems[jobID] = true
+			}
+			if markupApp.Valid && markupApp.Int64 != 0 {
+				stems[jobID+"-markup"] = true
+			}
+		}
+		return rows.Err()
+	}, db.WithMetricName("list_persisted_mask_job_ids"))
+	if err != nil {
+		return nil, err
+	}
+	return stems, nil
+}
+
+// GetImageQueueRuntimeMetrics reads active running/queued unit counts and edit_source_reservations bytes.
+func (s *Store) GetImageQueueRuntimeMetrics(ctx context.Context) (QueueRuntimeMetrics, error) {
+	var m QueueRuntimeMetrics
+	err := s.db.Read(ctx, func(conn *sql.Conn) error {
+		if err := conn.QueryRowContext(ctx, `
+			SELECT
+				COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0),
+				COALESCE(SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END), 0)
+			FROM image_job_units
+			WHERE status IN ('queued', 'running')`).Scan(&m.Running, &m.Queued); err != nil {
+			return err
+		}
+		return conn.QueryRowContext(ctx, `SELECT COALESCE(SUM(byte_count), 0) FROM edit_source_reservations`).Scan(&m.PendingEditSourceBytes)
+	}, db.WithMetricName("get_image_queue_metrics"))
+	return m, err
+}
+
+// ReleaseEditSourceReservation deletes any reservation for jobID and returns its prior byte count.
+func (s *Store) ReleaseEditSourceReservation(ctx context.Context, jobID string) (int64, error) {
+	var released int64
+	err := s.db.WriteTx(ctx, func(conn *sql.Conn) error {
+		var bc int64
+		err := conn.QueryRowContext(ctx, `SELECT byte_count FROM edit_source_reservations WHERE job_id = ?`, jobID).Scan(&bc)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if _, err := conn.ExecContext(ctx, `DELETE FROM edit_source_reservations WHERE job_id = ?`, jobID); err != nil {
+			return err
+		}
+		released = bc
+		return nil
+	}, db.WithMetricName("release_edit_source_reservation"))
+	return released, err
+}
+
+// EnqueueImageJob atomically validates capacity & edit-source byte budgets, upserts the parent job, and inserts imageUnits.
+func (s *Store) EnqueueImageJob(
+	ctx context.Context,
+	parent *JobRecord,
+	operation string,
+	request map[string]any,
+	imageUnits int,
+	apiPresetID, apiPresetName, apiPath string,
+	editSources []map[string]any,
+	pendingEditSourceBytes int64,
+	maxActiveJobs, maxQueuedJobs int,
+	maxPendingEditSourceBytes int64,
+) (*JobRecord, []*UnitRecord, error) {
+	if imageUnits < 1 {
+		imageUnits = 1
+	}
+	if maxActiveJobs < 1 {
+		maxActiveJobs = 1
+	}
+	if maxQueuedJobs < 0 {
+		maxQueuedJobs = 0
+	}
+	capacity := int64(maxActiveJobs + maxQueuedJobs)
+	now := utils.UTCNow(time.Now().UTC())
+	if editSources == nil {
+		editSources = []map[string]any{}
+	}
+
+	units := make([]*UnitRecord, 0, imageUnits)
+	for i := 0; i < imageUnits; i++ {
+		unitReq := make(map[string]any, len(request)+1)
+		for k, v := range request {
+			unitReq[k] = v
+		}
+		unitReq["n"] = 1
+		pid, pname, ap := apiPresetID, apiPresetName, apiPath
+		st, msg := "queued", "Queued image unit"
+		units = append(units, &UnitRecord{
+			UnitID:        media.GenerateImageID(),
+			ParentJobID:   parent.JobID,
+			Operation:     operation,
+			UnitIndex:     i,
+			Status:        "queued",
+			Stage:         &st,
+			Message:       &msg,
+			CreatedAt:     now,
+			UpdatedAt:     now,
+			Request:       unitReq,
+			EditSources:   editSources,
+			APIPresetID:   &pid,
+			APIPresetName: &pname,
+			APIPath:       &ap,
+			Attempts:      0,
+		})
+	}
+
+	err := s.db.WriteTx(ctx, func(conn *sql.Conn) error {
+		var runningCnt, queuedCnt int64
+		if err := conn.QueryRowContext(ctx, `
+			SELECT
+				COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0),
+				COALESCE(SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END), 0)
+			FROM image_job_units
+			WHERE status IN ('queued', 'running')`).Scan(&runningCnt, &queuedCnt); err != nil {
+			return err
+		}
+		if runningCnt+queuedCnt+int64(len(units)) > capacity {
+			return ErrImageJobQueueFull
+		}
+
+		var existingBytes int64
+		_ = conn.QueryRowContext(ctx, `SELECT byte_count FROM edit_source_reservations WHERE job_id = ?`, parent.JobID).Scan(&existingBytes)
+		var totalReserved int64
+		if err := conn.QueryRowContext(ctx, `SELECT COALESCE(SUM(byte_count), 0) FROM edit_source_reservations`).Scan(&totalReserved); err != nil {
+			return err
+		}
+		if pendingEditSourceBytes > 0 && maxPendingEditSourceBytes > 0 && totalReserved-existingBytes+pendingEditSourceBytes > maxPendingEditSourceBytes {
+			return ErrEditSourceQueueFull
+		}
+
+		if _, err := upsertGenerateJobOnConn(ctx, conn, parent); err != nil {
+			return err
+		}
+		if pendingEditSourceBytes > 0 {
+			if _, err := conn.ExecContext(ctx, `
+				INSERT INTO edit_source_reservations (job_id, byte_count, created_at, updated_at)
+				VALUES (?, ?, ?, ?)
+				ON CONFLICT(job_id) DO UPDATE SET
+					byte_count = excluded.byte_count,
+					updated_at = excluded.updated_at`,
+				parent.JobID, pendingEditSourceBytes, now, now,
+			); err != nil {
+				return err
+			}
+		} else if existingBytes > 0 {
+			if _, err := conn.ExecContext(ctx, `DELETE FROM edit_source_reservations WHERE job_id = ?`, parent.JobID); err != nil {
+				return err
+			}
+		}
+
+		phSQL := strings.Repeat("?,", len(imageJobUnitColumns)-1) + "?"
+		stmt, err := conn.PrepareContext(ctx, `INSERT INTO image_job_units (`+imageJobUnitColumnsSQL+`) VALUES (`+phSQL+`)`)
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+		for _, u := range units {
+			if _, err := stmt.ExecContext(ctx, u.sqlValues()...); err != nil {
+				return err
+			}
+		}
+		return nil
+	}, db.WithMetricName("enqueue_image_job"))
+	if err != nil {
+		return nil, nil, err
+	}
+	return parent, units, nil
+}

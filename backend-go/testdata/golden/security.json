@@ -1,0 +1,65 @@
+{
+  "access_key": "test-access-key-for-golden",
+  "client_ip_cases": [
+    {
+      "direct_ip": "172.17.0.2",
+      "resolved_ip": "203.0.113.5",
+      "x_forwarded_for": "203.0.113.5, 172.17.0.1",
+      "x_real_ip": ""
+    },
+    {
+      "direct_ip": "172.17.0.2",
+      "resolved_ip": "203.0.113.5",
+      "x_forwarded_for": "198.51.100.10, 203.0.113.5",
+      "x_real_ip": ""
+    },
+    {
+      "direct_ip": "198.51.100.99",
+      "resolved_ip": "198.51.100.99",
+      "x_forwarded_for": "203.0.113.5",
+      "x_real_ip": "203.0.113.6"
+    },
+    {
+      "direct_ip": "127.0.0.1",
+      "resolved_ip": "203.0.113.9",
+      "x_forwarded_for": "",
+      "x_real_ip": "203.0.113.9"
+    }
+  ],
+  "expires_at": "2023-11-15T01:13:20+00:00",
+  "frozen_epoch": 1700000000,
+  "ip_allow_cases": [
+    {
+      "allowed": true,
+      "ip": "10.1.2.3"
+    },
+    {
+      "allowed": true,
+      "ip": "192.168.1.5"
+    },
+    {
+      "allowed": false,
+      "ip": "192.168.1.6"
+    },
+    {
+      "allowed": true,
+      "ip": "2001:db8::1"
+    },
+    {
+      "allowed": false,
+      "ip": "8.8.8.8"
+    },
+    {
+      "allowed": false,
+      "ip": "bad"
+    }
+  ],
+  "ip_allowlist": "10.0.0.0/8, 192.168.1.5, 2001:db8::/32",
+  "session_minutes": 180,
+  "token": "eyJleHAiOjE3MDAwMTA4MDAsInNjb3BlIjoiYWNjZXNzIn0.A0dTNh8_7catg9KtXuyCZwY0pGZK9CrjBsFvMG7JU1I",
+  "trusted_proxy_ips": "172.17.0.0/16, 127.0.0.1",
+  "verify_expired": false,
+  "verify_tampered": false,
+  "verify_valid_iso": "2023-11-15T01:13:20+00:00",
+  "verify_wrong_key": false
+}

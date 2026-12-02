@@ -1,0 +1,1390 @@
+package gallery
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/config"
+	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/imaging"
+	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/media"
+	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/utils"
+	galleryschema "github.com/Z1rconium/gpt-image-panel/backend-go/internal/schemas/gallery"
+	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/db"
+	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/thumbnails"
+)
+
+const importBatchSize = 50
+
+// ExportRow pairs a GalleryEntry with its cached sha256 digest for archive export.
+type ExportRow struct {
+	Entry  galleryschema.GalleryEntry
+	SHA256 *string
+}
+
+// ImportRecord represents one validated archive image awaiting disk promotion and DB insertion.
+type ImportRecord struct {
+	SourceID   string
+	Entry      map[string]any
+	ImageBytes []byte
+}
+
+func newUUIDv4() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	b[6] = (b[6] & 0x0f) | 0x40
+	b[8] = (b[8] & 0x3f) | 0x80
+	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
+}
+
+// InvalidateLocalCaches clears in-memory count and filter_options caches.
+func (s *Store) InvalidateLocalCaches() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.countCache = make(map[string]cachedInt64)
+	s.filterCacheSet = false
+}
+
+func invalidateGalleryQueryCachesOnConn(ctx context.Context, conn *sql.Conn) error {
+	if _, err := conn.ExecContext(
+		ctx,
+		`INSERT INTO gallery_meta (key, value) VALUES ('gallery_version', '1')
+		 ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(COALESCE(value, '0') AS INTEGER) + 1 AS TEXT)`,
+	); err != nil {
+		return err
+	}
+	_, err := conn.ExecContext(ctx, `DELETE FROM gallery_page_anchors`)
+	return err
+}
+
+type filterOptionKey struct {
+	kind  string
+	value string
+}
+
+func addFilterOptionDeltas(deltas map[filterOptionKey]int, model, preset, size sql.NullString, delta int) {
+	if delta == 0 {
+		return
+	}
+	add := func(kind string, val sql.NullString) {
+		if !val.Valid {
+			return
+		}
+		trimmed := strings.TrimSpace(val.String)
+		if trimmed != "" {
+			deltas[filterOptionKey{kind: kind, value: trimmed}] += delta
+		}
+	}
+	add("model", model)
+	add("preset", preset)
+	add("size", size)
+}
+
+func addFilterOptionMapDeltas(deltas map[filterOptionKey]int, m map[string]any, delta int) {
+	if delta == 0 || m == nil {
+		return
+	}
+	for _, pair := range []struct {
+		kind string
+		col  string
+	}{
+		{"model", "model"},
+		{"preset", "api_preset_name"},
+		{"size", "size"},
+	} {
+		if v, ok := m[pair.col].(string); ok {
+			if trimmed := strings.TrimSpace(v); trimmed != "" {
+				deltas[filterOptionKey{kind: pair.kind, value: trimmed}] += delta
+			}
+		}
+	}
+}
+
+func applyFilterOptionDeltasOnConn(ctx context.Context, conn *sql.Conn, deltas map[filterOptionKey]int) error {
+	nowStr := utils.UTCNow(time.Now().UTC())
+	for k, delta := range deltas {
+		if delta > 0 {
+			if _, err := conn.ExecContext(
+				ctx,
+				`INSERT INTO gallery_filter_options (kind, value, ref_count, updated_at) VALUES (?, ?, ?, ?)
+				 ON CONFLICT(kind, value) DO UPDATE SET ref_count = ref_count + excluded.ref_count, updated_at = excluded.updated_at`,
+				k.kind, k.value, delta, nowStr,
+			); err != nil {
+				return err
+			}
+		} else if delta < 0 {
+			if _, err := conn.ExecContext(
+				ctx,
+				`UPDATE gallery_filter_options SET ref_count = ref_count + ?, updated_at = ? WHERE kind = ? AND value = ?`,
+				delta, nowStr, k.kind, k.value,
+			); err != nil {
+				return err
+			}
+			if _, err := conn.ExecContext(
+				ctx,
+				`DELETE FROM gallery_filter_options WHERE kind = ? AND value = ? AND ref_count <= 0`,
+				k.kind, k.value,
+			); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func deleteAuxiliaryRowsForFilenamesOnConn(ctx context.Context, conn *sql.Conn, filenames []string) error {
+	for _, chunk := range db.IterSQLiteInChunks(filenames, db.DefaultInClauseChunkSize) {
+		placeholders := strings.Repeat("?,", len(chunk)-1) + "?"
+		args := make([]any, len(chunk))
+		for i, f := range chunk {
+			args[i] = f
+		}
+		if _, err := conn.ExecContext(ctx, `DELETE FROM thumbnail_jobs WHERE filename IN (`+placeholders+`)`, args...); err != nil {
+			return err
+		}
+		if _, err := conn.ExecContext(ctx, `DELETE FROM r2_sync_state WHERE filename IN (`+placeholders+`)`, args...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func deleteGalleryFilesAfterCommit(cfg *config.Config, filenames []string) int {
+	deletedCount := 0
+	for _, fn := range filenames {
+		if imgPath, ok := media.SafeImagePath(cfg.ImagesDir, fn); ok {
+			if err := os.Remove(imgPath); err == nil {
+				deletedCount++
+			}
+		}
+		thumbnails.DeleteThumbnailFile(cfg.ThumbnailsDir, fn)
+	}
+	return deletedCount
+}
+
+// UpdateGalleryFavorite updates favorite on a single gallery entry and returns the hydrated entry (or nil if not found).
+func (s *Store) UpdateGalleryFavorite(ctx context.Context, imageID string, favorite bool) (*galleryschema.GalleryEntry, error) {
+	cfg := s.db.Config()
+	favInt := 0
+	if favorite {
+		favInt = 1
+	}
+	var out *galleryschema.GalleryEntry
+	err := s.db.WriteTx(ctx, func(conn *sql.Conn) error {
+		row := conn.QueryRowContext(
+			ctx,
+			`UPDATE gallery_entries SET favorite = ? WHERE id = ? RETURNING `+galleryColumnsSQL,
+			favInt, imageID,
+		)
+		r, err := scanGalleryRow(row)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if err := invalidateGalleryQueryCachesOnConn(ctx, conn); err != nil {
+			return err
+		}
+		thumbMap, err := s.getThumbnailStatusMapOnConn(ctx, conn, []galleryRow{r})
+		if err != nil {
+			return err
+		}
+		hydrateEntry(cfg, &r.entry, thumbMap, time.Now().UTC())
+		out = &r.entry
+		return nil
+	}, db.WithMetricName("update_gallery_favorite"))
+	if out != nil {
+		s.InvalidateLocalCaches()
+	}
+	return out, err
+}
+
+// UpdateGalleryEntriesFavorite updates favorite for explicit imageIDs and returns matched count.
+func (s *Store) UpdateGalleryEntriesFavorite(ctx context.Context, imageIDs []string, favorite bool) (int, error) {
+	uniqueIDs := db.UniqueSQLiteValues(imageIDs)
+	if len(uniqueIDs) == 0 {
+		return 0, nil
+	}
+	favInt := 0
+	if favorite {
+		favInt = 1
+	}
+	matchedCount := 0
+	err := s.db.WriteTx(ctx, func(conn *sql.Conn) error {
+		var foundIDs []string
+		for _, chunk := range db.IterSQLiteInChunks(uniqueIDs, db.DefaultInClauseChunkSize) {
+			placeholders := strings.Repeat("?,", len(chunk)-1) + "?"
+			args := make([]any, len(chunk))
+			for i, id := range chunk {
+				args[i] = id
+			}
+			rows, err := conn.QueryContext(ctx, `SELECT id FROM gallery_entries WHERE id IN (`+placeholders+`)`, args...)
+			if err != nil {
+				return err
+			}
+			for rows.Next() {
+				var id string
+				if err := rows.Scan(&id); err != nil {
+					_ = rows.Close()
+					return err
+				}
+				if id != "" {
+					foundIDs = append(foundIDs, id)
+				}
+			}
+			if err := rows.Err(); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			_ = rows.Close()
+		}
+		if len(foundIDs) == 0 {
+			return nil
+		}
+		for _, chunk := range db.IterSQLiteInChunks(foundIDs, db.DefaultInClauseChunkSize) {
+			placeholders := strings.Repeat("?,", len(chunk)-1) + "?"
+			args := make([]any, 0, len(chunk)+1)
+			args = append(args, favInt)
+			for _, id := range chunk {
+				args = append(args, id)
+			}
+			if _, err := conn.ExecContext(ctx, `UPDATE gallery_entries SET favorite = ? WHERE id IN (`+placeholders+`)`, args...); err != nil {
+				return err
+			}
+		}
+		matchedCount = len(foundIDs)
+		return invalidateGalleryQueryCachesOnConn(ctx, conn)
+	}, db.WithMetricName("update_gallery_entries_favorite"))
+	if matchedCount > 0 {
+		s.InvalidateLocalCaches()
+	}
+	return matchedCount, err
+}
+
+// UpdateGalleryEntriesFavoriteByFilters updates favorite for entries matching filters and returns matched count.
+func (s *Store) UpdateGalleryEntriesFavoriteByFilters(ctx context.Context, filters *Filters, favorite bool) (int, error) {
+	whereSQL, params := BuildGalleryFilterWhere(filters, s.db.FTSAvailable())
+	favInt := 0
+	if favorite {
+		favInt = 1
+	}
+	var matchedCount int
+	var updated bool
+	err := s.db.WriteTx(ctx, func(conn *sql.Conn) error {
+		if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM gallery_entries`+whereSQL, params...).Scan(&matchedCount); err != nil {
+			return err
+		}
+		if matchedCount <= 0 {
+			return nil
+		}
+		updateWhere := combineWhere(whereSQL, "favorite != ?")
+		args := make([]any, 0, len(params)+2)
+		args = append(args, favInt)
+		args = append(args, params...)
+		args = append(args, favInt)
+		res, err := conn.ExecContext(ctx, `UPDATE gallery_entries SET favorite = ? `+updateWhere, args...)
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		if n > 0 {
+			updated = true
+			return invalidateGalleryQueryCachesOnConn(ctx, conn)
+		}
+		return nil
+	}, db.WithMetricName("update_gallery_entries_favorite_by_filters"))
+	if updated {
+		s.InvalidateLocalCaches()
+	}
+	return matchedCount, err
+}
+
+func findUnreferencedFilenamesOnConn(ctx context.Context, conn *sql.Conn, removed []string) ([]string, error) {
+	if len(removed) == 0 {
+		return nil, nil
+	}
+	stillReferenced := make(map[string]bool)
+	for _, chunk := range db.IterSQLiteInChunks(removed, db.DefaultInClauseChunkSize) {
+		placeholders := strings.Repeat("?,", len(chunk)-1) + "?"
+		args := make([]any, len(chunk))
+		for i, fn := range chunk {
+			args[i] = fn
+		}
+		rows, err := conn.QueryContext(ctx, `SELECT DISTINCT filename FROM gallery_entries WHERE filename IN (`+placeholders+`)`, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var fn sql.NullString
+			if err := rows.Scan(&fn); err != nil {
+				_ = rows.Close()
+				return nil, err
+			}
+			if fn.Valid && fn.String != "" {
+				stillReferenced[fn.String] = true
+			}
+		}
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return nil, err
+		}
+		_ = rows.Close()
+	}
+	var toDelete []string
+	for _, fn := range db.UniqueSQLiteValues(removed) {
+		if !stillReferenced[fn] {
+			toDelete = append(toDelete, fn)
+		}
+	}
+	return toDelete, nil
+}
+
+// DeleteGalleryImage deletes one entry by ID and its unreferenced files on disk.
+func (s *Store) DeleteGalleryImage(ctx context.Context, imageID string) (bool, int, error) {
+	cnt, files, err := s.DeleteGalleryImages(ctx, []string{imageID})
+	return cnt > 0, files, err
+}
+
+// DeleteGalleryImages deletes entries by IDs and removes unreferenced files after commit.
+func (s *Store) DeleteGalleryImages(ctx context.Context, imageIDs []string) (int, int, error) {
+	uniqueIDs := db.UniqueSQLiteValues(imageIDs)
+	if len(uniqueIDs) == 0 {
+		return 0, 0, nil
+	}
+	cfg := s.db.Config()
+	var removedIDs []string
+	var filesToDelete []string
+
+	err := s.db.WriteTx(ctx, func(conn *sql.Conn) error {
+		type delRow struct {
+			id, fn              string
+			model, preset, size sql.NullString
+		}
+		var rowsList []delRow
+		for _, chunk := range db.IterSQLiteInChunks(uniqueIDs, db.DefaultInClauseChunkSize) {
+			placeholders := strings.Repeat("?,", len(chunk)-1) + "?"
+			args := make([]any, len(chunk))
+			for i, id := range chunk {
+				args[i] = id
+			}
+			rows, err := conn.QueryContext(
+				ctx,
+				`SELECT id, filename, model, api_preset_name, size FROM gallery_entries WHERE id IN (`+placeholders+`)`,
+				args...,
+			)
+			if err != nil {
+				return err
+			}
+			for rows.Next() {
+				var dr delRow
+				if err := rows.Scan(&dr.id, &dr.fn, &dr.model, &dr.preset, &dr.size); err != nil {
+					_ = rows.Close()
+					return err
+				}
+				rowsList = append(rowsList, dr)
+			}
+			if err := rows.Err(); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			_ = rows.Close()
+		}
+		if len(rowsList) == 0 {
+			return nil
+		}
+
+		deltas := make(map[filterOptionKey]int)
+		var removedFNs []string
+		for _, dr := range rowsList {
+			removedIDs = append(removedIDs, dr.id)
+			if dr.fn != "" {
+				removedFNs = append(removedFNs, dr.fn)
+			}
+			addFilterOptionDeltas(deltas, dr.model, dr.preset, dr.size, -1)
+		}
+		for _, chunk := range db.IterSQLiteInChunks(removedIDs, db.DefaultInClauseChunkSize) {
+			placeholders := strings.Repeat("?,", len(chunk)-1) + "?"
+			args := make([]any, len(chunk))
+			for i, id := range chunk {
+				args[i] = id
+			}
+			if _, err := conn.ExecContext(ctx, `DELETE FROM gallery_entries WHERE id IN (`+placeholders+`)`, args...); err != nil {
+				return err
+			}
+		}
+		if err := applyFilterOptionDeltasOnConn(ctx, conn, deltas); err != nil {
+			return err
+		}
+		if err := invalidateGalleryQueryCachesOnConn(ctx, conn); err != nil {
+			return err
+		}
+		var err error
+		filesToDelete, err = findUnreferencedFilenamesOnConn(ctx, conn, removedFNs)
+		if err != nil {
+			return err
+		}
+		return deleteAuxiliaryRowsForFilenamesOnConn(ctx, conn, filesToDelete)
+	}, db.WithMetricName("delete_gallery_images"))
+	if err != nil {
+		return 0, 0, err
+	}
+	if len(removedIDs) > 0 {
+		s.InvalidateLocalCaches()
+	}
+	deletedFiles := deleteGalleryFilesAfterCommit(cfg, filesToDelete)
+	return len(removedIDs), deletedFiles, nil
+}
+
+// DeleteGalleryImagesByFilters deletes matching entries in keyset batches and removes unreferenced files after commit.
+func (s *Store) DeleteGalleryImagesByFilters(ctx context.Context, filters *Filters) (int, int, error) {
+	whereSQL, params := BuildGalleryFilterWhere(filters, s.db.FTSAvailable())
+	cfg := s.db.Config()
+	removedCount := 0
+	var filesToDelete []string
+
+	err := s.db.WriteTx(ctx, func(conn *sql.Conn) error {
+		const batchSize = 500
+		var lastSeq *int64
+		var lastID *string
+		var removedFNs []string
+		deltas := make(map[filterOptionKey]int)
+
+		for {
+			curWhere := whereSQL
+			curArgs := append([]any(nil), params...)
+			if lastSeq != nil && lastID != nil {
+				curWhere = combineWhere(whereSQL, "(sort_seq < ? OR (sort_seq = ? AND id < ?))")
+				curArgs = append(curArgs, *lastSeq, *lastSeq, *lastID)
+			}
+			curArgs = append(curArgs, batchSize)
+			rows, err := conn.QueryContext(
+				ctx,
+				`SELECT id, filename, model, api_preset_name, size, sort_seq FROM gallery_entries`+curWhere+` ORDER BY sort_seq DESC, id DESC LIMIT ?`,
+				curArgs...,
+			)
+			if err != nil {
+				return err
+			}
+			type delRow struct {
+				id, fn              string
+				model, preset, size sql.NullString
+				seq                 int64
+			}
+			var batch []delRow
+			for rows.Next() {
+				var dr delRow
+				if err := rows.Scan(&dr.id, &dr.fn, &dr.model, &dr.preset, &dr.size, &dr.seq); err != nil {
+					_ = rows.Close()
+					return err
+				}
+				batch = append(batch, dr)
+			}
+			if err := rows.Err(); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			_ = rows.Close()
+			if len(batch) == 0 {
+				break
+			}
+			ids := make([]string, 0, len(batch))
+			for _, dr := range batch {
+				ids = append(ids, dr.id)
+				if dr.fn != "" {
+					removedFNs = append(removedFNs, dr.fn)
+				}
+				addFilterOptionDeltas(deltas, dr.model, dr.preset, dr.size, -1)
+			}
+			for _, chunk := range db.IterSQLiteInChunks(ids, db.DefaultInClauseChunkSize) {
+				placeholders := strings.Repeat("?,", len(chunk)-1) + "?"
+				args := make([]any, len(chunk))
+				for i, id := range chunk {
+					args[i] = id
+				}
+				if _, err := conn.ExecContext(ctx, `DELETE FROM gallery_entries WHERE id IN (`+placeholders+`)`, args...); err != nil {
+					return err
+				}
+			}
+			removedCount += len(ids)
+			if len(batch) < batchSize {
+				break
+			}
+			last := batch[len(batch)-1]
+			lastSeq = &last.seq
+			idCopy := last.id
+			lastID = &idCopy
+		}
+		if removedCount == 0 {
+			return nil
+		}
+		if err := applyFilterOptionDeltasOnConn(ctx, conn, deltas); err != nil {
+			return err
+		}
+		if err := invalidateGalleryQueryCachesOnConn(ctx, conn); err != nil {
+			return err
+		}
+		var err error
+		filesToDelete, err = findUnreferencedFilenamesOnConn(ctx, conn, removedFNs)
+		if err != nil {
+			return err
+		}
+		return deleteAuxiliaryRowsForFilenamesOnConn(ctx, conn, filesToDelete)
+	}, db.WithMetricName("delete_gallery_images_by_filters"))
+	if err != nil {
+		return 0, 0, err
+	}
+	if removedCount > 0 {
+		s.InvalidateLocalCaches()
+	}
+	deletedFiles := deleteGalleryFilesAfterCommit(cfg, filesToDelete)
+	return removedCount, deletedFiles, nil
+}
+
+// DeleteAllGalleryImages deletes all gallery entries, clears filter/thumb/sync tables, and deletes image files.
+func (s *Store) DeleteAllGalleryImages(ctx context.Context) (int, int, error) {
+	cfg := s.db.Config()
+	diskFilenames := scanImageFiles(cfg.ImagesDir)
+	var total int
+	var referenced map[string]bool
+
+	err := s.db.WriteTx(ctx, func(conn *sql.Conn) error {
+		if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM gallery_entries`).Scan(&total); err != nil {
+			return err
+		}
+		var err error
+		referenced, err = getAllFilenamesOnConn(ctx, conn)
+		if err != nil {
+			return err
+		}
+		for _, stmt := range []string{
+			`DELETE FROM gallery_entries`,
+			`DELETE FROM gallery_filter_options`,
+			`DELETE FROM thumbnail_jobs`,
+			`DELETE FROM r2_sync_state`,
+		} {
+			if _, err := conn.ExecContext(ctx, stmt); err != nil {
+				return err
+			}
+		}
+		return invalidateGalleryQueryCachesOnConn(ctx, conn)
+	}, db.WithMetricName("delete_all_gallery_images"))
+	if err != nil {
+		return 0, 0, err
+	}
+	s.InvalidateLocalCaches()
+
+	allFNs := make(map[string]bool, len(referenced)+len(diskFilenames))
+	for fn := range referenced {
+		allFNs[fn] = true
+	}
+	for fn := range diskFilenames {
+		allFNs[fn] = true
+	}
+	deletedFiles := 0
+	for fn := range allFNs {
+		// Re-check DB reference? Not necessary immediately after DELETE FROM gallery_entries unless another worker inserted;
+		// preserve safety check just like Python _delete_gallery_file_if_unreferenced!
+		isRef, err := s.IsGalleryFilenameReferenced(ctx, fn)
+		if err != nil || isRef {
+			continue
+		}
+		if imgPath, ok := media.SafeImagePath(cfg.ImagesDir, fn); ok {
+			if err := os.Remove(imgPath); err == nil {
+				deletedFiles++
+			}
+		}
+		thumbnails.DeleteThumbnailFile(cfg.ThumbnailsDir, fn)
+	}
+	return total, deletedFiles, nil
+}
+
+// GetGalleryCount returns total matching gallery entries.
+func (s *Store) GetGalleryCount(ctx context.Context, filters *Filters) (int, error) {
+	whereSQL, params := BuildGalleryFilterWhere(filters, s.db.FTSAvailable())
+	var count int
+	err := s.db.Read(ctx, func(conn *sql.Conn) error {
+		return conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM gallery_entries`+whereSQL, params...).Scan(&count)
+	}, db.WithMetricName("get_gallery_count"))
+	return count, err
+}
+
+// GetGalleryIDs returns matching gallery entry IDs ordered newest first (sort_seq DESC, id DESC).
+func (s *Store) GetGalleryIDs(ctx context.Context, filters *Filters) ([]string, error) {
+	whereSQL, params := BuildGalleryFilterWhere(filters, s.db.FTSAvailable())
+	var ids []string
+	err := s.db.Read(ctx, func(conn *sql.Conn) error {
+		rows, err := conn.QueryContext(ctx, `SELECT id FROM gallery_entries`+whereSQL+` ORDER BY sort_seq DESC, id DESC`, params...)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				return err
+			}
+			ids = append(ids, id)
+		}
+		return rows.Err()
+	}, db.WithMetricName("get_gallery_ids"))
+	return ids, err
+}
+
+// IterGalleryExportRows streams export-shaped rows (newest-first) matching filters through callback fn.
+func (s *Store) IterGalleryExportRows(ctx context.Context, filters *Filters, fn func(ExportRow) error) error {
+	whereSQL, params := BuildGalleryFilterWhere(filters, s.db.FTSAvailable())
+	const batchSize = 500
+	var lastSeq *int64
+	var lastID *string
+
+	for {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		var batch []ExportRow
+		var nextSeq int64
+		var nextID string
+		err := s.db.Read(ctx, func(conn *sql.Conn) error {
+			curWhere := whereSQL
+			curArgs := append([]any(nil), params...)
+			if lastSeq != nil && lastID != nil {
+				curWhere = combineWhere(whereSQL, "(sort_seq < ? OR (sort_seq = ? AND id < ?))")
+				curArgs = append(curArgs, *lastSeq, *lastSeq, *lastID)
+			}
+			curArgs = append(curArgs, batchSize)
+			rows, err := conn.QueryContext(
+				ctx,
+				`SELECT `+galleryColumnsSQL+` FROM gallery_entries`+curWhere+` ORDER BY sort_seq DESC, id DESC LIMIT ?`,
+				curArgs...,
+			)
+			if err != nil {
+				return err
+			}
+			defer func() { _ = rows.Close() }()
+			for rows.Next() {
+				// scanGalleryRow consumes all 38 columns; sha256 is column index 32 in galleryColumnsSQL,
+				// wait: scanGalleryRow discards sha256 into a local var, so let's read sha256 directly if needed,
+				// or scanExportRow! Wait: let's add a tiny sha256 lookup only when needed? No, scanGalleryRow already scans sha256Val!
+				r, err := scanGalleryRowWithSHA(rows)
+				if err != nil {
+					return err
+				}
+				batch = append(batch, ExportRow{Entry: r.row.entry, SHA256: r.sha256})
+				nextSeq = r.row.sortSeq
+				nextID = r.row.entry.ID
+			}
+			return rows.Err()
+		}, db.WithMetricName("iter_gallery_export_rows"))
+		if err != nil {
+			return err
+		}
+		for _, item := range batch {
+			if err := fn(item); err != nil {
+				return err
+			}
+		}
+		if len(batch) < batchSize {
+			break
+		}
+		sCopy := nextSeq
+		idCopy := nextID
+		lastSeq = &sCopy
+		lastID = &idCopy
+	}
+	return nil
+}
+
+type galleryRowWithSHA struct {
+	row    galleryRow
+	sha256 *string
+}
+
+func scanGalleryRowWithSHA(scanner interface{ Scan(...any) error }) (galleryRowWithSHA, error) {
+	// Since scanGalleryRow is in the same package, we mirror its exact column scan here capturing sha256Val.
+	var r galleryRow
+	var thumbFilename, completedAt sql.NullString
+	var imageWidth, imageHeight sql.NullInt64
+	var sentPrompt, revisedPrompt, reportedSize, reportedQuality sql.NullString
+	var upstreamDurationMs sql.NullInt64
+	var chromaStatus, diagnosticsJSON sql.NullString
+	var model, quality, outputFormat sql.NullString
+	var outputCompression sql.NullInt64
+	var complexity sql.NullString
+	var frameCount, frameDurationMs, markupApplied sql.NullInt64
+	var background, responseFormat, nVal sql.NullString
+	var apiPath, apiPresetName, duration sql.NullString
+	var favorite sql.NullInt64
+	var bytesVal sql.NullInt64
+	var sha256Val sql.NullString
+	var sortSeq sql.NullInt64
+	var maskCoverage sql.NullFloat64
+	var pasteBack sql.NullString
+	var pasteBackScale sql.NullFloat64
+	var safetyIdentifier sql.NullString
+
+	err := scanner.Scan(
+		&r.entry.ID, &r.entry.Prompt, &r.entry.Size, &r.entry.Filename, &thumbFilename, &r.entry.CreatedAt,
+		&completedAt, &imageWidth, &imageHeight, &sentPrompt, &revisedPrompt, &reportedSize, &reportedQuality,
+		&upstreamDurationMs, &chromaStatus, &diagnosticsJSON, &model, &quality, &outputFormat,
+		&outputCompression, &complexity, &frameCount, &frameDurationMs, &markupApplied,
+		&background, &responseFormat, &nVal, &apiPath, &apiPresetName, &duration, &favorite,
+		&bytesVal, &sha256Val, &sortSeq, &maskCoverage, &pasteBack, &pasteBackScale, &safetyIdentifier,
+	)
+	if err != nil {
+		return galleryRowWithSHA{}, err
+	}
+	r.sortSeq = sortSeq.Int64
+	r.entry.ThumbnailFilename = nullStrPtr(thumbFilename)
+	r.entry.CompletedAt = nullStrPtr(completedAt)
+	r.entry.ImageWidth = nullIntPtr(imageWidth)
+	r.entry.ImageHeight = nullIntPtr(imageHeight)
+	r.entry.SentPrompt = nullStrPtr(sentPrompt)
+	r.entry.RevisedPrompt = nullStrPtr(revisedPrompt)
+	r.entry.ReportedSize = nullStrPtr(reportedSize)
+	r.entry.ReportedQuality = nullStrPtr(reportedQuality)
+	r.entry.UpstreamDurationMs = nullIntPtr(upstreamDurationMs)
+	r.entry.ChromaStatus = nullStrPtr(chromaStatus)
+	r.entry.Diagnostics = normalizeDiagnostics(diagnosticsJSON)
+	r.entry.Model = nullStrPtr(model)
+	r.entry.Quality = nullStrPtr(quality)
+	r.entry.OutputFormat = nullStrPtr(outputFormat)
+	r.entry.OutputCompression = nullIntPtr(outputCompression)
+	r.entry.Complexity = nullStrPtr(complexity)
+	r.entry.FrameCount = nullIntPtr(frameCount)
+	r.entry.FrameDurationMs = nullIntPtr(frameDurationMs)
+	if markupApplied.Valid {
+		b := markupApplied.Int64 != 0
+		r.entry.MarkupApplied = &b
+	}
+	r.entry.Background = nullStrPtr(background)
+	r.entry.ResponseFormat = nullStrPtr(responseFormat)
+	if nVal.Valid {
+		if parsed, err := fmt.Sscanf(nVal.String, "%d", new(int)); parsed == 1 && err == nil {
+			var nv int
+			_, _ = fmt.Sscanf(nVal.String, "%d", &nv)
+			r.entry.N = &nv
+		}
+	}
+	r.entry.APIPath = nullStrPtr(apiPath)
+	r.entry.APIPresetName = nullStrPtr(apiPresetName)
+	r.entry.Duration = nullStrPtr(duration)
+	r.entry.Favorite = favorite.Int64 != 0
+	if bytesVal.Valid {
+		v := bytesVal.Int64
+		r.entry.Bytes = &v
+	}
+	if maskCoverage.Valid {
+		v := maskCoverage.Float64
+		r.entry.MaskCoverage = &v
+	}
+	r.entry.PasteBack = nullStrPtr(pasteBack)
+	if pasteBackScale.Valid {
+		v := pasteBackScale.Float64
+		r.entry.PasteBackScale = &v
+	}
+	r.entry.SafetyIdentifier = nullStrPtr(safetyIdentifier)
+	return galleryRowWithSHA{row: r, sha256: nullStrPtr(sha256Val)}, nil
+}
+
+var (
+	allGalleryColumns = []string{
+		"id", "prompt", "size", "filename", "thumbnail_filename", "created_at", "completed_at",
+		"image_width", "image_height", "sent_prompt", "revised_prompt", "reported_size", "reported_quality",
+		"upstream_duration_ms", "chroma_status", "diagnostics", "model", "quality", "output_format",
+		"output_compression", "complexity", "frame_count", "frame_duration_ms", "markup_applied",
+		"background", "response_format", "n", "api_path", "api_preset_name", "duration", "favorite",
+		"bytes", "sha256", "sort_seq", "mask_coverage", "paste_back", "paste_back_scale", "safety_identifier",
+	}
+	intGalleryCols = map[string]bool{
+		"image_width": true, "image_height": true, "upstream_duration_ms": true,
+		"output_compression": true, "frame_count": true, "frame_duration_ms": true,
+		"markup_applied": true, "n": true, "favorite": true, "bytes": true, "sort_seq": true,
+	}
+	realGalleryCols = map[string]bool{"mask_coverage": true, "paste_back_scale": true}
+)
+
+func dedupeFilename(fn string, used map[string]bool, nextSuffix map[string]int) string {
+	if !used[fn] {
+		return fn
+	}
+	ext := filepath.Ext(fn)
+	base := strings.TrimSuffix(fn, ext)
+	key := base + "\x00" + ext
+	counter := max(1, nextSuffix[key])
+	for {
+		cand := fmt.Sprintf("%s_%d%s", base, counter, ext)
+		if !used[cand] {
+			nextSuffix[key] = counter + 1
+			return cand
+		}
+		counter++
+	}
+}
+
+func saveImportTempImage(cfg *config.Config, imgBytes []byte, filename string) (tmpPath, outFmt string, w, h int, err error) {
+	maxSVGBytes := max(1, cfg.MaxFileSizeMB) * 1024 * 1024
+	maxPixels := int64(cfg.MaxImagePixels)
+	if maxPixels <= 0 {
+		maxPixels = 100_000_000
+	}
+	outFmt, w, h, err = imaging.ImageDimensionMetadata(imgBytes, filename, maxSVGBytes, maxPixels)
+	if err != nil {
+		return "", "", 0, 0, err
+	}
+	target, ok := media.SafeImagePath(cfg.ImagesDir, filename)
+	if !ok {
+		return "", "", 0, 0, fmt.Errorf("invalid image filename: %s", filename)
+	}
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		return "", "", 0, 0, err
+	}
+	ext := filepath.Ext(target)
+	stem := strings.TrimSuffix(filepath.Base(target), ext)
+	f, err := os.CreateTemp(filepath.Dir(target), "."+stem+"-*"+ext+".tmp")
+	if err != nil {
+		return "", "", 0, 0, err
+	}
+	tmpName := f.Name()
+	if _, err := f.Write(imgBytes); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpName)
+		return "", "", 0, 0, err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return "", "", 0, 0, err
+	}
+	return tmpName, outFmt, w, h, nil
+}
+
+// ImportGalleryEntries writes validated archive records to disk and SQLite in batches of 50,
+// updating imageIDMap with old->new gallery entry IDs for collection restoration.
+func (s *Store) ImportGalleryEntries(ctx context.Context, records []ImportRecord, imageIDMap map[string]string) (int, error) {
+	totalImported := 0
+	for start := 0; start < len(records); start += importBatchSize {
+		end := min(len(records), start+importBatchSize)
+		n, err := s.importGalleryBatch(ctx, records[start:end], imageIDMap)
+		if err != nil {
+			return totalImported, err
+		}
+		totalImported += n
+	}
+	return totalImported, nil
+}
+
+func (s *Store) importGalleryBatch(ctx context.Context, batch []ImportRecord, imageIDMap map[string]string) (int, error) {
+	if len(batch) == 0 {
+		return 0, nil
+	}
+	cfg := s.db.Config()
+	type preparedItem struct {
+		sourceID string
+		entry    map[string]any
+		tmpPath  string
+		filename string
+	}
+	var items []preparedItem
+	cleanup := func() {
+		for _, it := range items {
+			if it.tmpPath != "" {
+				_ = os.Remove(it.tmpPath)
+			}
+		}
+	}
+
+	nowStr := utils.UTCNow(time.Now().UTC())
+	for _, rec := range batch {
+		if rec.Entry == nil {
+			continue
+		}
+		idVal := strings.TrimSpace(fmt.Sprint(rec.Entry["id"]))
+		fnVal := strings.TrimSpace(fmt.Sprint(rec.Entry["filename"]))
+		if idVal == "" || idVal == "<nil>" || fnVal == "" || fnVal == "<nil>" {
+			continue
+		}
+		norm := make(map[string]any, len(rec.Entry)+4)
+		for k, v := range rec.Entry {
+			norm[k] = v
+		}
+		norm["id"] = idVal
+		norm["filename"] = fnVal
+		if _, ok := norm["prompt"]; !ok || norm["prompt"] == nil {
+			norm["prompt"] = ""
+		}
+		if _, ok := norm["size"]; !ok || norm["size"] == nil {
+			norm["size"] = ""
+		}
+		if ca, _ := norm["created_at"].(string); ca == "" {
+			norm["created_at"] = nowStr
+		}
+		sum := sha256.Sum256(rec.ImageBytes)
+		norm["bytes"] = len(rec.ImageBytes)
+		norm["sha256"] = hex.EncodeToString(sum[:])
+		delete(norm, "thumbnail_filename")
+
+		tmpPath, _, w, h, err := saveImportTempImage(cfg, rec.ImageBytes, fnVal)
+		if err != nil {
+			cleanup()
+			return 0, err
+		}
+		if w > 0 && h > 0 && norm["image_width"] == nil {
+			norm["image_width"] = w
+			norm["image_height"] = h
+		}
+		items = append(items, preparedItem{
+			sourceID: rec.SourceID,
+			entry:    norm,
+			tmpPath:  tmpPath,
+			filename: fnVal,
+		})
+	}
+	if len(items) == 0 {
+		return 0, nil
+	}
+
+	err := s.db.WriteTx(ctx, func(conn *sql.Conn) error {
+		// Dedupe incoming IDs and filenames against existing gallery_entries
+		var anyRow int
+		hasRows := conn.QueryRowContext(ctx, `SELECT 1 FROM gallery_entries LIMIT 1`).Scan(&anyRow) == nil
+		usedIDs := make(map[string]bool)
+		usedFNs := make(map[string]bool)
+		if hasRows {
+			inIDs := make([]string, len(items))
+			inFNs := make([]string, len(items))
+			for i, it := range items {
+				inIDs[i] = fmt.Sprint(it.entry["id"])
+				inFNs[i] = it.filename
+			}
+			for _, chunk := range db.IterSQLiteInChunks(inFNs, db.DefaultInClauseChunkSize) {
+				ph := strings.Repeat("?,", len(chunk)-1) + "?"
+				args := make([]any, len(chunk))
+				for i, c := range chunk {
+					args[i] = c
+				}
+				rows, err := conn.QueryContext(ctx, `SELECT DISTINCT filename FROM gallery_entries WHERE filename IN (`+ph+`)`, args...)
+				if err != nil {
+					return err
+				}
+				for rows.Next() {
+					var fn string
+					if err := rows.Scan(&fn); err != nil {
+						_ = rows.Close()
+						return err
+					}
+					usedFNs[fn] = true
+				}
+				_ = rows.Close()
+			}
+			for _, chunk := range db.IterSQLiteInChunks(inIDs, db.DefaultInClauseChunkSize) {
+				ph := strings.Repeat("?,", len(chunk)-1) + "?"
+				args := make([]any, len(chunk))
+				for i, c := range chunk {
+					args[i] = c
+				}
+				rows, err := conn.QueryContext(ctx, `SELECT id FROM gallery_entries WHERE id IN (`+ph+`)`, args...)
+				if err != nil {
+					return err
+				}
+				for rows.Next() {
+					var id string
+					if err := rows.Scan(&id); err != nil {
+						_ = rows.Close()
+						return err
+					}
+					usedIDs[id] = true
+				}
+				_ = rows.Close()
+			}
+		}
+
+		nextSuffix := make(map[string]int)
+		for i := range items {
+			id := fmt.Sprint(items[i].entry["id"])
+			for usedIDs[id] {
+				id = newUUIDv4()
+			}
+			items[i].entry["id"] = id
+			usedIDs[id] = true
+
+			fn := dedupeFilename(items[i].filename, usedFNs, nextSuffix)
+			items[i].entry["filename"] = fn
+			items[i].filename = fn
+			usedFNs[fn] = true
+		}
+
+		// Promote temp files onto target filenames
+		for _, it := range items {
+			dest, ok := media.SafeImagePath(cfg.ImagesDir, it.filename)
+			if !ok {
+				return fmt.Errorf("invalid destination filename %s", it.filename)
+			}
+			if err := os.Rename(it.tmpPath, dest); err != nil {
+				return err
+			}
+		}
+		for i := range items {
+			items[i].tmpPath = "" // ownership transferred to dest
+		}
+
+		// Insert gallery_entries rows
+		var maxSeq int64
+		_ = conn.QueryRowContext(ctx, `SELECT COALESCE(MAX(sort_seq), 0) FROM gallery_entries`).Scan(&maxSeq)
+		nextSeq := maxSeq + 1
+
+		colsSQL := strings.Join(allGalleryColumns, ", ")
+		phSQL := strings.Repeat("?,", len(allGalleryColumns)-1) + "?"
+		updParts := make([]string, 0, len(allGalleryColumns)-1)
+		for _, c := range allGalleryColumns {
+			if c != "id" {
+				updParts = append(updParts, c+" = excluded."+c)
+			}
+		}
+		upsertSQL := `INSERT INTO gallery_entries (` + colsSQL + `) VALUES (` + phSQL + `) ON CONFLICT(id) DO UPDATE SET ` + strings.Join(updParts, ", ")
+
+		deltas := make(map[filterOptionKey]int)
+		fNames := make([]string, 0, len(items))
+		for _, it := range items {
+			if it.entry["sort_seq"] == nil {
+				it.entry["sort_seq"] = nextSeq
+				nextSeq++
+			}
+			vals := make([]any, len(allGalleryColumns))
+			for idx, col := range allGalleryColumns {
+				vals[idx] = coerceGalleryColVal(col, it.entry[col])
+			}
+			if _, err := conn.ExecContext(ctx, upsertSQL, vals...); err != nil {
+				return err
+			}
+			addFilterOptionMapDeltas(deltas, it.entry, 1)
+			fNames = append(fNames, it.filename)
+		}
+		if err := thumbnails.EnqueueOnConn(ctx, conn, cfg.ImagesDir, fNames, time.Now().UTC()); err != nil {
+			return err
+		}
+		if err := applyFilterOptionDeltasOnConn(ctx, conn, deltas); err != nil {
+			return err
+		}
+		return invalidateGalleryQueryCachesOnConn(ctx, conn)
+	}, db.WithMetricName("import_gallery_entries_batch"))
+	if err != nil {
+		cleanup()
+		return 0, err
+	}
+	s.InvalidateLocalCaches()
+	if imageIDMap != nil {
+		for _, it := range items {
+			if it.sourceID != "" {
+				if _, exists := imageIDMap[it.sourceID]; !exists {
+					imageIDMap[it.sourceID] = fmt.Sprint(it.entry["id"])
+				}
+			}
+		}
+	}
+	return len(items), nil
+}
+
+func coerceGalleryColVal(col string, val any) any {
+	if val == nil {
+		if col == "favorite" {
+			return 0
+		}
+		return nil
+	}
+	if col == "favorite" || col == "markup_applied" {
+		switch b := val.(type) {
+		case bool:
+			if b {
+				return 1
+			}
+			return 0
+		case int:
+			if b != 0 {
+				return 1
+			}
+			return 0
+		case float64:
+			if b != 0 {
+				return 1
+			}
+			return 0
+		case json.Number:
+			if i, err := b.Int64(); err == nil && i != 0 {
+				return 1
+			}
+			return 0
+		}
+	}
+	if col == "diagnostics" {
+		switch d := val.(type) {
+		case string:
+			return d
+		default:
+			if b, err := json.Marshal(d); err == nil {
+				return string(b)
+			}
+			return nil
+		}
+	}
+	if intGalleryCols[col] {
+		switch n := val.(type) {
+		case int:
+			return n
+		case int64:
+			return n
+		case float64:
+			return int64(n)
+		case json.Number:
+			if i, err := n.Int64(); err == nil {
+				return i
+			}
+			return nil
+		}
+	}
+	if realGalleryCols[col] {
+		switch n := val.(type) {
+		case float64:
+			return n
+		case json.Number:
+			if f, err := n.Float64(); err == nil {
+				return f
+			}
+			return nil
+		}
+	}
+	return fmt.Sprint(val)
+}
+
+// AddToGallery persists imageBytes to ImagesDir and upserts the deterministic gallery row + thumbnail enqueue.
+func (s *Store) AddToGallery(
+	ctx context.Context,
+	imageBytes []byte,
+	imageID, prompt, size, filename string,
+	metadata map[string]any,
+) (*galleryschema.GalleryEntry, error) {
+	cfg := s.db.Config()
+	if cfg == nil {
+		return nil, fmt.Errorf("missing config")
+	}
+	if strings.TrimSpace(imageID) == "" {
+		imageID = newUUIDv4()
+	}
+	tmpPath, outFmt, w, h, err := saveImportTempImage(cfg, imageBytes, filename)
+	if err != nil {
+		return nil, err
+	}
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp && tmpPath != "" {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	nowStr := utils.UTCNow(time.Now().UTC())
+	sum := sha256.Sum256(imageBytes)
+	entryMap := map[string]any{
+		"id":         imageID,
+		"prompt":     prompt,
+		"size":       size,
+		"filename":   filename,
+		"created_at": nowStr,
+		"bytes":      len(imageBytes),
+		"sha256":     hex.EncodeToString(sum[:]),
+	}
+	for k, v := range metadata {
+		if k == "id" || k == "prompt" || k == "size" || k == "filename" || k == "created_at" || v == nil {
+			continue
+		}
+		entryMap[k] = v
+	}
+	if w > 0 && h > 0 {
+		entryMap["image_width"] = w
+		entryMap["image_height"] = h
+	}
+	if outFmt != "" {
+		entryMap["output_format"] = outFmt
+	}
+
+	dest, ok := media.SafeImagePath(cfg.ImagesDir, filename)
+	if !ok {
+		return nil, fmt.Errorf("invalid destination filename %s", filename)
+	}
+
+	var out *galleryschema.GalleryEntry
+	err = s.db.WriteTx(ctx, func(conn *sql.Conn) error {
+		var prevSeq sql.NullInt64
+		var prevModel, prevPreset, prevSize sql.NullString
+		existed := conn.QueryRowContext(
+			ctx,
+			`SELECT sort_seq, model, api_preset_name, size FROM gallery_entries WHERE id = ?`,
+			imageID,
+		).Scan(&prevSeq, &prevModel, &prevPreset, &prevSize) == nil
+
+		if existed && prevSeq.Valid {
+			entryMap["sort_seq"] = prevSeq.Int64
+		} else {
+			var maxSeq int64
+			_ = conn.QueryRowContext(ctx, `SELECT COALESCE(MAX(sort_seq), 0) FROM gallery_entries`).Scan(&maxSeq)
+			entryMap["sort_seq"] = maxSeq + 1
+		}
+
+		if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
+			return err
+		}
+		if err := os.Rename(tmpPath, dest); err != nil {
+			return err
+		}
+		tmpPath = ""
+		cleanupTmp = false
+
+		colsSQL := strings.Join(allGalleryColumns, ", ")
+		phSQL := strings.Repeat("?,", len(allGalleryColumns)-1) + "?"
+		updParts := make([]string, 0, len(allGalleryColumns)-1)
+		for _, c := range allGalleryColumns {
+			if c != "id" {
+				updParts = append(updParts, c+" = excluded."+c)
+			}
+		}
+		upsertSQL := `INSERT INTO gallery_entries (` + colsSQL + `) VALUES (` + phSQL + `) ON CONFLICT(id) DO UPDATE SET ` + strings.Join(updParts, ", ")
+
+		vals := make([]any, len(allGalleryColumns))
+		for idx, col := range allGalleryColumns {
+			vals[idx] = coerceGalleryColVal(col, entryMap[col])
+		}
+		if _, err := conn.ExecContext(ctx, upsertSQL, vals...); err != nil {
+			return err
+		}
+		if err := thumbnails.EnqueueOnConn(ctx, conn, cfg.ImagesDir, []string{filename}, time.Now().UTC()); err != nil {
+			return err
+		}
+
+		deltas := make(map[filterOptionKey]int)
+		if existed {
+			addFilterOptionDeltas(deltas, prevModel, prevPreset, prevSize, -1)
+		}
+		addFilterOptionMapDeltas(deltas, entryMap, 1)
+		if err := applyFilterOptionDeltasOnConn(ctx, conn, deltas); err != nil {
+			return err
+		}
+		if err := invalidateGalleryQueryCachesOnConn(ctx, conn); err != nil {
+			return err
+		}
+		row := conn.QueryRowContext(ctx, `SELECT `+galleryColumnsSQL+` FROM gallery_entries WHERE id = ?`, imageID)
+		r, err := scanGalleryRow(row)
+		if err != nil {
+			return err
+		}
+		thumbMap, err := s.getThumbnailStatusMapOnConn(ctx, conn, []galleryRow{r})
+		if err != nil {
+			return err
+		}
+		hydrateEntry(cfg, &r.entry, thumbMap, time.Now().UTC())
+		out = &r.entry
+		return nil
+	}, db.WithMetricName("insert_gallery_image"))
+	if err != nil {
+		return nil, err
+	}
+	s.InvalidateLocalCaches()
+	return out, nil
+}
+
+// UpdateGalleryEntry updates permitted non-nil metadata columns on an existing gallery entry.
+func (s *Store) UpdateGalleryEntry(ctx context.Context, imageID string, updates map[string]any) (*galleryschema.GalleryEntry, error) {
+	cfg := s.db.Config()
+	allowed := make(map[string]any)
+	allowedCols := make(map[string]bool, len(allGalleryColumns))
+	for _, c := range allGalleryColumns {
+		allowedCols[c] = true
+	}
+	var keys []string
+	for k, v := range updates {
+		if k != "id" && allowedCols[k] && v != nil {
+			allowed[k] = coerceGalleryColVal(k, v)
+			keys = append(keys, k)
+		}
+	}
+	var out *galleryschema.GalleryEntry
+	err := s.db.WriteTx(ctx, func(conn *sql.Conn) error {
+		row := conn.QueryRowContext(ctx, `SELECT `+galleryColumnsSQL+` FROM gallery_entries WHERE id = ?`, imageID)
+		cur, err := scanGalleryRow(row)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if len(keys) > 0 {
+			prevModel := toNullString(cur.entry.Model)
+			prevPreset := toNullString(cur.entry.APIPresetName)
+			prevSize := sql.NullString{String: cur.entry.Size, Valid: cur.entry.Size != ""}
+
+			assigns := make([]string, len(keys))
+			args := make([]any, 0, len(keys)+1)
+			for i, k := range keys {
+				assigns[i] = k + " = ?"
+				args = append(args, allowed[k])
+			}
+			args = append(args, imageID)
+			uRow := conn.QueryRowContext(
+				ctx,
+				`UPDATE gallery_entries SET `+strings.Join(assigns, ", ")+` WHERE id = ? RETURNING `+galleryColumnsSQL,
+				args...,
+			)
+			cur, err = scanGalleryRow(uRow)
+			if err != nil {
+				return err
+			}
+			invalidateAnchors := false
+			for _, k := range keys {
+				switch k {
+				case "prompt", "model", "api_preset_name", "size", "favorite", "created_at", "sort_seq":
+					invalidateAnchors = true
+				}
+			}
+			if invalidateAnchors {
+				if err := invalidateGalleryQueryCachesOnConn(ctx, conn); err != nil {
+					return err
+				}
+			}
+			if allowed["model"] != nil || allowed["api_preset_name"] != nil || allowed["size"] != nil {
+				deltas := make(map[filterOptionKey]int)
+				addFilterOptionDeltas(deltas, prevModel, prevPreset, prevSize, -1)
+				addFilterOptionDeltas(deltas, toNullString(cur.entry.Model), toNullString(cur.entry.APIPresetName), sql.NullString{String: cur.entry.Size, Valid: cur.entry.Size != ""}, 1)
+				if err := applyFilterOptionDeltasOnConn(ctx, conn, deltas); err != nil {
+					return err
+				}
+			}
+		}
+		thumbMap, err := s.getThumbnailStatusMapOnConn(ctx, conn, []galleryRow{cur})
+		if err != nil {
+			return err
+		}
+		hydrateEntry(cfg, &cur.entry, thumbMap, time.Now().UTC())
+		out = &cur.entry
+		return nil
+	}, db.WithMetricName("update_gallery_entry"))
+	if err != nil {
+		return nil, err
+	}
+	if len(keys) > 0 {
+		s.InvalidateLocalCaches()
+	}
+	return out, nil
+}
+
+func toNullString(p *string) sql.NullString {
+	if p == nil || *p == "" {
+		return sql.NullString{}
+	}
+	return sql.NullString{String: *p, Valid: true}
+}

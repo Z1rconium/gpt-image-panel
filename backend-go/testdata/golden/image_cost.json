@@ -1,0 +1,278 @@
+{
+  "estimate_image_cost": [
+    {
+      "estimate": {
+        "complete": false,
+        "currency": "USD",
+        "estimated_cost_usd": null,
+        "pricing_model": "gpt-image-1.5",
+        "rate_source": "unknown",
+        "reason": "No configured pricing rate for model 'gpt-image-1.5'"
+      },
+      "model": "gpt-image-1.5",
+      "normalized_usage": {
+        "available": true,
+        "image_input_tokens": 600,
+        "image_output_tokens": 2000,
+        "input_tokens": 1000,
+        "output_tokens": 2000,
+        "raw": {
+          "input_tokens": 1000,
+          "input_tokens_details": {
+            "image_tokens": 600,
+            "text_tokens": 400
+          },
+          "output_tokens": 2000,
+          "output_tokens_details": {
+            "image_tokens": 2000
+          }
+        },
+        "text_input_tokens": 400,
+        "total_tokens": 3000
+      },
+      "output_format": "png"
+    },
+    {
+      "estimate": {
+        "complete": true,
+        "currency": "USD",
+        "estimated_cost_usd": 0.015,
+        "pricing_model": "gpt-image-2.6-flare-2026-11-04",
+        "rate_source": "builtin",
+        "reason": null
+      },
+      "model": "gpt-image-2.6-flare-2026-11-04",
+      "normalized_usage": {
+        "available": true,
+        "image_input_tokens": null,
+        "image_output_tokens": 500,
+        "input_tokens": 100,
+        "output_tokens": 500,
+        "raw": {
+          "input_tokens": 100,
+          "output_tokens": 500
+        },
+        "text_input_tokens": null,
+        "total_tokens": 600
+      },
+      "output_format": "png"
+    },
+    {
+      "estimate": {
+        "complete": false,
+        "currency": "USD",
+        "estimated_cost_usd": null,
+        "pricing_model": "gpt-image-2.6-flare",
+        "rate_source": "builtin",
+        "reason": "Usage tokens were present but none matched a configured rate"
+      },
+      "model": "gpt-image-2.6-flare",
+      "normalized_usage": {
+        "available": true,
+        "image_input_tokens": null,
+        "image_output_tokens": null,
+        "input_tokens": 10,
+        "output_tokens": 123,
+        "raw": {
+          "input_tokens": 10,
+          "output_tokens": 123
+        },
+        "text_input_tokens": null,
+        "total_tokens": 133
+      },
+      "output_format": "svg"
+    },
+    {
+      "estimate": {
+        "complete": true,
+        "currency": "USD",
+        "estimated_cost_usd": 0.001,
+        "pricing_model": "custom-model-x",
+        "rate_source": "env",
+        "reason": null
+      },
+      "model": "custom-model-x",
+      "normalized_usage": {
+        "available": true,
+        "image_input_tokens": null,
+        "image_output_tokens": null,
+        "input_tokens": 500,
+        "output_tokens": 1000,
+        "raw": {
+          "input_tokens": 500,
+          "input_tokens_details": {
+            "text_tokens": 500
+          },
+          "output_tokens": 1000
+        },
+        "text_input_tokens": 500,
+        "total_tokens": 1500
+      },
+      "output_format": "png"
+    },
+    {
+      "estimate": {
+        "complete": false,
+        "currency": "USD",
+        "estimated_cost_usd": null,
+        "pricing_model": "unknown-model",
+        "rate_source": "unknown",
+        "reason": "No configured pricing rate for model 'unknown-model'"
+      },
+      "model": "unknown-model",
+      "normalized_usage": {
+        "available": true,
+        "image_input_tokens": null,
+        "image_output_tokens": 200,
+        "input_tokens": 100,
+        "output_tokens": 200,
+        "raw": {
+          "input_tokens": 100,
+          "output_tokens": 200
+        },
+        "text_input_tokens": null,
+        "total_tokens": 300
+      },
+      "output_format": "png"
+    },
+    {
+      "estimate": {
+        "complete": false,
+        "currency": "USD",
+        "estimated_cost_usd": null,
+        "pricing_model": "gpt-image-1.5",
+        "rate_source": "unknown",
+        "reason": "Upstream response did not include usage data"
+      },
+      "model": "gpt-image-1.5",
+      "normalized_usage": null,
+      "output_format": "png"
+    }
+  ],
+  "normalize_usage": [
+    {
+      "output": null,
+      "output_format": null,
+      "raw_usage": null
+    },
+    {
+      "output": null,
+      "output_format": null,
+      "raw_usage": {}
+    },
+    {
+      "output": {
+        "available": true,
+        "image_input_tokens": 40,
+        "image_output_tokens": 2000,
+        "input_tokens": 100,
+        "output_tokens": 2000,
+        "raw": {
+          "input_tokens": 100,
+          "input_tokens_details": {
+            "image_tokens": 40,
+            "text_tokens": 60
+          },
+          "output_tokens": 2000,
+          "output_tokens_details": {
+            "image_tokens": 2000
+          }
+        },
+        "text_input_tokens": 60,
+        "total_tokens": 2100
+      },
+      "output_format": "png",
+      "raw_usage": {
+        "input_tokens": 100,
+        "input_tokens_details": {
+          "image_tokens": 40,
+          "text_tokens": 60
+        },
+        "output_tokens": 2000,
+        "output_tokens_details": {
+          "image_tokens": 2000
+        }
+      }
+    },
+    {
+      "output": {
+        "available": true,
+        "image_input_tokens": null,
+        "image_output_tokens": 500,
+        "input_tokens": 50,
+        "output_tokens": 500,
+        "raw": {
+          "completion_tokens": 500,
+          "prompt_tokens": 50
+        },
+        "text_input_tokens": null,
+        "total_tokens": 550
+      },
+      "output_format": "png",
+      "raw_usage": {
+        "completion_tokens": 500,
+        "prompt_tokens": 50
+      }
+    },
+    {
+      "output": {
+        "available": true,
+        "image_input_tokens": null,
+        "image_output_tokens": null,
+        "input_tokens": 10,
+        "output_tokens": 123,
+        "raw": {
+          "input_tokens": 10,
+          "output_tokens": 123
+        },
+        "text_input_tokens": null,
+        "total_tokens": 133
+      },
+      "output_format": "svg",
+      "raw_usage": {
+        "input_tokens": 10,
+        "output_tokens": 123
+      }
+    },
+    {
+      "output": {
+        "available": true,
+        "image_input_tokens": null,
+        "image_output_tokens": null,
+        "input_tokens": null,
+        "output_tokens": null,
+        "raw": {
+          "input_tokens": "bad",
+          "output_tokens": true
+        },
+        "text_input_tokens": null,
+        "total_tokens": null
+      },
+      "output_format": "png",
+      "raw_usage": {
+        "input_tokens": "bad",
+        "output_tokens": true
+      }
+    }
+  ],
+  "sum_costs": {
+    "complete": false,
+    "currency": "USD",
+    "estimated_cost_usd": 0.015,
+    "pricing_model": "gpt-image-2.6-flare-2026-11-04",
+    "rate_source": "builtin",
+    "reason": "2 of 3 units have no cost data; 2 of 3 units have incomplete pricing"
+  },
+  "sum_usage": {
+    "available": true,
+    "image_input_tokens": 600,
+    "image_output_tokens": 2700,
+    "input_tokens": 1710,
+    "output_tokens": 3823,
+    "raw": {
+      "aggregated_unit_count": 5
+    },
+    "text_input_tokens": 900,
+    "total_tokens": 5533
+  }
+}

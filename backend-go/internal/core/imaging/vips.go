@@ -1,0 +1,737 @@
+package imaging
+
+/*
+#cgo pkg-config: vips
+#include <vips/vips.h>
+#include <stdlib.h>
+
+static int img_vips_init() {
+	if (VIPS_INIT("gpt-image-panel") != 0) {
+		return -1;
+	}
+	vips_concurrency_set(1);
+	vips_cache_set_max(0);
+	vips_cache_set_max_mem(0);
+	vips_cache_set_max_files(0);
+	return 0;
+}
+
+static int img_vips_prepare_thumb(VipsImage *img, int max_side, void **out_buf, size_t *out_len, int *out_w, int *out_h, int *out_has_alpha) {
+	if (vips_image_get_format(img) == VIPS_FORMAT_USHORT) {
+		VipsImage *msb = NULL;
+		if (vips_msb(img, &msb, NULL) != 0) {
+			return -1;
+		}
+		g_object_unref(img);
+		img = msb;
+	}
+
+	if (vips_image_get_interpretation(img) != VIPS_INTERPRETATION_sRGB) {
+		VipsImage *srgb = NULL;
+		if (vips_colourspace(img, &srgb, VIPS_INTERPRETATION_sRGB, NULL) != 0) {
+			g_object_unref(img);
+			return -1;
+		}
+		g_object_unref(img);
+		img = srgb;
+	}
+	if (vips_image_get_format(img) != VIPS_FORMAT_UCHAR) {
+		VipsImage *casted = NULL;
+		if (vips_cast_uchar(img, &casted, NULL) != 0) {
+			g_object_unref(img);
+			return -1;
+		}
+		g_object_unref(img);
+		img = casted;
+	}
+
+	if (vips_image_hasalpha(img) && vips_image_get_bands(img) == 4) {
+		VipsImage *alpha_band = NULL;
+		if (vips_extract_band(img, &alpha_band, 3, NULL) == 0) {
+			double min_alpha = 0.0;
+			if (vips_min(alpha_band, &min_alpha, NULL) == 0 && min_alpha >= 254.5) {
+				VipsImage *rgb = NULL;
+				if (vips_extract_band(img, &rgb, 0, "n", 3, NULL) == 0) {
+					g_object_unref(img);
+					img = rgb;
+				}
+			}
+			g_object_unref(alpha_band);
+		}
+	}
+
+	int cur_w = vips_image_get_width(img);
+	int cur_h = vips_image_get_height(img);
+	if (max_side > 0 && (cur_w > max_side || cur_h > max_side)) {
+		VipsImage *thumb = NULL;
+		if (vips_thumbnail_image(img, &thumb, max_side,
+			"height", max_side,
+			"size", VIPS_SIZE_DOWN,
+			"no_rotate", TRUE,
+			NULL) != 0) {
+			g_object_unref(img);
+			return -1;
+		}
+		g_object_unref(img);
+		img = thumb;
+	}
+
+	*out_w = vips_image_get_width(img);
+	*out_h = vips_image_get_height(img);
+	*out_has_alpha = vips_image_hasalpha(img) ? 1 : 0;
+
+	if (vips_webpsave_buffer(img, out_buf, out_len, "Q", 82, "effort", 4, NULL) != 0) {
+		g_object_unref(img);
+		return -1;
+	}
+	g_object_unref(img);
+	return 0;
+}
+
+static int img_vips_thumbnail(const void *buf, size_t len, int max_side, int64_t max_pixels, void **out_buf, size_t *out_len, int *out_w, int *out_h, int *out_has_alpha) {
+	VipsImage *probe = vips_image_new_from_buffer(buf, len, "", "access", VIPS_ACCESS_SEQUENTIAL, NULL);
+	if (probe == NULL) {
+		return -1;
+	}
+	int raw_w = vips_image_get_width(probe);
+	int raw_h = vips_image_get_height(probe);
+	int n_pages = 1;
+	if (vips_image_get_typeof(probe, "n-pages") != 0) {
+		vips_image_get_int(probe, "n-pages", &n_pages);
+	}
+	g_object_unref(probe);
+
+	if (raw_w <= 0 || raw_h <= 0 || (max_pixels > 0 && (int64_t)raw_w * (int64_t)raw_h > max_pixels)) {
+		vips_error("imaging", "image exceeds pixel safety limit");
+		return -2;
+	}
+
+	VipsImage *img = NULL;
+	if (n_pages > 1) {
+		img = vips_image_new_from_buffer(buf, len, "", "page", 0, "n", 1, NULL);
+	} else {
+		img = vips_image_new_from_buffer(buf, len, "", NULL);
+	}
+	if (img == NULL) {
+		return -1;
+	}
+
+	VipsImage *rot = NULL;
+	if (vips_autorot(img, &rot, NULL) != 0) {
+		g_object_unref(img);
+		return -1;
+	}
+	g_object_unref(img);
+	img = rot;
+
+	return img_vips_prepare_thumb(img, max_side, out_buf, out_len, out_w, out_h, out_has_alpha);
+}
+
+static int img_vips_inspect_raster(const void *buf, size_t len, int64_t max_pixels, int *out_w, int *out_h) {
+	VipsImage *probe = vips_image_new_from_buffer(buf, len, "", "access", VIPS_ACCESS_SEQUENTIAL, NULL);
+	if (probe == NULL) {
+		return -1;
+	}
+	int w = vips_image_get_width(probe);
+	int h = vips_image_get_height(probe);
+	if (w <= 0 || h <= 0 || (max_pixels > 0 && (int64_t)w * (int64_t)h > max_pixels)) {
+		g_object_unref(probe);
+		vips_error("imaging", "image exceeds pixel safety limit");
+		return -2;
+	}
+	double avg = 0.0;
+	if (vips_avg(probe, &avg, NULL) != 0) {
+		g_object_unref(probe);
+		return -1;
+	}
+	*out_w = w;
+	*out_h = h;
+	g_object_unref(probe);
+	return 0;
+}
+
+static int img_vips_svg_to_webp(const void *buf, size_t len, int target_w, int target_h, void **out_buf, size_t *out_len) {
+	VipsImage *img = NULL;
+	if (vips_svgload_buffer((void *)buf, len, &img, NULL) != 0 || img == NULL) {
+		return -1;
+	}
+	int cur_w = vips_image_get_width(img);
+	int cur_h = vips_image_get_height(img);
+	if (cur_w <= 0 || cur_h <= 0) {
+		g_object_unref(img);
+		return -1;
+	}
+	if (target_w > 0 && target_h > 0 && (cur_w != target_w || cur_h != target_h)) {
+		double scale_x = (double)target_w / (double)cur_w;
+		double scale_y = (double)target_h / (double)cur_h;
+		// Re-load with scale when downscaling so librsvg rasterizes natively near target resolution,
+		// then ensure exact dimensions if rounding left a 1px difference.
+		VipsImage *scaled = NULL;
+		double s = scale_x < scale_y ? scale_x : scale_y;
+		if (vips_svgload_buffer((void *)buf, len, &scaled, "scale", s, NULL) == 0 && scaled != NULL) {
+			g_object_unref(img);
+			img = scaled;
+		}
+		int sw = vips_image_get_width(img);
+		int sh = vips_image_get_height(img);
+		if (sw != target_w || sh != target_h) {
+			double rx = (double)target_w / (double)sw;
+			double ry = (double)target_h / (double)sh;
+			VipsImage *resized = NULL;
+			if (vips_resize(img, &resized, rx, "vscale", ry, "kernel", VIPS_KERNEL_LANCZOS3, NULL) != 0) {
+				g_object_unref(img);
+				return -1;
+			}
+			g_object_unref(img);
+			img = resized;
+		}
+	}
+	int out_w = 0, out_h = 0, out_alpha = 0;
+	return img_vips_prepare_thumb(img, 0, out_buf, out_len, &out_w, &out_h, &out_alpha);
+}
+
+static int img_vips_decode_rgba_full(const void *buf, size_t len, int64_t max_pixels, int autorot, int target_w, int target_h, int *out_w, int *out_h, int *out_has_alpha, int *out_orientation, void **out_icc, size_t *out_icc_len, void **out_mem, size_t *out_mem_len) {
+	VipsImage *img = vips_image_new_from_buffer(buf, len, "", NULL);
+	if (img == NULL) {
+		return -1;
+	}
+	int w = vips_image_get_width(img);
+	int h = vips_image_get_height(img);
+	if (w <= 0 || h <= 0 || (max_pixels > 0 && (int64_t)w * (int64_t)h > max_pixels)) {
+		g_object_unref(img);
+		return -2;
+	}
+	int orient = 1;
+	if (vips_image_get_typeof(img, VIPS_META_ORIENTATION) != 0) {
+		if (vips_image_get_int(img, VIPS_META_ORIENTATION, &orient) != 0 || orient < 1 || orient > 8) {
+			orient = 1;
+		}
+	}
+	if (out_orientation != NULL) {
+		*out_orientation = orient;
+	}
+	if (out_icc != NULL && out_icc_len != NULL) {
+		*out_icc = NULL;
+		*out_icc_len = 0;
+		const void *icc_ptr = NULL;
+		size_t icc_sz = 0;
+		if (vips_image_get_typeof(img, VIPS_META_ICC_NAME) != 0 &&
+			vips_image_get_blob(img, VIPS_META_ICC_NAME, &icc_ptr, &icc_sz) == 0 &&
+			icc_ptr != NULL && icc_sz > 0) {
+			void *copy = g_malloc(icc_sz);
+			if (copy != NULL) {
+				memcpy(copy, icc_ptr, icc_sz);
+				*out_icc = copy;
+				*out_icc_len = icc_sz;
+			}
+		}
+	}
+	if (autorot != 0) {
+		VipsImage *rot = NULL;
+		if (vips_autorot(img, &rot, NULL) != 0) {
+			g_object_unref(img);
+			return -1;
+		}
+		g_object_unref(img);
+		img = rot;
+	}
+	*out_has_alpha = vips_image_hasalpha(img) ? 1 : 0;
+
+	if (vips_image_get_interpretation(img) != VIPS_INTERPRETATION_sRGB) {
+		VipsImage *srgb = NULL;
+		if (vips_colourspace(img, &srgb, VIPS_INTERPRETATION_sRGB, NULL) != 0) {
+			g_object_unref(img);
+			return -1;
+		}
+		g_object_unref(img);
+		img = srgb;
+	}
+	if (vips_image_get_format(img) != VIPS_FORMAT_UCHAR) {
+		VipsImage *casted = NULL;
+		if (vips_cast_uchar(img, &casted, NULL) != 0) {
+			g_object_unref(img);
+			return -1;
+		}
+		g_object_unref(img);
+		img = casted;
+	}
+	if (!vips_image_hasalpha(img)) {
+		VipsImage *with_alpha = NULL;
+		if (vips_addalpha(img, &with_alpha, NULL) != 0) {
+			g_object_unref(img);
+			return -1;
+		}
+		g_object_unref(img);
+		img = with_alpha;
+	}
+	if (target_w > 0 && target_h > 0) {
+		int cw = vips_image_get_width(img);
+		int ch = vips_image_get_height(img);
+		if (cw != target_w || ch != target_h) {
+			double rx = (double)target_w / (double)cw;
+			double ry = (double)target_h / (double)ch;
+			VipsImage *resized = NULL;
+			if (vips_resize(img, &resized, rx, "vscale", ry, "kernel", VIPS_KERNEL_LANCZOS3, NULL) != 0) {
+				g_object_unref(img);
+				return -1;
+			}
+			g_object_unref(img);
+			img = resized;
+		}
+	}
+
+	*out_w = vips_image_get_width(img);
+	*out_h = vips_image_get_height(img);
+	*out_mem = vips_image_write_to_memory(img, out_mem_len);
+	g_object_unref(img);
+	if (*out_mem == NULL) {
+		return -1;
+	}
+	return 0;
+}
+
+static int img_vips_encode_raster(const void *pixels, size_t len, int w, int h, int bands, int fmt_code, int quality, const void *icc_ptr, size_t icc_len, void **out_buf, size_t *out_len) {
+	VipsInterpretation interp = (bands <= 2) ? VIPS_INTERPRETATION_B_W : VIPS_INTERPRETATION_sRGB;
+	VipsImage *img = vips_image_new_from_memory(pixels, len, w, h, bands, VIPS_FORMAT_UCHAR);
+	if (img == NULL) {
+		return -1;
+	}
+	VipsImage *copied = NULL;
+	if (vips_copy(img, &copied, "interpretation", interp, NULL) != 0) {
+		g_object_unref(img);
+		return -1;
+	}
+	g_object_unref(img);
+	img = copied;
+
+	if (icc_ptr != NULL && icc_len > 0) {
+		void *icc_copy = g_malloc(icc_len);
+		if (icc_copy != NULL) {
+			memcpy(icc_copy, icc_ptr, icc_len);
+			vips_image_set_blob(img, VIPS_META_ICC_NAME, (VipsCallbackFn)g_free, icc_copy, icc_len);
+		}
+	}
+
+	int rc = -1;
+	switch (fmt_code) {
+	case 0: // png
+		rc = vips_pngsave_buffer(img, out_buf, out_len, "compression", quality, NULL);
+		break;
+	case 1: // jpeg
+		rc = vips_jpegsave_buffer(img, out_buf, out_len, "Q", quality, NULL);
+		break;
+	case 2: // webp lossy
+		rc = vips_webpsave_buffer(img, out_buf, out_len, "Q", quality, NULL);
+		break;
+	case 3: // webp lossless
+		rc = vips_webpsave_buffer(img, out_buf, out_len, "lossless", TRUE, NULL);
+		break;
+	case 4: // tiff
+		rc = vips_tiffsave_buffer(img, out_buf, out_len, NULL);
+		break;
+	}
+	g_object_unref(img);
+	return rc;
+}
+
+static int img_vips_probe_header(const void *buf, size_t len, int64_t max_pixels, int *out_w, int *out_h, int *out_n_pages, int *out_has_alpha) {
+	VipsImage *probe = vips_image_new_from_buffer(buf, len, "", "access", VIPS_ACCESS_SEQUENTIAL, NULL);
+	if (probe == NULL) {
+		return -1;
+	}
+	int w = vips_image_get_width(probe);
+	int h = vips_image_get_height(probe);
+	int n_pages = vips_image_get_n_pages(probe);
+	int has_alpha = vips_image_hasalpha(probe) ? 1 : 0;
+	g_object_unref(probe);
+	if (w <= 0 || h <= 0 || (max_pixels > 0 && (int64_t)w * (int64_t)h > max_pixels)) {
+		vips_error("imaging", "image exceeds pixel safety limit");
+		return -2;
+	}
+	*out_w = w;
+	*out_h = h;
+	*out_n_pages = n_pages > 0 ? n_pages : 1;
+	*out_has_alpha = has_alpha;
+	return 0;
+}
+
+static int img_vips_resize_rgba(const void *pixels, size_t len, int src_w, int src_h, int dst_w, int dst_h, void **out_mem, size_t *out_mem_len) {
+	VipsImage *img = vips_image_new_from_memory(pixels, len, src_w, src_h, 4, VIPS_FORMAT_UCHAR);
+	if (img == NULL) {
+		return -1;
+	}
+	VipsImage *copied = NULL;
+	if (vips_copy(img, &copied, "interpretation", VIPS_INTERPRETATION_sRGB, NULL) != 0) {
+		g_object_unref(img);
+		return -1;
+	}
+	g_object_unref(img);
+	img = copied;
+	double rx = (double)dst_w / (double)src_w;
+	double ry = (double)dst_h / (double)src_h;
+	VipsImage *resized = NULL;
+	if (vips_resize(img, &resized, rx, "vscale", ry, "kernel", VIPS_KERNEL_LANCZOS3, NULL) != 0) {
+		g_object_unref(img);
+		return -1;
+	}
+	g_object_unref(img);
+	*out_mem = vips_image_write_to_memory(resized, out_mem_len);
+	g_object_unref(resized);
+	return *out_mem != NULL ? 0 : -1;
+}
+
+static void img_g_free(void *ptr) {
+	if (ptr != NULL) {
+		g_free(ptr);
+	}
+}
+
+static const char *img_vips_last_error() {
+	const char *err = vips_error_buffer();
+	return err != NULL ? err : "unknown vips error";
+}
+
+static void img_vips_clear_error() {
+	vips_error_clear();
+}
+*/
+import "C"
+import (
+	"fmt"
+	"os"
+	"sync"
+	"unsafe"
+)
+
+var (
+	vipsInitOnce sync.Once
+	vipsInitErr  error
+)
+
+// InitVips initializes the libvips runtime idempotently with caches disabled.
+func InitVips() error {
+	vipsInitOnce.Do(func() {
+		if C.img_vips_init() != 0 {
+			vipsInitErr = fmt.Errorf("vips init failed: %s", C.GoString(C.img_vips_last_error()))
+			C.img_vips_clear_error()
+		}
+	})
+	return vipsInitErr
+}
+
+// DecodedImage holds uncompressed RGBA pixel data decoded by libvips.
+type DecodedImage struct {
+	W, H        int
+	HasAlpha    bool
+	Orientation int
+	ICCProfile  []byte
+	RGBA        []byte
+}
+
+// RenderThumbnailWebP transcodes src bytes to a WebP (q=82, effort=4) thumbnail with longest side <= maxSide.
+func RenderThumbnailWebP(src []byte, maxSide int, maxPixels int64) (webpBytes []byte, w, h int, hasAlpha bool, err error) {
+	if err := InitVips(); err != nil {
+		return nil, 0, 0, false, err
+	}
+	if len(src) == 0 {
+		return nil, 0, 0, false, fmt.Errorf("empty image buffer")
+	}
+	var outBuf unsafe.Pointer
+	var outLen C.size_t
+	var outW, outH, outAlpha C.int
+
+	rc := C.img_vips_thumbnail(
+		unsafe.Pointer(&src[0]),
+		C.size_t(len(src)),
+		C.int(maxSide),
+		C.int64_t(maxPixels),
+		&outBuf,
+		&outLen,
+		&outW,
+		&outH,
+		&outAlpha,
+	)
+	if rc != 0 {
+		msg := C.GoString(C.img_vips_last_error())
+		C.img_vips_clear_error()
+		return nil, 0, 0, false, fmt.Errorf("thumbnail failed (%d): %s", int(rc), msg)
+	}
+	defer C.img_g_free(outBuf)
+	return C.GoBytes(outBuf, C.int(outLen)), int(outW), int(outH), outAlpha != 0, nil
+}
+
+// RenderThumbnailWebPFromFile reads path (bounded by maxFileBytes if > 0) and renders a WebP thumbnail.
+func RenderThumbnailWebPFromFile(path string, maxSide int, maxFileBytes int64, maxPixels int64) ([]byte, int, int, bool, error) {
+	if maxFileBytes > 0 {
+		info, err := os.Stat(path)
+		if err != nil {
+			return nil, 0, 0, false, err
+		}
+		if info.Size() > maxFileBytes {
+			return nil, 0, 0, false, fmt.Errorf("image file exceeds byte limit")
+		}
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, 0, 0, false, err
+	}
+	if maxFileBytes > 0 && int64(len(data)) > maxFileBytes {
+		return nil, 0, 0, false, fmt.Errorf("image file exceeds byte limit")
+	}
+	return RenderThumbnailWebP(data, maxSide, maxPixels)
+}
+
+// InspectRaster forces full pixel decoding via libvips to verify integrity and return dimensions.
+func InspectRaster(src []byte, maxPixels int64) (w, h int, err error) {
+	if err := InitVips(); err != nil {
+		return 0, 0, err
+	}
+	if len(src) == 0 {
+		return 0, 0, fmt.Errorf("empty image buffer")
+	}
+	var outW, outH C.int
+	rc := C.img_vips_inspect_raster(
+		unsafe.Pointer(&src[0]),
+		C.size_t(len(src)),
+		C.int64_t(maxPixels),
+		&outW,
+		&outH,
+	)
+	if rc != 0 {
+		msg := C.GoString(C.img_vips_last_error())
+		C.img_vips_clear_error()
+		return 0, 0, fmt.Errorf("inspect failed (%d): %s", int(rc), msg)
+	}
+	return int(outW), int(outH), nil
+}
+
+// RenderSVGRasterToWebP rasterizes validated SVG bytes to targetW x targetH WebP via libvips/librsvg.
+func RenderSVGRasterToWebP(svgData []byte, targetW, targetH int) ([]byte, error) {
+	if err := InitVips(); err != nil {
+		return nil, err
+	}
+	if len(svgData) == 0 {
+		return nil, fmt.Errorf("empty SVG buffer")
+	}
+	var outBuf unsafe.Pointer
+	var outLen C.size_t
+	rc := C.img_vips_svg_to_webp(
+		unsafe.Pointer(&svgData[0]),
+		C.size_t(len(svgData)),
+		C.int(targetW),
+		C.int(targetH),
+		&outBuf,
+		&outLen,
+	)
+	if rc != 0 {
+		msg := C.GoString(C.img_vips_last_error())
+		C.img_vips_clear_error()
+		return nil, fmt.Errorf("svg render failed (%d): %s", int(rc), msg)
+	}
+	defer C.img_g_free(outBuf)
+	return C.GoBytes(outBuf, C.int(outLen)), nil
+}
+
+func decodeRGBAWithOpts(src []byte, maxPixels int64, autorot bool) (DecodedImage, error) {
+	return DecodeRGBAScaled(src, maxPixels, 0, 0, autorot)
+}
+
+// DecodeRGBAScaled decodes src into RGBA pixels with optional Lanczos3 resize and EXIF autorotation.
+func DecodeRGBAScaled(src []byte, maxPixels int64, targetW, targetH int, autorot bool) (DecodedImage, error) {
+	if err := InitVips(); err != nil {
+		return DecodedImage{}, err
+	}
+	if len(src) == 0 {
+		return DecodedImage{}, fmt.Errorf("empty image buffer")
+	}
+	var outW, outH, outAlpha, outOrient C.int
+	var outICC, outMem unsafe.Pointer
+	var outICCLen, outLen C.size_t
+	autorotFlag := C.int(0)
+	if autorot {
+		autorotFlag = 1
+	}
+	rc := C.img_vips_decode_rgba_full(
+		unsafe.Pointer(&src[0]),
+		C.size_t(len(src)),
+		C.int64_t(maxPixels),
+		autorotFlag,
+		C.int(targetW),
+		C.int(targetH),
+		&outW,
+		&outH,
+		&outAlpha,
+		&outOrient,
+		&outICC,
+		&outICCLen,
+		&outMem,
+		&outLen,
+	)
+	if outICC != nil {
+		defer C.img_g_free(outICC)
+	}
+	if rc != 0 {
+		msg := C.GoString(C.img_vips_last_error())
+		C.img_vips_clear_error()
+		return DecodedImage{}, fmt.Errorf("decode failed (%d): %s", int(rc), msg)
+	}
+	defer C.img_g_free(outMem)
+	var icc []byte
+	if outICC != nil && outICCLen > 0 {
+		icc = C.GoBytes(outICC, C.int(outICCLen))
+	}
+	return DecodedImage{
+		W:           int(outW),
+		H:           int(outH),
+		HasAlpha:    outAlpha != 0,
+		Orientation: int(outOrient),
+		ICCProfile:  icc,
+		RGBA:        C.GoBytes(outMem, C.int(outLen)),
+	}, nil
+}
+
+// EncodeRaster encodes raw UCHAR pixel memory (2=LA, 3=RGB, 4=RGBA bands) into PNG, JPEG, WebP, or TIFF.
+func EncodeRaster(pixels []byte, w, h, bands int, format string, quality int, lossless bool, iccProfile []byte) ([]byte, error) {
+	if err := InitVips(); err != nil {
+		return nil, err
+	}
+	if len(pixels) == 0 || len(pixels) != w*h*bands {
+		return nil, fmt.Errorf("pixel buffer size mismatch (%d != %dx%dx%d)", len(pixels), w, h, bands)
+	}
+	var fmtCode C.int
+	switch format {
+	case "png":
+		fmtCode = 0
+		if quality < 0 {
+			quality = 5
+		}
+	case "jpeg":
+		fmtCode = 1
+		if bands == 4 {
+			// Strip alpha if caller explicitly passes RGBA for JPEG
+			rgb := make([]byte, w*h*3)
+			for i := 0; i < w*h; i++ {
+				rgb[i*3] = pixels[i*4]
+				rgb[i*3+1] = pixels[i*4+1]
+				rgb[i*3+2] = pixels[i*4+2]
+			}
+			pixels = rgb
+			bands = 3
+		}
+		if quality <= 0 {
+			quality = 95
+		}
+	case "webp":
+		if lossless {
+			fmtCode = 3
+		} else {
+			fmtCode = 2
+			if quality <= 0 {
+				quality = 95
+			}
+		}
+	case "tiff":
+		fmtCode = 4
+	default:
+		return nil, fmt.Errorf("unsupported raster encode format %q", format)
+	}
+
+	var iccPtr unsafe.Pointer
+	var iccLen C.size_t
+	if len(iccProfile) > 0 {
+		iccPtr = unsafe.Pointer(&iccProfile[0])
+		iccLen = C.size_t(len(iccProfile))
+	}
+	var outBuf unsafe.Pointer
+	var outLen C.size_t
+	rc := C.img_vips_encode_raster(
+		unsafe.Pointer(&pixels[0]),
+		C.size_t(len(pixels)),
+		C.int(w),
+		C.int(h),
+		C.int(bands),
+		fmtCode,
+		C.int(quality),
+		iccPtr,
+		iccLen,
+		&outBuf,
+		&outLen,
+	)
+	if rc != 0 {
+		msg := C.GoString(C.img_vips_last_error())
+		C.img_vips_clear_error()
+		return nil, fmt.Errorf("encode %s failed (%d): %s", format, int(rc), msg)
+	}
+	defer C.img_g_free(outBuf)
+	return C.GoBytes(outBuf, C.int(outLen)), nil
+}
+
+// DecodeRGBA decodes src into uncompressed RGBA bytes (mainly for test assertions).
+func DecodeRGBA(src []byte, maxPixels int64) (DecodedImage, error) {
+	return decodeRGBAWithOpts(src, maxPixels, false)
+}
+
+// AutorotateDecodeRGBA decodes src, applies EXIF orientation transpose, and returns upright RGBA bytes.
+func AutorotateDecodeRGBA(src []byte, maxPixels int64) (DecodedImage, error) {
+	return decodeRGBAWithOpts(src, maxPixels, true)
+}
+
+// ProbeHeader inspects image dimensions, page count, and alpha flag via libvips without full pixel decode.
+func ProbeHeader(src []byte, maxPixels int64) (w, h, nPages int, hasAlpha bool, err error) {
+	if err := InitVips(); err != nil {
+		return 0, 0, 0, false, err
+	}
+	if len(src) == 0 {
+		return 0, 0, 0, false, fmt.Errorf("empty image buffer")
+	}
+	var cw, ch, cpages, calpha C.int
+	rc := C.img_vips_probe_header(
+		unsafe.Pointer(&src[0]),
+		C.size_t(len(src)),
+		C.int64_t(maxPixels),
+		&cw,
+		&ch,
+		&cpages,
+		&calpha,
+	)
+	if rc != 0 {
+		msg := C.GoString(C.img_vips_last_error())
+		C.img_vips_clear_error()
+		return 0, 0, 0, false, fmt.Errorf("probe failed (%d): %s", int(rc), msg)
+	}
+	return int(cw), int(ch), int(cpages), calpha != 0, nil
+}
+
+// ResizeRGBA resizes an RGBA UCHAR pixel buffer to dstW x dstH using Lanczos3.
+func ResizeRGBA(pixels []byte, srcW, srcH, dstW, dstH int) ([]byte, error) {
+	if err := InitVips(); err != nil {
+		return nil, err
+	}
+	if len(pixels) == 0 || len(pixels) != srcW*srcH*4 || dstW <= 0 || dstH <= 0 {
+		return nil, fmt.Errorf("invalid resize arguments")
+	}
+	if srcW == dstW && srcH == dstH {
+		cp := make([]byte, len(pixels))
+		copy(cp, pixels)
+		return cp, nil
+	}
+	var outMem unsafe.Pointer
+	var outLen C.size_t
+	rc := C.img_vips_resize_rgba(
+		unsafe.Pointer(&pixels[0]),
+		C.size_t(len(pixels)),
+		C.int(srcW),
+		C.int(srcH),
+		C.int(dstW),
+		C.int(dstH),
+		&outMem,
+		&outLen,
+	)
+	if rc != 0 {
+		msg := C.GoString(C.img_vips_last_error())
+		C.img_vips_clear_error()
+		return nil, fmt.Errorf("resize failed (%d): %s", int(rc), msg)
+	}
+	defer C.img_g_free(outMem)
+	return C.GoBytes(outMem, C.int(outLen)), nil
+}

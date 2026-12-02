@@ -1,0 +1,133 @@
+{
+  "build_gallery_filter_where": [
+    {
+      "filters": null,
+      "params": [],
+      "where_sql": ""
+    },
+    {
+      "filters": {},
+      "params": [],
+      "where_sql": ""
+    },
+    {
+      "filters": {
+        "prompt": "p4"
+      },
+      "params": [
+        "%p4%"
+      ],
+      "where_sql": "WHERE prompt COLLATE NOCASE LIKE ? ESCAPE '\\'"
+    },
+    {
+      "filters": {
+        "prompt": "sunset beach"
+      },
+      "params": [
+        "\"sunset beach\""
+      ],
+      "where_sql": "WHERE rowid IN ( SELECT rowid FROM gallery_entries_fts WHERE gallery_entries_fts MATCH ? )"
+    },
+    {
+      "filters": {
+        "favorite": true,
+        "mask_only": true,
+        "model": "gpt-image-2",
+        "preset": "Default",
+        "size": "1024x1024"
+      },
+      "params": [
+        "gpt-image-2",
+        "Default",
+        "1024x1024",
+        1
+      ],
+      "where_sql": "WHERE model = ? AND api_preset_name = ? AND size = ? AND favorite = ? AND mask_coverage IS NOT NULL"
+    },
+    {
+      "filters": {
+        "collection_id": "col-1",
+        "date_from": "2026-01-01",
+        "date_to": "2026-12-31",
+        "favorite": false
+      },
+      "params": [
+        0,
+        "col-1",
+        "2026-01-01",
+        "2026-12-31"
+      ],
+      "where_sql": "WHERE favorite = ? AND id IN (SELECT image_id FROM gallery_collection_items WHERE collection_id = ?) AND created_at >= ? AND created_at <= ?"
+    }
+  ],
+  "fts_phrase_query": [
+    {
+      "input": "red fox",
+      "query": "\"red fox\""
+    },
+    {
+      "input": "say \"hello\" world",
+      "query": "\"say \"\"hello\"\" world\""
+    }
+  ],
+  "like_contains_param": [
+    {
+      "input": "plain",
+      "param": "%plain%"
+    },
+    {
+      "input": "100%_off\\test",
+      "param": "%100\\%\\_off\\\\test%"
+    },
+    {
+      "input": "a_b%c",
+      "param": "%a\\_b\\%c%"
+    }
+  ],
+  "normalize_gallery_filter_bool": [
+    {
+      "input": true,
+      "normalized": 1
+    },
+    {
+      "input": false,
+      "normalized": 0
+    },
+    {
+      "input": null,
+      "normalized": null
+    },
+    {
+      "input": "true",
+      "normalized": 1
+    },
+    {
+      "input": "false",
+      "normalized": 0
+    },
+    {
+      "input": "1",
+      "normalized": 1
+    },
+    {
+      "input": "0",
+      "normalized": 0
+    },
+    {
+      "input": "yes",
+      "normalized": 1
+    },
+    {
+      "input": "no",
+      "normalized": 0
+    },
+    {
+      "input": "",
+      "normalized": null
+    },
+    {
+      "input": "maybe",
+      "normalized": null
+    }
+  ]
+}

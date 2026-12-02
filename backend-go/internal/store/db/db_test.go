@@ -1,0 +1,223 @@
+package db
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"log/slog"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/config"
+	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/observability"
+)
+
+func seedPythonSchema(t *testing.T, dbPath string) {
+	t.Helper()
+	cfgStore := newTestConfigStore(t, dbPath)
+	d, err := Open(cfgStore, observability.NewMetricsStore(16), slog.Default())
+	if err != nil {
+		t.Fatalf("Open for seed: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+	if err := d.EnsureSchema(context.Background()); err != nil {
+		t.Fatalf("EnsureSchema for seed: %v", err)
+	}
+}
+
+func newTestConfigStore(t *testing.T, dbPath string) *config.Store {
+	t.Helper()
+	dir := filepath.Dir(dbPath)
+	cfg, err := config.Load(func(k string) (string, bool) {
+		switch k {
+		case "DATA_DIR":
+			return dir, true
+		case "DATABASE_FILE":
+			return dbPath, true
+		case "IMAGES_DIR":
+			return filepath.Join(dir, "images"), true
+		case "THUMBNAILS_DIR":
+			return filepath.Join(dir, "thumbs"), true
+		case "MASKS_DIR":
+			return filepath.Join(dir, "masks"), true
+		default:
+			return "", false
+		}
+	})
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	return config.NewStore(cfg)
+}
+
+func TestDBPragmasAndHandshake(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "app.sqlite3")
+	seedPythonSchema(t, dbPath)
+
+	cfgStore := newTestConfigStore(t, dbPath)
+	metrics := observability.NewMetricsStore(100)
+	d, err := Open(cfgStore, metrics, slog.Default())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	ctx := context.Background()
+	if err := d.HandshakeSchema(ctx); err != nil {
+		t.Fatalf("HandshakeSchema: %v", err)
+	}
+	if !d.FTSAvailable() {
+		t.Fatal("expected FTS5 to be available on Python-seeded schema")
+	}
+
+	// Verify read pool PRAGMAs
+	err = d.Read(ctx, func(conn *sql.Conn) error {
+		var fk, syncMode, cacheSize, tempStore, walAuto, queryOnly int
+		var mmapSize int64
+		if err := conn.QueryRowContext(ctx, "PRAGMA foreign_keys").Scan(&fk); err != nil {
+			return err
+		}
+		if err := conn.QueryRowContext(ctx, "PRAGMA synchronous").Scan(&syncMode); err != nil {
+			return err
+		}
+		if err := conn.QueryRowContext(ctx, "PRAGMA cache_size").Scan(&cacheSize); err != nil {
+			return err
+		}
+		if err := conn.QueryRowContext(ctx, "PRAGMA temp_store").Scan(&tempStore); err != nil {
+			return err
+		}
+		if err := conn.QueryRowContext(ctx, "PRAGMA mmap_size").Scan(&mmapSize); err != nil {
+			return err
+		}
+		if err := conn.QueryRowContext(ctx, "PRAGMA wal_autocheckpoint").Scan(&walAuto); err != nil {
+			return err
+		}
+		if err := conn.QueryRowContext(ctx, "PRAGMA query_only").Scan(&queryOnly); err != nil {
+			return err
+		}
+		if fk != 1 || syncMode != 1 || cacheSize != -16384 || tempStore != 2 || mmapSize != 268435456 || walAuto != 1000 || queryOnly != 1 {
+			t.Fatalf("unexpected read PRAGMAs: fk=%d sync=%d cache=%d temp=%d mmap=%d wal=%d ro=%d", fk, syncMode, cacheSize, tempStore, mmapSize, walAuto, queryOnly)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("Read PRAGMAs: %v", err)
+	}
+
+	// Verify HandshakeSchema rejects version mismatch (42 or 44)
+	if err := d.WriteTx(ctx, func(conn *sql.Conn) error {
+		_, err := conn.ExecContext(ctx, "DELETE FROM schema_migrations WHERE version = 43")
+		return err
+	}); err != nil {
+		t.Fatalf("delete migration 43: %v", err)
+	}
+	if err := d.HandshakeSchema(ctx); err == nil {
+		t.Fatal("expected HandshakeSchema to fail when version 43 is missing")
+	}
+
+	// Restore 43 and insert 44
+	if err := d.WriteTx(ctx, func(conn *sql.Conn) error {
+		if _, err := conn.ExecContext(ctx, "INSERT INTO schema_migrations (version, name, applied_at) VALUES (43, 'v43', '2026-01-01')"); err != nil {
+			return err
+		}
+		_, err := conn.ExecContext(ctx, "INSERT INTO schema_migrations (version, name, applied_at) VALUES (44, 'future', '2026-01-01')")
+		return err
+	}); err != nil {
+		t.Fatalf("insert migration 44: %v", err)
+	}
+	if err := d.HandshakeSchema(ctx); err == nil {
+		t.Fatal("expected HandshakeSchema to fail when version 44 is present")
+	}
+}
+
+func TestDBBusyRetryAndSlowTxnWarning(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "app.sqlite3")
+	seedPythonSchema(t, dbPath)
+
+	cfgStore := newTestConfigStore(t, dbPath)
+	cfg := cfgStore.Load().Clone()
+	cfg.SQLiteBusyTimeoutMs = 15
+	cfg.SQLITEBusyRetryAttempts = 4
+	cfg.SQLiteBusyRetryBaseMs = 20
+	cfg.SQLiteSlowTxnWarnMs = 10
+	cfgStore.Swap(cfg)
+
+	var logBuf bytes.Buffer
+	logger := slog.New(slog.NewTextHandler(&logBuf, nil))
+	metrics := observability.NewMetricsStore(100)
+	d, err := Open(cfgStore, metrics, logger)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	ctx := context.Background()
+
+	// Hold an external write lock briefly so WriteTx experiences SQLITE_BUSY and retries.
+	extDB, err := sql.Open("sqlite3", dbPath)
+	if err != nil {
+		t.Fatalf("open extDB: %v", err)
+	}
+	defer func() { _ = extDB.Close() }()
+
+	extConn, err := extDB.Conn(ctx)
+	if err != nil {
+		t.Fatalf("extConn: %v", err)
+	}
+	if _, err := extConn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		t.Fatalf("ext BEGIN IMMEDIATE: %v", err)
+	}
+
+	// NoRetry should fail immediately while external lock is held.
+	err = d.WriteTx(ctx, func(conn *sql.Conn) error {
+		return nil
+	}, WithNoRetry(), WithMetricName("no_retry_test"))
+	if !IsSQLiteBusy(err) {
+		t.Fatalf("expected busy error with WithNoRetry, got %v", err)
+	}
+
+	// Release lock after 50ms so retry succeeds.
+	go func() {
+		time.Sleep(50 * time.Millisecond)
+		_, _ = extConn.ExecContext(context.Background(), "COMMIT")
+		_ = extConn.Close()
+	}()
+
+	err = d.WriteTx(ctx, func(conn *sql.Conn) error {
+		time.Sleep(15 * time.Millisecond)
+		_, err := conn.ExecContext(ctx, "INSERT OR REPLACE INTO settings_kv (key, value) VALUES ('k', 'v')")
+		return err
+	}, WithMetricName("slow_retry_test"))
+	if err != nil {
+		t.Fatalf("WriteTx retry failed: %v", err)
+	}
+
+	snap := metrics.Snapshot()
+	if snap.Counters["sqlite.busy_retries"] < 1 {
+		t.Fatalf("expected sqlite.busy_retries >= 1, got %d", snap.Counters["sqlite.busy_retries"])
+	}
+	if snap.Counters["sqlite.write_txn"] < 1 {
+		t.Fatalf("expected sqlite.write_txn >= 1, got %d", snap.Counters["sqlite.write_txn"])
+	}
+	if !strings.Contains(logBuf.String(), "Slow SQLite write transaction") {
+		t.Fatalf("expected slow transaction warning in log, got %s", logBuf.String())
+	}
+
+	// OptimizeIfDue executes once then throttles.
+	ran, err := d.OptimizeIfDue(ctx)
+	if err != nil || !ran {
+		t.Fatalf("expected first OptimizeIfDue to run, got (%v, %v)", ran, err)
+	}
+	ran2, err := d.OptimizeIfDue(ctx)
+	if err != nil || ran2 {
+		t.Fatalf("expected second OptimizeIfDue to be throttled, got (%v, %v)", ran2, err)
+	}
+}

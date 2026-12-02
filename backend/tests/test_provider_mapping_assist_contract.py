@@ -7,7 +7,6 @@ the real schema validator) and the validation/sample-extraction endpoint.
 import json
 import re
 
-from backend.app.schemas.provider import resolve_provider_config
 from backend.tests.support.contract import *  # noqa: F403
 
 
@@ -48,10 +47,14 @@ def test_mapping_prompt_example_validates_against_the_real_schema(client):
     prompt = client.get("/api/settings/provider-mapping/prompt").json()["prompt"]
     match = re.search(r'\{\n  "version": 2,.*?\n\}', prompt, re.DOTALL)
     assert match, "the prompt must embed a v2 example"
-    resolved = resolve_provider_config(json.loads(match.group(0)))
-    assert resolved.version == 2
-    assert resolved.poll.task_id_path == "$.data.task_id"
-    assert resolved.submit.idempotency_header == "Idempotency-Key"
+    example = json.loads(match.group(0))
+    resp = client.post("/api/settings/provider-mapping/validate", json={"provider_config": example})
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["valid"] is True, body
+    assert example["version"] == 2
+    assert example["poll"]["task_id_path"] == "$.data.task_id"
+    assert example["submit"]["idempotency_header"] == "Idempotency-Key"
 
 
 def test_mapping_validate_reports_schema_errors_with_paths(client):

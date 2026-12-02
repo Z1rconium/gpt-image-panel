@@ -1,0 +1,445 @@
+package r2
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"math"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/sync/errgroup"
+
+	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/config"
+	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/media"
+	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/utils"
+)
+
+// SyncEntry represents one filename-unique local gallery record to compare/sync.
+type SyncEntry struct {
+	ID       string
+	Filename string
+	Bytes    int64
+	SHA256   string
+}
+
+// SyncStateRow represents a confirmed remote object row written to r2_sync_state.
+type SyncStateRow struct {
+	Filename         string
+	SHA256           string
+	Bytes            int64
+	Key              string
+	ETag             string
+	LastRemoteSeenAt string
+}
+
+// ProgressCallback receives progress maps matching Python r2/sync.py.
+type ProgressCallback func(updates map[string]any)
+
+// StateRecorder persists confirmed synced rows in SQLite r2_sync_state.
+type StateRecorder func(ctx context.Context, rows []SyncStateRow) error
+
+// SyncOptions configures one SyncGalleryToR2 execution.
+type SyncOptions struct {
+	TotalCount    int64
+	FullReconcile bool
+	DryRun        bool
+	Concurrency   int
+	BatchSize     int
+	ImagesDir     string
+	ClientFactory func(EffectiveSettings, int) S3Client
+	ProgressCB    ProgressCallback
+	StateRecorder StateRecorder
+}
+
+type remoteKeyLookup struct {
+	keys            map[string]bool
+	etags           map[string]string
+	useHeadFallback bool
+}
+
+type localCandidate struct {
+	entry    SyncEntry
+	filename string
+	path     string
+	byteSize int64
+	key      string
+}
+
+type candidateOutcome struct {
+	candidate       localCandidate
+	uploaded        bool
+	skippedExisting bool
+	errMsg          string
+}
+
+func localCandidatesForBatch(eff EffectiveSettings, imagesDir string, batch []SyncEntry) ([]localCandidate, SyncResult, map[string]bool) {
+	candidates := make([]localCandidate, 0, len(batch))
+	var res SyncResult
+	candidateKeys := make(map[string]bool, len(batch))
+	for _, entry := range batch {
+		filename := strings.TrimSpace(entry.Filename)
+		if filename == "" {
+			res.MissingLocalCount++
+			res.ComparedCount++
+			continue
+		}
+		fullPath, ok := media.SafeImagePath(imagesDir, filename)
+		if !ok {
+			res.MissingLocalCount++
+			res.ComparedCount++
+			continue
+		}
+		info, err := os.Stat(fullPath)
+		if err != nil || !info.Mode().IsRegular() {
+			res.MissingLocalCount++
+			res.ComparedCount++
+			continue
+		}
+		byteSize := entry.Bytes
+		if byteSize <= 0 {
+			byteSize = info.Size()
+		}
+		key := eff.KeyPrefix + filename
+		candidates = append(candidates, localCandidate{
+			entry:    entry,
+			filename: filename,
+			path:     fullPath,
+			byteSize: byteSize,
+			key:      key,
+		})
+		candidateKeys[key] = true
+		res.BytesTotal += byteSize
+	}
+	return candidates, res, candidateKeys
+}
+
+func listRemoteKeys(
+	ctx context.Context,
+	client S3Client,
+	bucket, prefix string,
+	candidateKeys map[string]bool,
+	fallbackThreshold int,
+) (remoteKeyLookup, error) {
+	lookup := remoteKeyLookup{
+		keys:  make(map[string]bool),
+		etags: make(map[string]string),
+	}
+	scanned := 0
+	token := ""
+	for {
+		page, err := client.ListObjectsV2(ctx, bucket, prefix, token, 1000)
+		if err != nil {
+			return lookup, err
+		}
+		for _, item := range page.Objects {
+			if item.Key == "" {
+				continue
+			}
+			scanned++
+			if candidateKeys[item.Key] {
+				lookup.keys[item.Key] = true
+				if item.ETag != "" {
+					lookup.etags[item.Key] = item.ETag
+				}
+				if len(lookup.keys) == len(candidateKeys) {
+					return lookup, nil
+				}
+			}
+			if scanned >= fallbackThreshold {
+				lookup.useHeadFallback = true
+				return lookup, nil
+			}
+		}
+		if !page.IsTruncated || page.NextContinuationToken == "" {
+			break
+		}
+		token = page.NextContinuationToken
+	}
+	return lookup, nil
+}
+
+func headRemoteKeys(
+	ctx context.Context,
+	client S3Client,
+	bucket string,
+	candidateKeys map[string]bool,
+	concurrency int,
+) (remoteKeyLookup, error) {
+	lookup := remoteKeyLookup{
+		keys:  make(map[string]bool),
+		etags: make(map[string]string),
+	}
+	if len(candidateKeys) == 0 {
+		return lookup, nil
+	}
+	var mu sync.Mutex
+	eg, gCtx := errgroup.WithContext(ctx)
+	eg.SetLimit(concurrency)
+	for key := range candidateKeys {
+		k := key
+		eg.Go(func() error {
+			etag, err := client.HeadObject(gCtx, bucket, k)
+			if errors.Is(err, ErrObjectNotFound) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			mu.Lock()
+			lookup.keys[k] = true
+			if etag != "" {
+				lookup.etags[k] = etag
+			}
+			mu.Unlock()
+			return nil
+		})
+	}
+	if err := eg.Wait(); err != nil {
+		return remoteKeyLookup{}, err
+	}
+	return lookup, nil
+}
+
+func remoteKeyLookupForBatch(
+	ctx context.Context,
+	client S3Client,
+	bucket, keyPrefix string,
+	candidateKeys map[string]bool,
+	concurrency int,
+	fullReconcile bool,
+) (remoteKeyLookup, error) {
+	if len(candidateKeys) == 0 {
+		return remoteKeyLookup{keys: map[string]bool{}}, nil
+	}
+	if !fullReconcile || len(candidateKeys) <= RemoteHeadLookupThreshold {
+		return headRemoteKeys(ctx, client, bucket, candidateKeys, concurrency)
+	}
+	lookup, err := listRemoteKeys(ctx, client, bucket, keyPrefix, candidateKeys, RemoteListingFallbackThreshold)
+	if err != nil {
+		return lookup, err
+	}
+	if !lookup.useHeadFallback {
+		return lookup, nil
+	}
+	unresolved := make(map[string]bool)
+	for k := range candidateKeys {
+		if !lookup.keys[k] {
+			unresolved[k] = true
+		}
+	}
+	if len(unresolved) > 0 {
+		resolved, err := headRemoteKeys(ctx, client, bucket, unresolved, concurrency)
+		if err != nil {
+			return lookup, err
+		}
+		for k := range resolved.keys {
+			lookup.keys[k] = true
+		}
+		for k, v := range resolved.etags {
+			lookup.etags[k] = v
+		}
+	}
+	lookup.useHeadFallback = false
+	return lookup, nil
+}
+
+func metadataForEntry(entry SyncEntry, byteSize int64) map[string]string {
+	m := make(map[string]string)
+	if id := strings.TrimSpace(entry.ID); id != "" {
+		m["gallery-id"] = id
+	}
+	if sha := strings.TrimSpace(entry.SHA256); sha != "" {
+		m["sha256"] = sha
+	}
+	if byteSize > 0 {
+		m["bytes"] = strconv.FormatInt(byteSize, 10)
+	}
+	return m
+}
+
+// SyncGalleryToR2 reconciles local gallery files against Cloudflare R2 matching backend/app/integrations/r2/sync.py.
+func SyncGalleryToR2(
+	ctx context.Context,
+	cfg *config.Config,
+	rawSettings map[string]any,
+	batches <-chan []SyncEntry,
+	opts SyncOptions,
+) (SyncResult, error) {
+	eff, err := ResolveBackupSettings(ctx, cfg, rawSettings, true, true, nil)
+	if err != nil {
+		return SyncResult{}, err
+	}
+	concurrency := NormalizeConcurrency(opts.Concurrency)
+	var client S3Client
+	if opts.ClientFactory != nil {
+		client = opts.ClientFactory(eff, concurrency)
+	} else {
+		client = NewHTTPS3Client(eff, concurrency, nil)
+	}
+
+	knownTotal := max(int64(0), opts.TotalCount)
+	res := SyncResult{TotalCount: knownTotal}
+	var errorsList []string
+
+	publish := func(stage, message, lastFilename string) {
+		if opts.ProgressCB == nil {
+			return
+		}
+		progress := 100
+		if res.TotalCount > 0 {
+			ratio := float64(min(res.ComparedCount, res.TotalCount)) / float64(res.TotalCount)
+			progress = int(math.RoundToEven(ratio * 100.0))
+		}
+		updates := map[string]any{
+			"stage":                  stage,
+			"message":                message,
+			"progress":               progress,
+			"total_count":            res.TotalCount,
+			"compared_count":         res.ComparedCount,
+			"uploaded_count":         res.UploadedCount,
+			"pending_upload_count":   res.PendingUploadCount,
+			"skipped_existing_count": res.SkippedExistingCount,
+			"missing_local_count":    res.MissingLocalCount,
+			"failed_count":           res.FailedCount,
+			"bytes_total":            res.BytesTotal,
+			"bytes_uploaded":         res.BytesUploaded,
+		}
+		if lastFilename != "" {
+			updates["last_filename"] = lastFilename
+		}
+		opts.ProgressCB(updates)
+	}
+
+	publish("preparing", "Preparing local gallery candidates", "")
+
+	for batch := range batches {
+		if ctx.Err() != nil {
+			return res, ctx.Err()
+		}
+		candidates, batchRes, candidateKeys := localCandidatesForBatch(eff, opts.ImagesDir, batch)
+		res.MissingLocalCount += batchRes.MissingLocalCount
+		res.ComparedCount += batchRes.ComparedCount
+		res.BytesTotal += batchRes.BytesTotal
+		if knownTotal <= 0 {
+			res.TotalCount += int64(len(candidates)) + batchRes.MissingLocalCount
+		}
+
+		if len(candidates) == 0 {
+			publish("comparing", fmt.Sprintf("Compared %d gallery image(s)", res.ComparedCount), "")
+			continue
+		}
+
+		publish("listing_remote", "Checking existing R2 objects", "")
+		remoteKeys, err := remoteKeyLookupForBatch(ctx, client, eff.BucketName, eff.KeyPrefix, candidateKeys, concurrency, opts.FullReconcile)
+		if err != nil {
+			return res, err
+		}
+		publish("comparing", "Comparing local gallery with R2 objects", "")
+
+		if opts.DryRun {
+			for _, cand := range candidates {
+				if remoteKeys.keys[cand.key] {
+					res.SkippedExistingCount++
+				} else {
+					res.PendingUploadCount++
+				}
+				res.comparedInc(&res)
+				publish("preflight", fmt.Sprintf("Compared %d gallery image(s)", res.ComparedCount), "")
+			}
+			publish("checkpoint", "Checkpoint after "+candidates[len(candidates)-1].filename, candidates[len(candidates)-1].filename)
+			continue
+		}
+
+		confirmedRows := make([]SyncStateRow, 0, len(candidates))
+		var mu sync.Mutex
+		eg, gCtx := errgroup.WithContext(ctx)
+		eg.SetLimit(concurrency)
+
+		for _, c := range candidates {
+			cand := c
+			eg.Go(func() error {
+				var outcome candidateOutcome
+				mu.Lock()
+				alreadyRemote := remoteKeys.keys[cand.key]
+				mu.Unlock()
+				if alreadyRemote {
+					outcome = candidateOutcome{candidate: cand, skippedExisting: true}
+				} else {
+					ct := media.ImageContentTypeForFilename(filepath.Base(cand.path))
+					meta := metadataForEntry(cand.entry, cand.byteSize)
+					if uerr := client.PutObjectFile(gCtx, eff.BucketName, cand.key, cand.path, ct, meta); uerr != nil {
+						outcome = candidateOutcome{candidate: cand, errMsg: uerr.Error()}
+					} else {
+						outcome = candidateOutcome{candidate: cand, uploaded: true}
+					}
+				}
+
+				mu.Lock()
+				nowStr := utils.UTCNow(time.Now().UTC())
+				if outcome.skippedExisting {
+					res.SkippedExistingCount++
+					confirmedRows = append(confirmedRows, SyncStateRow{
+						Filename:         outcome.candidate.filename,
+						SHA256:           strings.TrimSpace(outcome.candidate.entry.SHA256),
+						Bytes:            outcome.candidate.byteSize,
+						Key:              outcome.candidate.key,
+						ETag:             remoteKeys.etags[outcome.candidate.key],
+						LastRemoteSeenAt: nowStr,
+					})
+				} else if outcome.uploaded {
+					remoteKeys.keys[outcome.candidate.key] = true
+					res.UploadedCount++
+					res.BytesUploaded += outcome.candidate.byteSize
+					confirmedRows = append(confirmedRows, SyncStateRow{
+						Filename:         outcome.candidate.filename,
+						SHA256:           strings.TrimSpace(outcome.candidate.entry.SHA256),
+						Bytes:            outcome.candidate.byteSize,
+						Key:              outcome.candidate.key,
+						LastRemoteSeenAt: nowStr,
+					})
+				} else {
+					res.FailedCount++
+					errorsList = append(errorsList, outcome.candidate.filename+": "+outcome.errMsg)
+				}
+				res.ComparedCount++
+				publish("uploading", fmt.Sprintf("Compared %d gallery image(s)", res.ComparedCount), "")
+				mu.Unlock()
+				return nil
+			})
+		}
+		if err := eg.Wait(); err != nil {
+			return res, err
+		}
+
+		publish("checkpoint", "Checkpoint after "+candidates[len(candidates)-1].filename, candidates[len(candidates)-1].filename)
+
+		if opts.StateRecorder != nil && len(confirmedRows) > 0 {
+			_ = opts.StateRecorder(ctx, confirmedRows)
+		}
+	}
+
+	if res.FailedCount > 0 {
+		sample := errorsList
+		more := ""
+		if len(sample) > 3 {
+			more = fmt.Sprintf("; %d more", len(sample)-3)
+			sample = sample[:3]
+		}
+		return res, &SyncError{
+			Message: fmt.Sprintf("R2 sync failed for %d image(s): %s%s", res.FailedCount, strings.Join(sample, "; "), more),
+			Result:  res,
+		}
+	}
+
+	publish("completed", "R2 sync completed", "")
+	return res, nil
+}
+
+func (r *SyncResult) comparedInc(_ *SyncResult) {
+	r.ComparedCount++
+}

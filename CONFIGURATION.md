@@ -81,11 +81,29 @@ For custom cost estimates, rates are USD per million tokens, for example:
 
 ## Image and build inputs
 
-- `GPT_IMAGE_PANEL_IMAGE`: Compose image selector; defaults to `ghcr.io/z1rconium/gpt-image-linux:v2.0.1`.
-- Docker build arguments `PYTHON_BASE_IMAGE` and `NODE_BASE_IMAGE` override pinned Python 3.12 slim and Node 24 Alpine images respectively; see `Dockerfile` for exact digests. `APP_VERSION` and `VCS_REF` build arguments set image labels. Docker Bake also accepts `IMAGE` and `TAG`; see `docker-bake.hcl`.
+- `GPT_IMAGE_PANEL_IMAGE`: Compose image selector; defaults to `ghcr.io/z1rconium/gpt-image-linux:v3.0.0-beta.1`.
+- Docker build arguments `GO_BASE_IMAGE`, `RUNTIME_BASE_IMAGE`, and `NODE_BASE_IMAGE` override the Go 1.24 Bookworm, Debian Bookworm slim, and Node 24 Alpine base images respectively; see `Dockerfile`. `APP_VERSION` and `VCS_REF` build arguments set image labels. Docker Bake also accepts `IMAGE` and `TAG`; see `docker-bake.hcl`.
 
-## Granian native options
+## Legacy Granian & healthcheck compatibility
 
-The image sets `GRANIAN_INTERFACE=asgi`, `GRANIAN_HOST=0.0.0.0`, `GRANIAN_PORT=9090`, `GRANIAN_LOOP=uvloop`, `GRANIAN_RUNTIME_THREADS=2`, `GRANIAN_RUNTIME_MODE=auto`, `GRANIAN_BACKPRESSURE=100`, `GRANIAN_BACKLOG=2048`, `GRANIAN_STATIC_PATH_ROUTE=/_app/immutable`, `GRANIAN_STATIC_PATH_MOUNT=/app/frontend/build/_app/immutable`, and `GRANIAN_STATIC_PATH_EXPIRES=31536000`. Granian supports its own environment options; to override any not listed in the table, explicitly add its name to the Compose service’s `environment` list. Keep `GRANIAN_WORKERS` consistent with the actual worker count.
+Since `v3.0.0`, the backend runs as a single multi-core Go binary (`/usr/local/bin/gpt-image-panel serve`). For drop-in compatibility with existing deployments:
+
+- `GRANIAN_HOST` (default `0.0.0.0`) and `GRANIAN_PORT` (default `9090`) continue to configure the HTTP listen address.
+- `GRANIAN_WORKERS` is accepted without error; values `> 1` log a one-time notice because the single Go process already utilizes all CPU cores. Any other `GRANIAN_*` variables are ignored with a one-time startup warning.
+- Compose healthchecks should use `["CMD", "/usr/local/bin/gpt-image-panel", "healthcheck"]`. A minimal Go-backed `/usr/local/bin/python` shim remains temporarily in the image solely to handle legacy `python -c "import urllib.request; urllib.request.urlopen('http://localhost:9090/health')"` healthchecks while logging a deprecation warning.
 
 Outbound host allowlists and internal tuning environment overrides were removed. Public-network URL validation and credential purpose/origin binding still apply. Retired database rows are preserved but ignored.
+
+## Go runtime optimizations & rollback switches
+
+Starting after `v3.0.0` (Phase 7 Go-native optimizations), internal runtime concurrency defaults scale automatically with `GOMAXPROCS` and single-binary / single-instance fast paths are enabled by default. Every optimization has an explicit environment rollback switch:
+
+- `GO_AUTO_CONTAINER_LIMITS` (default `true`): detects container cgroup v2/v1 memory and CPU quotas at startup when `GOMEMLIMIT` / `GOMAXPROCS` are unset, applying `GOMEMLIMIT = 85% * memory_limit` (leaving 15% headroom for libvips/SQLite CGO) and `GOMAXPROCS = min(NumCPU, cpu_quota)`. Set `false` to disable automatic container quota detection.
+- `GO_AUTO_CONCURRENCY_DEFAULTS` (default `true`): scales internal defaults from `runtime.GOMAXPROCS(0)` — `ImageCPUConcurrency` (`clamp(procs/2, 2, 8)` vs `2`), `ThumbnailCPUConcurrency` (`clamp(procs/2, 1, 4)` vs `1`), `FileIOConcurrency` (`clamp(procs, 4, 16)` vs `4`), and SQLite read pool size (`max(MaxActiveGenerateJobs/2+2, clamp(procs*2, 4, 16))` vs `max(4, MaxActiveGenerateJobs/2+2)`). Set `false` to restore fixed `v3.0.0` defaults.
+- `GO_SSE_INPROCESS_BUS` (default `true`): when `worker_heartbeats` shows only this instance active, `KeyedFeed` delivers SSE updates purely in-process with zero SQLite edge polling (automatically falling back to SQLite polling if a peer joins). Set `false` to force SQLite edge polling.
+- `GO_SSE_INMEMORY_LIMITER` (default `true`): in single-instance mode, tracks global/per-IP SSE connection quotas in memory instead of SQLite `sse_slots` rows (automatically falling back to SQLite if a peer joins). Set `false` to force SQLite `sse_slots`.
+- `GO_PROGRESS_GROUP_COMMIT` (default `true`): coalesces concurrent `image_job_units` progress writes (`2ms` window, max batch `32`) into single SQLite transactions while preserving per-unit `claim_token` fencing. Set `false` for one transaction per progress write.
+- `GO_STATIC_PRECOMPRESSED` (default `true`): serves precompressed `.br`/`.gz` static asset sidecars (excluding `index.html` and `Range` requests). Set `false` to serve uncompressed files / dynamic gzip only.
+- `GO_STATIC_EMBEDDED` (default `true`): when built with `-tags embed_frontend`, serves embedded `frontend/build` assets unless `FRONTEND_BUILD_DIR` is explicitly set. Set `false` to force serving from disk (`./frontend/build`).
+- `GO_PPROF_ADDR` (default empty): optional loopback-only listen address (e.g. `127.0.0.1:6060`) exposing `/debug/pprof/*` for CPU/heap profile capture; non-loopback addresses are rejected.
+- Docker build arguments (`Dockerfile` / `docker-bake.hcl`): `GO_PGO` (default `auto`, set `off` to disable profile-guided optimization using `backend-go/cmd/gpt-image-panel/default.pgo`) and `EMBED_FRONTEND` (default `true`, set `false` to omit `-tags embed_frontend`).
