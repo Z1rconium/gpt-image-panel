@@ -89,7 +89,7 @@ docker run -d --name gpt-image-panel \
 ```bash
 docker build \
   --build-arg GO_BASE_IMAGE=docker.m.daocloud.io/library/golang:1.24-bookworm \
-  --build-arg DEBIAN_BASE_IMAGE=docker.m.daocloud.io/library/debian:bookworm-slim \
+  --build-arg RUNTIME_BASE_IMAGE=docker.m.daocloud.io/library/debian:bookworm-slim \
   --build-arg NODE_BASE_IMAGE=docker.m.daocloud.io/library/node:24-alpine \
   -t gpt-image-panel .
 ```
@@ -140,14 +140,13 @@ Compose 只轉送 `docker-compose.yml` 中列出的變數。若密鑰登錄檔�
 | `DEFAULT_API_URL` / `DEFAULT_API_KEY` / `DEFAULT_API_PATH` | 預設上游預設。建議用 `${OPENAI_API_KEY}` 這類環境變數參照。 |
 | `PUBLIC_ORIGIN` / `ALLOWED_HOSTS` | 反向代理 Host/CSRF 強化，必須與實際網域名稱一致。 |
 | `MAX_ACTIVE_GENERATE_JOBS` / `MAX_QUEUED_GENERATE_JOBS` | 並行圖片單元上限與佇列容量（超出回傳 `429`）。 |
-| `GRANIAN_WORKERS` | Worker 行程數，應與實際行程數一致。 |
 | `IMAGES_DIR` / `DATA_DIR` / `DATABASE_FILE` / `LOG_LEVEL` | 儲存路徑與日誌。 |
 | `AI_ASSISTANT_*` / `PROMPT_OPTIMIZER_*` | Assistant 與最佳化器端點；Assistant 預設開啟。 |
 | `R2_*` / `NODEIMAGE_API_KEY` | 選用圖庫備份與 NodeImage 上傳。 |
 | `SECRET_REGISTRY_JSON` | 宣告 `${ENV_VAR}` 參照及其用途、來源綁定。 |
 | `ENABLE_METRICS` | 啟用 JSON/Prometheus 指標。 |
 
-開啟 `ENABLE_METRICS=true` 後，`/api/metrics` 會揭露 SQLite 協調診斷：`sqlite.write_txn`、`sqlite.write_lock_wait_ms`、`sqlite.write_txn_hold_ms`（隨 `MAX_ACTIVE_GENERATE_JOBS × GRANIAN_WORKERS` 成長時關注 p95）、`sqlite.busy_retries`，以及圖片單元租約健康度（`lease_renewed`、`lease_lost`、`unit_reclaimed`）。`lease_lost` 應保持為 0。
+開啟 `ENABLE_METRICS=true` 後，`/api/metrics` 會揭露 SQLite 協調診斷：`sqlite.write_txn`、`sqlite.write_lock_wait_ms`、`sqlite.write_txn_hold_ms`（隨 `MAX_ACTIVE_GENERATE_JOBS` 成長時關注 p95）、`sqlite.busy_retries`，以及圖片單元租約健康度（`lease_renewed`、`lease_lost`、`unit_reclaimed`）。`lease_lost` 應保持為 0。
 
 ## 使用方式
 
@@ -179,7 +178,7 @@ Compose 只轉送 `docker-compose.yml` 中列出的變數。若密鑰登錄檔�
 - SVG/GIF 僅用於生成——不支援參考圖、遮罩、標註、串流預覽或去色。SVG 限一個結果。
 - 內建 2.6 費率：文字輸入 $5/M、圖片輸入 $8/M、圖片輸出 $30/M tokens。SVG 另有創作者模型費用；無法取得時估算會標記為不完整。
 
-Docker 映像已包含 SVG 縮圖所需的 Cairo 執行環境。本機開發需先安裝 Cairo（`brew install cairo` 或 `apt-get install libcairo2`）。Apple Silicon 上若載入器找不到 Homebrew 的 Cairo，請以 `DYLD_FALLBACK_LIBRARY_PATH=/opt/homebrew/lib` 啟動後端。
+Docker 映像已包含 libvips/librsvg 執行環境。本機開發需安裝 libvips 與 librsvg 開發套件（如 `apt-get install libvips-dev`）；SVG 點陣化在沙箱子行程中執行。
 
 ### 遮罩編輯與貼回
 
@@ -230,22 +229,13 @@ Docker 映像已包含 SVG 縮圖所需的 Cairo 執行環境。本機開發需�
 ### 專案結構
 
 ```text
-backend/
-  app/
-    api/            # 公共 API 路由（contract_app.py）
-    core/           # 設定、Overall Config
-    integrations/   # 上游 API 用戶端
-    repositories/   # 持久化、SQLite 協調
-    runtime/        # 阻塞/並行輔助
-    schemas/        # DTO
-    services/       # 編排
-  tests/
-frontend/
-  src/lib/          # 可重用前端程式碼
-  src/routes/       # SvelteKit 路由
-  static/           # favicon
-  tests/
-deploy/nginx.conf
+backend-go/
+  cmd/gpt-image-panel/  # 單一執行檔：serve、migrate、healthcheck
+  internal/             # api、config、core、integrations、runtime、schemas、services、store
+backend/tests/          # 黑盒 HTTP 契約測試（pytest）
+contracts/              # 凍結的 v2 契約快照
+frontend/               # SvelteKit 應用（src/lib、src/routes、tests）
+deploy/                 # nginx.conf、多架構發布腳本
 Dockerfile  docker-compose.yml  .env.example
 ```
 
@@ -320,13 +310,7 @@ npm run test:e2e:perf
 
 ## 路線圖
 
-Python 至 Go 的後端遷移（`plan/go-backend-migration-plan.zh-CN.md`）已於 **`v3.0.0-beta.1` 完成生產執行環境切換**：
-
-- **P0–P5（已完成）**：L1/L2 契約與 golden 向量、Go 邊緣閘道、圖庫與存取查詢、基於 SQLite 租約的背景任務（libvips 縮圖、GC、匯入匯出、R2、NodeImage）、圖像生成核心、AI Assistant、Agent 與設定寫入。
-- **P6（已完成）**：Go 接管全部 43 個 SQLite schema 遷移（`EnsureSchema` / `gpt-image-panel migrate`）、純 Go 多階段 `Dockerfile`、`GRANIAN_*` 與 `python -c ... /health` 相容墊片、獨立黑箱 `pytest` 契約測試，並正式移除 Python 執行時期。
-- **P7（已完成，`v3.0.0-beta.1`）**：逐項 ADR（`plan/adr/0001`–`0006`）驅動的 Go 原生最佳化與獨立回滾開關——單執行個體行程內 SSE 匯流排與記憶體限流器（支援多執行個體自動降級 SQLite）、2ms 進度寫入 Group Commit、PGO 建置管線、`.br`/`.gz` 預壓縮與可選 `embed.FS` 單一執行檔靜態服務、`GOMAXPROCS` 並發預設值縮放、容器 cgroup `GOMEMLIMIT`/`GOMAXPROCS` 自動感測，以及 L7 真實後端 Playwright E2E 與 L8 k6/Go 基準驗證。
-
-Beta.2 保留行程內 SSE 事件匯流排，並使用共用 SQLite 統一管理各執行個體的連線配額。相容性與維運修正請參閱[更新日誌](CHANGELOG.md#v300-beta2)。
+Python 至 Go 的後端遷移已完成：自 **`v3.0.0-beta.1`** 起，正式執行環境為單一 Go 執行檔（SQLite schema 維持 43 版不變，`./data` 與 `./images` 可回退到 `v2.0.1`）。設計紀錄見 `plan/adr/`，各版本詳情見[更新日誌](CHANGELOG.md)。
 
 ## 授權條款
 

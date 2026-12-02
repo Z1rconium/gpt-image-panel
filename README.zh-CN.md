@@ -89,7 +89,7 @@ docker run -d --name gpt-image-panel \
 ```bash
 docker build \
   --build-arg GO_BASE_IMAGE=docker.m.daocloud.io/library/golang:1.24-bookworm \
-  --build-arg DEBIAN_BASE_IMAGE=docker.m.daocloud.io/library/debian:bookworm-slim \
+  --build-arg RUNTIME_BASE_IMAGE=docker.m.daocloud.io/library/debian:bookworm-slim \
   --build-arg NODE_BASE_IMAGE=docker.m.daocloud.io/library/node:24-alpine \
   -t gpt-image-panel .
 ```
@@ -140,14 +140,13 @@ Compose 只转发 `docker-compose.yml` 中列出的变量。若密钥注册表�
 | `DEFAULT_API_URL` / `DEFAULT_API_KEY` / `DEFAULT_API_PATH` | 默认上游预设。建议用 `${OPENAI_API_KEY}` 这类环境变量引用。 |
 | `PUBLIC_ORIGIN` / `ALLOWED_HOSTS` | 反向代理 Host/CSRF 加固，必须与实际域名一致。 |
 | `MAX_ACTIVE_GENERATE_JOBS` / `MAX_QUEUED_GENERATE_JOBS` | 并发图像单元上限与队列容量（超出返回 `429`）。 |
-| `GRANIAN_WORKERS` | Worker 进程数，应与实际进程数一致。 |
 | `IMAGES_DIR` / `DATA_DIR` / `DATABASE_FILE` / `LOG_LEVEL` | 存储路径与日志。 |
 | `AI_ASSISTANT_*` / `PROMPT_OPTIMIZER_*` | Assistant 与优化器端点；Assistant 默认开启。 |
 | `R2_*` / `NODEIMAGE_API_KEY` | 可选图库备份与 NodeImage 上传。 |
 | `SECRET_REGISTRY_JSON` | 声明 `${ENV_VAR}` 引用及其用途、来源绑定。 |
 | `ENABLE_METRICS` | 启用 JSON/Prometheus 指标。 |
 
-开启 `ENABLE_METRICS=true` 后，`/api/metrics` 会暴露 SQLite 协调诊断：`sqlite.write_txn`、`sqlite.write_lock_wait_ms`、`sqlite.write_txn_hold_ms`（随 `MAX_ACTIVE_GENERATE_JOBS × GRANIAN_WORKERS` 增长时关注 p95）、`sqlite.busy_retries`，以及图像单元租约健康度（`lease_renewed`、`lease_lost`、`unit_reclaimed`）。`lease_lost` 应保持为 0。
+开启 `ENABLE_METRICS=true` 后，`/api/metrics` 会暴露 SQLite 协调诊断：`sqlite.write_txn`、`sqlite.write_lock_wait_ms`、`sqlite.write_txn_hold_ms`（随 `MAX_ACTIVE_GENERATE_JOBS` 增长时关注 p95）、`sqlite.busy_retries`，以及图像单元租约健康度（`lease_renewed`、`lease_lost`、`unit_reclaimed`）。`lease_lost` 应保持为 0。
 
 ## 使用
 
@@ -179,7 +178,7 @@ Compose 只转发 `docker-compose.yml` 中列出的变量。若密钥注册表�
 - SVG/GIF 仅用于生成——不支持参考图、蒙版、标注、流式预览或去色。SVG 限一个结果。
 - 内置 2.6 费率：文本输入 $5/M、图像输入 $8/M、图像输出 $30/M tokens。SVG 另有创作者模型费用；无法获取时估算会标记为不完整。
 
-Docker 镜像已包含 SVG 缩略图所需的 Cairo 运行时。本地开发需先安装 Cairo（`brew install cairo` 或 `apt-get install libcairo2`）。Apple Silicon 上若加载器找不到 Homebrew 的 Cairo，请以 `DYLD_FALLBACK_LIBRARY_PATH=/opt/homebrew/lib` 启动后端。
+Docker 镜像已包含 libvips/librsvg 运行时。本地开发需安装 libvips 与 librsvg 开发包（如 `apt-get install libvips-dev`）；SVG 栅格化在沙箱子进程中运行。
 
 ### 蒙版编辑与贴回
 
@@ -230,22 +229,13 @@ Docker 镜像已包含 SVG 缩略图所需的 Cairo 运行时。本地开发需�
 ### 项目结构
 
 ```text
-backend/
-  app/
-    api/            # 公共 API 路由（contract_app.py）
-    core/           # 设置、Overall Config
-    integrations/   # 上游 API 客户端
-    repositories/   # 持久化、SQLite 协调
-    runtime/        # 阻塞/并发辅助
-    schemas/        # DTO
-    services/       # 编排
-  tests/
-frontend/
-  src/lib/          # 可复用前端代码
-  src/routes/       # SvelteKit 路由
-  static/           # favicon
-  tests/
-deploy/nginx.conf
+backend-go/
+  cmd/gpt-image-panel/  # 单一二进制：serve、migrate、healthcheck
+  internal/             # api、config、core、integrations、runtime、schemas、services、store
+backend/tests/          # 黑盒 HTTP 契约测试（pytest）
+contracts/              # 冻结的 v2 契约快照
+frontend/               # SvelteKit 应用（src/lib、src/routes、tests）
+deploy/                 # nginx.conf、多架构发布脚本
 Dockerfile  docker-compose.yml  .env.example
 ```
 
@@ -320,13 +310,7 @@ npm run test:e2e:perf
 
 ## 路线图
 
-Python 至 Go 的后端迁移（`plan/go-backend-migration-plan.zh-CN.md`）已于 **`v3.0.0-beta.1` 完成生产运行时切换**：
-
-- **P0–P5（已完成）**：L1/L2 契约与 golden 向量、Go 边缘网关、图库与访问读接口、基于 SQLite 租约的后台调度（libvips 缩略图、GC、导入导出、R2、NodeImage）、图像生成核心、AI Assistant、Agent 与设置写入。
-- **P6（已完成）**：Go 接管全部 43 个 SQLite schema 迁移（`EnsureSchema` / `gpt-image-panel migrate`）、纯 Go 多阶段 `Dockerfile`、`GRANIAN_*` 与 `python -c ... /health` 兼容垫片、独立黑盒 `pytest` 契约测试，并正式移除 Python 运行时。
-- **P7（已完成，`v3.0.0-beta.1`）**：逐项 ADR（`plan/adr/0001`–`0006`）驱动的 Go 原生优化与独立回滚开关——单实例进程内 SSE 总线与内存限流器（支持多实例自动降级 SQLite）、2ms 进度写入 Group Commit、PGO 构建管线、`.br`/`.gz` 预压缩与可选 `embed.FS` 单二进制静态服务、`GOMAXPROCS` 并发默认值缩放、容器 cgroup `GOMEMLIMIT`/`GOMAXPROCS` 自感知，以及 L7 实时后端 Playwright E2E 与 L8 k6/Go 基准验证。
-
-Beta.2 保留进程内 SSE 事件总线，并使用共享 SQLite 统一管理各实例的连接配额。兼容性与运维修复见[更新日志](CHANGELOG.md#v300-beta2)。
+Python 至 Go 的后端迁移已完成：自 **`v3.0.0-beta.1`** 起，生产运行时为单一 Go 二进制（SQLite schema 保持 43 版不变，`./data` 与 `./images` 可回退到 `v2.0.1`）。设计记录见 `plan/adr/`，各版本详情见[更新日志](CHANGELOG.md)。
 
 ## 许可证
 

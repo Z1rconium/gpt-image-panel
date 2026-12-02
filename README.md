@@ -89,7 +89,7 @@ The multi-stage image compiles the frontend bundle and a CGO-enabled Go binary w
 ```bash
 docker build \
   --build-arg GO_BASE_IMAGE=docker.m.daocloud.io/library/golang:1.24-bookworm \
-  --build-arg DEBIAN_BASE_IMAGE=docker.m.daocloud.io/library/debian:bookworm-slim \
+  --build-arg RUNTIME_BASE_IMAGE=docker.m.daocloud.io/library/debian:bookworm-slim \
   --build-arg NODE_BASE_IMAGE=docker.m.daocloud.io/library/node:24-alpine \
   -t gpt-image-panel .
 ```
@@ -140,14 +140,13 @@ Common variables:
 | `DEFAULT_API_URL` / `DEFAULT_API_KEY` / `DEFAULT_API_PATH` | Default upstream preset. Prefer env refs such as `${OPENAI_API_KEY}`. |
 | `PUBLIC_ORIGIN` / `ALLOWED_HOSTS` | Reverse-proxy Host/CSRF hardening; must match the deployed domain. |
 | `MAX_ACTIVE_GENERATE_JOBS` / `MAX_QUEUED_GENERATE_JOBS` | Running image-unit limit and queue capacity (new jobs return `429` beyond it). |
-| `GRANIAN_WORKERS` | Worker process count; set equal to the actual process count. |
 | `IMAGES_DIR` / `DATA_DIR` / `DATABASE_FILE` / `LOG_LEVEL` | Storage paths and logging. |
 | `AI_ASSISTANT_*` / `PROMPT_OPTIMIZER_*` | Assistant and optimizer endpoints; Assistant is on by default. |
 | `R2_*` / `NODEIMAGE_API_KEY` | Optional gallery backup and NodeImage uploads. |
 | `SECRET_REGISTRY_JSON` | Declares `${ENV_VAR}` references with purpose and origin bindings. |
 | `ENABLE_METRICS` | Enables JSON/Prometheus metrics. |
 
-With `ENABLE_METRICS=true`, `/api/metrics` exposes SQLite coordination diagnostics: `sqlite.write_txn`, `sqlite.write_lock_wait_ms`, `sqlite.write_txn_hold_ms` (watch p95 as `MAX_ACTIVE_GENERATE_JOBS × GRANIAN_WORKERS` grows), `sqlite.busy_retries`, and image-unit lease health (`lease_renewed`, `lease_lost`, `unit_reclaimed`). `lease_lost` should stay at zero.
+With `ENABLE_METRICS=true`, `/api/metrics` exposes SQLite coordination diagnostics: `sqlite.write_txn`, `sqlite.write_lock_wait_ms`, `sqlite.write_txn_hold_ms` (watch p95 as `MAX_ACTIVE_GENERATE_JOBS` grows), `sqlite.busy_retries`, and image-unit lease health (`lease_renewed`, `lease_lost`, `unit_reclaimed`). `lease_lost` should stay at zero.
 
 ## Usage
 
@@ -179,7 +178,7 @@ Choose `gpt-image-2.6-flare` for fast iteration or `gpt-image-2.6-sunburst` for 
 - SVG/GIF are generation-only — no reference inputs, masks, markup, streaming previews, or chroma removal. SVG is limited to one result.
 - Built-in 2.6 rates: $5/M text input, $8/M image input, $30/M image output tokens. SVG also has authoring-model charges; when unavailable, the estimate is marked incomplete.
 
-Docker includes the Cairo runtime needed for SVG thumbnails. For local development install Cairo first (`brew install cairo`, or `apt-get install libcairo2`). On Apple Silicon, if the loader can't find Homebrew Cairo, start the backend with `DYLD_FALLBACK_LIBRARY_PATH=/opt/homebrew/lib`.
+The Docker image bundles the libvips/librsvg runtime. Local development needs libvips and librsvg dev packages (e.g. `apt-get install libvips-dev`); SVG rasterization runs in a sandboxed subprocess.
 
 ### Mask editing and paste-back
 
@@ -230,22 +229,13 @@ Partial frames live only in server memory (`PREVIEW_CACHE_MAX_ENTRY_MB` / `PREVI
 ### Project structure
 
 ```text
-backend/
-  app/
-    api/            # public API routing (contract_app.py)
-    core/           # settings, overall config
-    integrations/   # upstream API clients
-    repositories/   # persistence, SQLite coordination
-    runtime/        # blocking/concurrency helpers
-    schemas/        # DTOs
-    services/       # orchestration
-  tests/
-frontend/
-  src/lib/          # reusable frontend code
-  src/routes/       # SvelteKit routes
-  static/           # favicon
-  tests/
-deploy/nginx.conf
+backend-go/
+  cmd/gpt-image-panel/  # single binary: serve, migrate, healthcheck
+  internal/             # api, config, core, integrations, runtime, schemas, services, store
+backend/tests/          # black-box HTTP contract tests (pytest)
+contracts/              # frozen v2 contract snapshots
+frontend/               # SvelteKit app (src/lib, src/routes, tests)
+deploy/                 # nginx.conf, multi-arch release scripts
 Dockerfile  docker-compose.yml  .env.example
 ```
 
@@ -320,13 +310,7 @@ If Playwright browsers are missing: `npm --prefix frontend exec playwright insta
 
 ## Roadmap
 
-The Python-to-Go backend migration (`plan/go-backend-migration-plan.zh-CN.md`) switched the production runtime in **`v3.0.0-beta.1`**:
-
-- **P0–P5 (Complete)**: L1/L2 contracts & golden vectors, Go edge gateway, gallery/access reads, SQLite-leased background dispatchers (libvips thumbnails, GC, export/import, R2, NodeImage), image generation core, AI Assistant, Agent, and settings.
-- **P6 (Complete)**: Go took over all 43 SQLite schema migrations (`EnsureSchema` / `gpt-image-panel migrate`), pure-Go multi-stage `Dockerfile`, legacy `GRANIAN_*` & `python -c ... /health` compatibility shims, black-box `pytest` contract suite, and removal of the Python runtime.
-- **P7 (Complete, `v3.0.0-beta.1`)**: Go-native optimizations behind per-item ADRs (`plan/adr/0001`–`0006`) and rollback switches — single-instance in-process SSE bus & memory slot limiter with automatic SQLite multi-instance fallback, 2ms progress-write group commit, PGO build pipeline, `.br`/`.gz` precompressed & optional `embed.FS` static serving, `GOMAXPROCS`-scaled concurrency defaults, container cgroup `GOMEMLIMIT`/`GOMAXPROCS` auto-tuning, L7 live-backend Playwright E2E, and L8 k6/Go benchmarks.
-
-Beta.2 keeps the in-process SSE event bus and coordinates connection quotas through SQLite across all replicas. See the [changelog](CHANGELOG.md#v300-beta2) for compatibility and operational fixes.
+The Python-to-Go backend migration is complete: since **`v3.0.0-beta.1`** the production runtime is a single Go binary (SQLite schema unchanged at version 43, so `./data` and `./images` stay reversible to `v2.0.1`). Design records are in `plan/adr/`; per-release details are in the [changelog](CHANGELOG.md).
 
 ## License
 
