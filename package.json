@@ -7,6 +7,10 @@
     "test:contract": ".venv/bin/python -m pytest backend/tests -q",
     "test:e2e": "npm --prefix frontend run test:e2e",
     "test:e2e:live": "npm --prefix frontend run test:e2e:live",
-    "test:e2e:perf": "npm --prefix frontend run test:e2e:perf"
+    "test:e2e:perf": "npm --prefix frontend run test:e2e:perf",
+    "docker:setup": "./deploy/docker-release.sh --setup-only",
+    "docker:build": "./deploy/docker-release.sh --local",
+    "docker:build:arm64": "./deploy/docker-release.sh --local-arm64",
+    "docker:release": "./deploy/docker-release.sh --push"
   }
 }

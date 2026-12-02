@@ -40,6 +40,14 @@ variable "EMBED_FRONTEND" {
   default = "true"
 }
 
+variable "APT_MIRROR" {
+  default = ""
+}
+
+variable "GOPROXY" {
+  default = ""
+}
+
 target "_common" {
   context    = "."
   dockerfile = "Dockerfile"
@@ -48,6 +56,8 @@ target "_common" {
     VCS_REF        = VCS_REF
     GO_PGO         = GO_PGO
     EMBED_FRONTEND = EMBED_FRONTEND
+    APT_MIRROR     = APT_MIRROR
+    GOPROXY        = GOPROXY
   }
   # Attestation manifests would show up as unknown/unknown platforms on GHCR.
   attest = [
@@ -100,4 +110,12 @@ target "local" {
   inherits  = ["_common"]
   platforms = ["linux/amd64"]
   tags      = ["gpt-image-panel:${TAG}"]
+}
+
+// Single-platform cross-compiled arm64 image loaded locally for QEMU verification:
+//   docker buildx bake --load local-arm64
+target "local-arm64" {
+  inherits  = ["_common"]
+  platforms = ["linux/arm64"]
+  tags      = ["gpt-image-panel:${TAG}-arm64"]
 }
