@@ -487,9 +487,7 @@ func (c *Client) consumeSSEStream(
 		}
 		if strings.HasPrefix(line, "data:") {
 			val := strings.TrimPrefix(line, "data:")
-			if strings.HasPrefix(val, " ") {
-				val = val[1:]
-			}
+			val = strings.TrimPrefix(val, " ")
 			dataLines = append(dataLines, val)
 		}
 	}

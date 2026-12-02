@@ -378,7 +378,7 @@ func (s *Service) executeTurn(baseCtx context.Context, turnID string) {
 		}
 	}()
 
-	status := "failed"
+	var status string
 	var errMsg string
 
 	err = func() error {

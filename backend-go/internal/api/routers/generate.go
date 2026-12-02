@@ -162,7 +162,7 @@ func (h *GenerateHandler) handleRestoreLayer(w http.ResponseWriter, r *http.Requ
 	}
 	_ = r.ParseMultipartForm(1 << 20)
 	if r.MultipartForm != nil {
-		defer r.MultipartForm.RemoveAll()
+		defer func() { _ = r.MultipartForm.RemoveAll() }()
 	}
 	sourceSHA256 := r.FormValue("source_sha256")
 	galleryID := r.FormValue("gallery_image_id")

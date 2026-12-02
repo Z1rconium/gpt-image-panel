@@ -76,12 +76,11 @@ type Service struct {
 
 	kickCh chan struct{}
 
-	mu              sync.Mutex
-	jobs            map[string]generation.GenerateJobStatus
-	lastPersistAt   map[string]time.Time
-	previews        map[string]map[previewSlotKey]PreviewFrame
-	previewOrder    []previewSlotKeyWithJob
-	previewTotalLen int64
+	mu            sync.Mutex
+	jobs          map[string]generation.GenerateJobStatus
+	lastPersistAt map[string]time.Time
+	previews      map[string]map[previewSlotKey]PreviewFrame
+	previewOrder  []previewSlotKeyWithJob
 
 	sseMu        sync.Mutex
 	jobFeed      *ssefeed.KeyedFeed

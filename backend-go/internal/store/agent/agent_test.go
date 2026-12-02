@@ -1,8 +1,11 @@
 package agent
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"image"
+	"image/png"
 	"path/filepath"
 	"testing"
 	"time"
@@ -52,8 +55,11 @@ func TestAgentStoreConversationTurnBranchEventsAndLeases(t *testing.T) {
 	ctx := context.Background()
 
 	// Create gallery image & asset pack collection
-	png := []byte("\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15c4\x00\x00\x00\rIDATx\xdac\xfc\xff\xff?\x00\x05\xfe\x02\xfeA\xcf\x1f\x9f\x00\x00\x00\x00IEND\xaeB`\x82")
-	_, err := gal.AddToGallery(ctx, png, "img-a", "hero sprite", "1x1", "hero.png", nil)
+	var pngBuf bytes.Buffer
+	if err := png.Encode(&pngBuf, image.NewNRGBA(image.Rect(0, 0, 1, 1))); err != nil {
+		t.Fatalf("png.Encode: %v", err)
+	}
+	_, err := gal.AddToGallery(ctx, pngBuf.Bytes(), "img-a", "hero sprite", "1x1", "hero.png", nil)
 	if err != nil {
 		t.Fatalf("AddToGallery: %v", err)
 	}

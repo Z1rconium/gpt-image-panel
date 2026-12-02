@@ -3,7 +3,6 @@ package middleware
 import (
 	"log/slog"
 	"net/http"
-	"net/netip"
 	"regexp"
 	"strings"
 	"time"
@@ -247,8 +246,4 @@ func AccessControl(cfgStore *config.Store, logger *slog.Logger, opts ...AccessCo
 			next.ServeHTTP(hooked, r)
 		})
 	}
-}
-
-func isTrustedProxyWithNets(peerIP string, cfg *config.Config, networks []netip.Prefix) bool {
-	return security.IsTrustedProxy(peerIP, cfg.TrustProxyHeaders, networks)
 }

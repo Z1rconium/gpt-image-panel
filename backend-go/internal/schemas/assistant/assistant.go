@@ -12,7 +12,6 @@ import (
 var (
 	allowedTargetLanguages       = []string{"en", "zh-CN", "same"}
 	allowedBinaryTargetLanguages = []string{"en", "zh-CN"}
-	allowedPromptCheckSeverities = []string{"error", "warning", "info"}
 )
 
 // AssistantHealthResponse mirrors AssistantHealthResponse in app/schemas/assistant.py.

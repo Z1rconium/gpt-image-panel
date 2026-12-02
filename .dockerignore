@@ -11,6 +11,7 @@ frontend/playwright-report/
 frontend/.playwright-browsers/
 .venv/
 .pytest_cache/
+backend-go/bin/
 data/
 images/
 test-results/

@@ -62,7 +62,7 @@ func (h *EditsHandler) handleEdit(w http.ResponseWriter, r *http.Request, galler
 			return
 		}
 		if r.MultipartForm != nil {
-			defer r.MultipartForm.RemoveAll()
+			defer func() { _ = r.MultipartForm.RemoveAll() }()
 		}
 		form = r.MultipartForm
 	}

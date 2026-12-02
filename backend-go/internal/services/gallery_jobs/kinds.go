@@ -117,16 +117,8 @@ func domainNotFound(detail string) error {
 	return coreerrors.New(404, detail)
 }
 
-func domainConflict(detail string) error {
-	return coreerrors.New(409, detail)
-}
-
 func domainRateLimited(detail string) error {
 	return coreerrors.New(429, detail)
-}
-
-func domainBadRequest(detail string) error {
-	return coreerrors.New(400, detail)
 }
 
 func domainUnprocessable(detail string) error {

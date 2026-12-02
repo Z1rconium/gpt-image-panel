@@ -134,21 +134,6 @@ func (g *gzipResponseWriter) WriteHeader(statusCode int) {
 	}
 }
 
-func (g *gzipResponseWriter) commitPassthrough() {
-	if g.mode != gzipModePending {
-		return
-	}
-	g.mode = gzipModePassthrough
-	if g.statusCode == 0 {
-		g.statusCode = http.StatusOK
-	}
-	g.w.WriteHeader(g.statusCode)
-	if g.buf.Len() > 0 {
-		_, _ = g.w.Write(g.buf.Bytes())
-		g.buf.Reset()
-	}
-}
-
 func (g *gzipResponseWriter) commitGZip() error {
 	g.mode = gzipModeActive
 	if g.statusCode == 0 {

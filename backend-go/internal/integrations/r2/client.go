@@ -160,7 +160,7 @@ func (c *HTTPS3Client) signAndDo(
 
 	var bodyRC io.ReadCloser
 	var contentLen int64
-	payloadHash := "UNSIGNED-PAYLOAD"
+	var payloadHash string
 	if bodyFactory != nil {
 		var err error
 		bodyRC, contentLen, payloadHash, err = bodyFactory()

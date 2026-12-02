@@ -38,7 +38,7 @@ func makeP4RouterPNG(t *testing.T, rgba color.RGBA) []byte {
 	img := image.NewNRGBA(image.Rect(0, 0, 16, 16))
 	for y := 0; y < 16; y++ {
 		for x := 0; x < 16; x++ {
-			img.SetNRGBA(x, y, color.NRGBA{R: rgba.R, G: rgba.G, B: rgba.B, A: rgba.A})
+			img.SetNRGBA(x, y, color.NRGBA(rgba))
 		}
 	}
 	var buf bytes.Buffer

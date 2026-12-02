@@ -219,10 +219,8 @@ func IterBoundedSSEJSONEvents(
 
 // ParseUpstreamJSONResponse spools a bounded upstream JSON/error response and decodes it into a map.
 func ParseUpstreamJSONResponse(resp *http.Response, apiPath string, progress ProgressFunc, secrets ...string) (map[string]any, string, error) {
+	// maxBytes enforced by caller when known; see ParseUpstreamJSONResponseBounded.
 	maxBytes := int64(16) * 1024 * 1024
-	if ct := resp.Request; ct != nil {
-		// maxBytes enforced by caller when known; see ParseUpstreamJSONResponseBounded
-	}
 	return ParseUpstreamJSONResponseBounded(resp, maxBytes, apiPath, progress, secrets...)
 }
 
