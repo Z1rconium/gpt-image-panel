@@ -37,6 +37,10 @@ func seedAgentServiceEnv(t *testing.T, maxActive int) (*config.Store, *settingss
 			return dbPath, true
 		case "DATA_DIR":
 			return dir, true
+		case "IMAGES_DIR":
+			return filepath.Join(dir, "images"), true
+		case "MASKS_DIR":
+			return filepath.Join(dir, "masks"), true
 		case "ALLOW_UNAUTHENTICATED":
 			return "true", true
 		case "ALLOW_PLAINTEXT_SECRETS":

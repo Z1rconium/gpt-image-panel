@@ -1,5 +1,10 @@
 # Changelog
 
+## v3.0.0-beta.4
+
+- Fix Agent image generation and edit tasks failing with `partial_images - Input should be greater than or equal to 1` (#16) by routing `runImage` through `generation.ParseGenerateObject` / `generation.ParseEditObject` (restoring `partial_images` defaults, `output_compression` normalization for JPEG/WebP, and pre-enqueue validation), with strengthened end-to-end Agent image tests.
+- Remove retired `GRANIAN_WORKERS` forwarding from `docker-compose.yml` and document Docker bind mount permissions.
+
 ## v3.0.0-beta.3
 
 - Fix upstream image extraction when `response_format=url` returns a `data:image/...;base64,` data URL in the `url` field (and strip accidental data URL prefixes in `b64_json`) instead of failing with `Only HTTPS URLs are allowed for image URLs`, while preserving strict HTTPS/SSRF validation for network URLs and redirects, sequential memory-bounded multi-image decoding, and `decoding_b64_json` progress reporting.
