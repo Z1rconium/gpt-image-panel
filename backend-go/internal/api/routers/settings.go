@@ -32,9 +32,8 @@ func (h *SettingsHandler) GetSettings(w http.ResponseWriter, r *http.Request) {
 
 // UpdateSettings handles POST /api/settings.
 func (h *SettingsHandler) UpdateSettings(w http.ResponseWriter, r *http.Request) {
-	raw, err := readRequestBody(r)
-	if err != nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusBadRequest, "", "Failed to read request body", nil)
+	raw, ok := readJSONBody(w, r, h.cfgStore)
+	if !ok {
 		return
 	}
 	req, err := settingsschema.DecodeSettingsRequest(raw, h.cfgStore.Load())
@@ -62,9 +61,8 @@ func (h *SettingsHandler) GetOverallConfig(w http.ResponseWriter, r *http.Reques
 
 // UpdateOverallConfig handles PUT /api/settings/overall-config.
 func (h *SettingsHandler) UpdateOverallConfig(w http.ResponseWriter, r *http.Request) {
-	raw, err := readRequestBody(r)
-	if err != nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusBadRequest, "", "Failed to read request body", nil)
+	raw, ok := readJSONBody(w, r, h.cfgStore)
+	if !ok {
 		return
 	}
 	req, err := settingsschema.DecodeOverallConfigUpdateRequest(raw)
@@ -82,9 +80,8 @@ func (h *SettingsHandler) UpdateOverallConfig(w http.ResponseWriter, r *http.Req
 
 // CreatePreset handles POST /api/settings/presets.
 func (h *SettingsHandler) CreatePreset(w http.ResponseWriter, r *http.Request) {
-	raw, err := readRequestBody(r)
-	if err != nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusBadRequest, "", "Failed to read request body", nil)
+	raw, ok := readJSONBody(w, r, h.cfgStore)
+	if !ok {
 		return
 	}
 	req, err := settingsschema.DecodePresetCreateRequest(raw, h.cfgStore.Load())
@@ -102,9 +99,8 @@ func (h *SettingsHandler) CreatePreset(w http.ResponseWriter, r *http.Request) {
 
 // ExportPreset handles POST /api/settings/presets/export.
 func (h *SettingsHandler) ExportPreset(w http.ResponseWriter, r *http.Request) {
-	raw, err := readRequestBody(r)
-	if err != nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusBadRequest, "", "Failed to read request body", nil)
+	raw, ok := readJSONBody(w, r, h.cfgStore)
+	if !ok {
 		return
 	}
 	req, err := settingsschema.DecodePresetExportRequest(raw)
@@ -122,9 +118,8 @@ func (h *SettingsHandler) ExportPreset(w http.ResponseWriter, r *http.Request) {
 
 // PreviewImportPresets handles POST /api/settings/presets/import/preview.
 func (h *SettingsHandler) PreviewImportPresets(w http.ResponseWriter, r *http.Request) {
-	raw, err := readRequestBody(r)
-	if err != nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusBadRequest, "", "Failed to read request body", nil)
+	raw, ok := readJSONBody(w, r, h.cfgStore)
+	if !ok {
 		return
 	}
 	req, err := settingsschema.DecodePresetImportPreviewRequest(raw)
@@ -142,9 +137,8 @@ func (h *SettingsHandler) PreviewImportPresets(w http.ResponseWriter, r *http.Re
 
 // ImportPresets handles POST /api/settings/presets/import.
 func (h *SettingsHandler) ImportPresets(w http.ResponseWriter, r *http.Request) {
-	raw, err := readRequestBody(r)
-	if err != nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusBadRequest, "", "Failed to read request body", nil)
+	raw, ok := readJSONBody(w, r, h.cfgStore)
+	if !ok {
 		return
 	}
 	req, err := settingsschema.DecodePresetImportApplyRequest(raw)
@@ -162,9 +156,8 @@ func (h *SettingsHandler) ImportPresets(w http.ResponseWriter, r *http.Request) 
 
 // ReorderPresets handles PUT /api/settings/presets/order.
 func (h *SettingsHandler) ReorderPresets(w http.ResponseWriter, r *http.Request) {
-	raw, err := readRequestBody(r)
-	if err != nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusBadRequest, "", "Failed to read request body", nil)
+	raw, ok := readJSONBody(w, r, h.cfgStore)
+	if !ok {
 		return
 	}
 	req, err := settingsschema.DecodePresetOrderRequest(raw)
@@ -205,9 +198,8 @@ func (h *SettingsHandler) ActivatePreset(w http.ResponseWriter, r *http.Request)
 // CheckPresetHealth handles POST /api/settings/presets/{preset_id}/health.
 func (h *SettingsHandler) CheckPresetHealth(w http.ResponseWriter, r *http.Request) {
 	presetID := r.PathValue("preset_id")
-	raw, err := readRequestBody(r)
-	if err != nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusBadRequest, "", "Failed to read request body", nil)
+	raw, ok := readJSONBody(w, r, h.cfgStore)
+	if !ok {
 		return
 	}
 	req, err := settingsschema.DecodeCredentialProbeRequest(raw)
@@ -225,9 +217,8 @@ func (h *SettingsHandler) CheckPresetHealth(w http.ResponseWriter, r *http.Reque
 
 // CheckR2Health handles POST /api/settings/r2/health.
 func (h *SettingsHandler) CheckR2Health(w http.ResponseWriter, r *http.Request) {
-	raw, err := readRequestBody(r)
-	if err != nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusBadRequest, "", "Failed to read request body", nil)
+	raw, ok := readJSONBody(w, r, h.cfgStore)
+	if !ok {
 		return
 	}
 	req, err := settingsschema.DecodeR2BackupSettingsRequest(raw, h.cfgStore.Load())
@@ -250,9 +241,8 @@ func (h *SettingsHandler) GetProviderMappingPrompt(w http.ResponseWriter, r *htt
 
 // ValidateProviderMapping handles POST /api/settings/provider-mapping/validate.
 func (h *SettingsHandler) ValidateProviderMapping(w http.ResponseWriter, r *http.Request) {
-	raw, err := readRequestBody(r)
-	if err != nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusBadRequest, "", "Failed to read request body", nil)
+	raw, ok := readJSONBody(w, r, h.cfgStore)
+	if !ok {
 		return
 	}
 	req, err := settingsschema.DecodeProviderMappingValidateRequest(raw)

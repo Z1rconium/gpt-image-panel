@@ -252,133 +252,40 @@ func TestKeyedFeedInProcessBusAndMultiInstanceFallback(t *testing.T) {
 	feed.Wait()
 }
 
-func TestSSELimiterInMemoryModeLimitsAndFallback(t *testing.T) {
+func TestSSELimiterSharesSlotsAcrossInstances(t *testing.T) {
 	t.Parallel()
 	cfgStore, coord, m, cleanup := openSSETestDB(t, nil)
 	defer cleanup()
 
 	cfg := cfgStore.Load().Clone()
-	cfg.MaxSSESubscribersPerIP = 2
-	cfg.MaxSSESubscribersGlobal = 3
+	cfg.MaxSSESubscribersPerIP = 1
+	cfg.MaxSSESubscribersGlobal = 2
 	cfgStore.Swap(cfg)
 
-	topo := NewInstanceTopology("go-self-1", 60*time.Second)
-	topo.UpdateOtherWorkers(0) // Single-instance mode
-
-	lim := NewLimiter(cfgStore, coord, m)
-	lim.SetTopology(topo)
-
 	ctx := context.Background()
-	c1, err := OpenConnection(ctx, lim, "1.1.1.1")
+	first := NewLimiter(cfgStore, coord, m)
+	peer := NewLimiter(cfgStore, coord, m)
+	conn, err := OpenConnection(ctx, first, "192.0.2.1")
 	if err != nil {
-		t.Fatalf("OpenConnection 1: %v", err)
+		t.Fatal(err)
 	}
-	c2, err := OpenConnection(ctx, lim, "1.1.1.1")
+	defer conn.Close(ctx)
+
+	if _, err := OpenConnection(ctx, peer, "192.0.2.1"); err == nil {
+		t.Fatal("peer must count the first instance's slot for this IP")
+	}
+	peerConn, err := OpenConnection(ctx, peer, "192.0.2.2")
 	if err != nil {
-		t.Fatalf("OpenConnection 2: %v", err)
+		t.Fatal(err)
 	}
-	// Per-IP limit (2) blocks 3rd from 1.1.1.1.
-	if _, err := OpenConnection(ctx, lim, "1.1.1.1"); err == nil {
-		t.Fatal("expected per-IP 429 rejection in in-memory mode")
+	defer peerConn.Close(ctx)
+	if _, err := OpenConnection(ctx, first, "192.0.2.3"); err == nil {
+		t.Fatal("first instance must count the peer's slot toward the global limit")
 	}
-	// Different IP succeeds (global count = 3).
-	c3, err := OpenConnection(ctx, lim, "2.2.2.2")
+	peerConn.Close(ctx)
+	replacement, err := OpenConnection(ctx, first, "192.0.2.3")
 	if err != nil {
-		t.Fatalf("OpenConnection 3: %v", err)
+		t.Fatal(err)
 	}
-	// Global limit (3) blocks 4th.
-	if _, err := OpenConnection(ctx, lim, "3.3.3.3"); err == nil {
-		t.Fatal("expected global 429 rejection in in-memory mode")
-	}
-	if got := lim.ActiveCount(); got != 3 {
-		t.Fatalf("ActiveCount=%d want 3", got)
-	}
-
-	// Verify 0 SQLite sse_slots rows were written.
-	sqliteCnt, err := coord.CountActiveSSESlots(ctx, "", time.Now().UTC())
-	if err != nil || sqliteCnt != 0 {
-		t.Fatalf("expected 0 SQLite sse_slots in single-instance mode, got %d err=%v", sqliteCnt, err)
-	}
-
-	// Transition to multi-instance while c1/c2/c3 are open: new connections still respect combined quota!
-	topo.UpdateOtherWorkers(1)
-	if _, err := OpenConnection(ctx, lim, "4.4.4.4"); err == nil {
-		t.Fatal("expected combined global quota to still reject 4th connection after transition")
-	}
-
-	c3.Close(ctx)
-	c4, err := OpenConnection(ctx, lim, "4.4.4.4")
-	if err != nil {
-		t.Fatalf("expected SQLite slot acquire after c3 closed, got %v", err)
-	}
-	sqliteCnt, err = coord.CountActiveSSESlots(ctx, "", time.Now().UTC())
-	if err != nil || sqliteCnt != 1 {
-		t.Fatalf("expected 1 SQLite sse_slots row in multi-instance mode, got %d err=%v", sqliteCnt, err)
-	}
-	c4.Close(ctx)
-	c1.Close(ctx)
-	c2.Close(ctx)
-	if got := lim.ActiveCount(); got != 0 {
-		t.Fatalf("expected ActiveCount=0 after close, got %d", got)
-	}
-
-	// Rollback switch GO_SSE_INMEMORY_LIMITER=false forces SQLite even when single-instance.
-	topo.UpdateOtherWorkers(0)
-	offCfg := cfg.Clone()
-	offCfg.GoSSEInMemoryLimiter = false
-	cfgStore.Swap(offCfg)
-	c5, err := OpenConnection(ctx, lim, "5.5.5.5")
-	if err != nil {
-		t.Fatalf("OpenConnection fallback: %v", err)
-	}
-	sqliteCnt, err = coord.CountActiveSSESlots(ctx, "", time.Now().UTC())
-	if err != nil || sqliteCnt != 1 {
-		t.Fatalf("expected SQLite sse_slots when GO_SSE_INMEMORY_LIMITER=false, got %d err=%v", sqliteCnt, err)
-	}
-	c5.Close(ctx)
-}
-
-func BenchmarkSSELimiter_SQLiteVsInMemory(b *testing.B) {
-	ctx := context.Background()
-
-	b.Run("SQLite", func(b *testing.B) {
-		cfgStore, coord, m, cleanup := openSSETestDB(b, nil)
-		defer cleanup()
-		cfg := cfgStore.Load().Clone()
-		cfg.MaxSSESubscribersGlobal = 10000
-		cfg.MaxSSESubscribersPerIP = 10000
-		cfgStore.Swap(cfg)
-
-		lim := NewLimiter(cfgStore, coord, m)
-		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
-			lease, err := lim.Acquire(ctx, "10.0.0.1")
-			if err != nil {
-				b.Fatal(err)
-			}
-			lim.Release(ctx, lease)
-		}
-	})
-
-	b.Run("InMemory", func(b *testing.B) {
-		cfgStore, coord, m, cleanup := openSSETestDB(b, nil)
-		defer cleanup()
-		cfg := cfgStore.Load().Clone()
-		cfg.MaxSSESubscribersGlobal = 10000
-		cfg.MaxSSESubscribersPerIP = 10000
-		cfgStore.Swap(cfg)
-
-		topo := NewInstanceTopology("go-bench-1", 60*time.Second)
-		topo.UpdateOtherWorkers(0)
-		lim := NewLimiter(cfgStore, coord, m)
-		lim.SetTopology(topo)
-		b.ResetTimer()
-		for i := 0; i < b.N; i++ {
-			lease, err := lim.Acquire(ctx, "10.0.0.1")
-			if err != nil {
-				b.Fatal(err)
-			}
-			lim.Release(ctx, lease)
-		}
-	})
+	defer replacement.Close(ctx)
 }

@@ -35,9 +35,8 @@ func (h *AccessHandler) Status(w http.ResponseWriter, r *http.Request) {
 
 // Unlock handles POST /api/access.
 func (h *AccessHandler) Unlock(w http.ResponseWriter, r *http.Request) {
-	raw, err := readRequestBody(r)
-	if err != nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusBadRequest, "", "Failed to read request body", nil)
+	raw, ok := readJSONBody(w, r, h.cfgStore)
+	if !ok {
 		return
 	}
 	req, vErrs := accessschema.DecodeAccessRequest(raw)

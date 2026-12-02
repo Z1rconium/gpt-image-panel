@@ -57,9 +57,8 @@ func missingIDs(requested []string, entries []galleryschema.GalleryEntry) []stri
 
 // CreateSelectionToken handles POST /api/gallery/batch/selection-tokens.
 func (h *GalleryBatchHandler) CreateSelectionToken(w http.ResponseWriter, r *http.Request) {
-	raw, err := readRequestBody(r)
-	if err != nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusBadRequest, "", "Failed to read request body", nil)
+	raw, ok := readJSONBody(w, r, h.cfgStore)
+	if !ok {
 		return
 	}
 	req, vErrs := galleryschema.DecodeGallerySelectionTokenRequest(raw)
@@ -77,9 +76,8 @@ func (h *GalleryBatchHandler) CreateSelectionToken(w http.ResponseWriter, r *htt
 
 // DeleteBatch handles POST /api/gallery/batch/delete.
 func (h *GalleryBatchHandler) DeleteBatch(w http.ResponseWriter, r *http.Request) {
-	raw, err := readRequestBody(r)
-	if err != nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusBadRequest, "", "Failed to read request body", nil)
+	raw, ok := readJSONBody(w, r, h.cfgStore)
+	if !ok {
 		return
 	}
 	req, vErrs := galleryschema.DecodeGalleryBatchRequest(raw)
@@ -153,9 +151,8 @@ func (h *GalleryBatchHandler) DeleteBatch(w http.ResponseWriter, r *http.Request
 
 // UpdateBatchFavorite handles PATCH /api/gallery/batch/favorite.
 func (h *GalleryBatchHandler) UpdateBatchFavorite(w http.ResponseWriter, r *http.Request) {
-	raw, err := readRequestBody(r)
-	if err != nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusBadRequest, "", "Failed to read request body", nil)
+	raw, ok := readJSONBody(w, r, h.cfgStore)
+	if !ok {
 		return
 	}
 	req, vErrs := galleryschema.DecodeGalleryBatchFavoriteRequest(raw)
@@ -221,9 +218,8 @@ func (h *GalleryBatchHandler) UpdateBatchFavorite(w http.ResponseWriter, r *http
 
 // DownloadBatch handles POST /api/gallery/batch/download.
 func (h *GalleryBatchHandler) DownloadBatch(w http.ResponseWriter, r *http.Request) {
-	raw, err := readRequestBody(r)
-	if err != nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusBadRequest, "", "Failed to read request body", nil)
+	raw, ok := readJSONBody(w, r, h.cfgStore)
+	if !ok {
 		return
 	}
 	req, vErrs := galleryschema.DecodeGalleryBatchRequest(raw)
@@ -283,9 +279,8 @@ func (h *GalleryBatchHandler) DownloadBatch(w http.ResponseWriter, r *http.Reque
 
 // UploadBatchNodeImage handles POST /api/gallery/batch/nodeimage-upload.
 func (h *GalleryBatchHandler) UploadBatchNodeImage(w http.ResponseWriter, r *http.Request) {
-	raw, err := readRequestBody(r)
-	if err != nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusBadRequest, "", "Failed to read request body", nil)
+	raw, ok := readJSONBody(w, r, h.cfgStore)
+	if !ok {
 		return
 	}
 	req, vErrs := galleryschema.DecodeGalleryBatchRequest(raw)

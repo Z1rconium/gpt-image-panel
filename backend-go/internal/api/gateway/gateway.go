@@ -402,6 +402,10 @@ func New(cfgStore *config.Store, upstreamURL *url.URL, logger *slog.Logger, opts
 	registerRoute("version.latest", "GET /api/version/latest", g.static.LatestVersion)
 	registerRoute("static", "GET /{$}", g.static.Index)
 	registerRoute("static", "GET /favicon.ico", g.static.Favicon)
+	registerGetHead("docs.openapi", "/openapi.json", g.static.OpenAPI)
+	registerGetHead("docs.swagger", "/docs", g.static.SwaggerUI)
+	registerGetHead("docs.oauth", "/docs/oauth2-redirect", g.static.SwaggerOAuthRedirect)
+	registerGetHead("docs.redoc", "/redoc", g.static.ReDoc)
 
 	if g.db != nil {
 		coordStore := coordination.NewStore(g.db)
@@ -424,9 +428,6 @@ func New(cfgStore *config.Store, upstreamURL *url.URL, logger *slog.Logger, opts
 		sseLim := goOpts.sseLimiter
 		if sseLim == nil {
 			sseLim = ssefeed.NewLimiter(cfgStore, coordStore, g.metrics)
-			if goOpts.topology != nil {
-				sseLim.SetTopology(goOpts.topology)
-			}
 		}
 		maintSvc := goOpts.galleryMaint
 		jobsSvc := goOpts.galleryJobs
@@ -550,6 +551,10 @@ func New(cfgStore *config.Store, upstreamURL *url.URL, logger *slog.Logger, opts
 					batchHandler.DeleteAll(w, r)
 					return
 				}
+			}
+			if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodDelete {
+				methodNotAllowedOrProxy(w, r, "DELETE")
+				return
 			}
 			proxyOrNotFound(w, r)
 		})
@@ -892,6 +897,18 @@ func New(cfgStore *config.Store, upstreamURL *url.URL, logger *slog.Logger, opts
 			if p != "/health" && p != "/api" && !strings.HasPrefix(p, "/api/") {
 				g.static.ServePath(w, r, p)
 				return
+			}
+		}
+		if g.proxy == nil && r.Method != http.MethodGet && r.Method != http.MethodHead {
+			// The methodless SPA fallback would otherwise turn known API paths into 404s.
+			probe := *r
+			for _, method := range []string{http.MethodGet, http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete} {
+				probe.Method = method
+				_, pattern := mux.Handler(&probe)
+				if strings.HasPrefix(pattern, method+" ") {
+					methodNotAllowedOrProxy(w, r, method)
+					return
+				}
 			}
 		}
 		proxyOrNotFound(w, r)

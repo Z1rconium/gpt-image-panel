@@ -18,7 +18,7 @@
 
   <p>
     <img alt="CI passing" src="https://img.shields.io/badge/CI-passing-2cc653?logo=github&logoColor=white" />
-    <img alt="Release v3.0.0-beta.1" src="https://img.shields.io/badge/release-v3.0.0--beta.1-0e8dcc" />
+    <img alt="Release v3.0.0-beta.2" src="https://img.shields.io/badge/release-v3.0.0--beta.2-0e8dcc" />
     <img alt="Go 1.24" src="https://img.shields.io/badge/Go-1.24-00ADD8?logo=go&logoColor=white" />
     <img alt="Node.js 24" src="https://img.shields.io/badge/Node.js-24-339933?logo=node.js&logoColor=white" />
     <img alt="SvelteKit 3" src="https://img.shields.io/badge/SvelteKit-3-FF3E00?logo=svelte&logoColor=white" />
@@ -320,11 +320,13 @@ npm run test:e2e:perf
 
 ## 路线图
 
-Python 至 Go 的后端迁移（`plan/go-backend-migration-plan.zh-CN.md`）已于 **`v3.0.0-beta.1` 完成 P0–P7 全阶段落地**：
+Python 至 Go 的后端迁移（`plan/go-backend-migration-plan.zh-CN.md`）已于 **`v3.0.0-beta.1` 完成生产运行时切换**：
 
 - **P0–P5（已完成）**：L1/L2 契约与 golden 向量、Go 边缘网关、图库与访问读接口、基于 SQLite 租约的后台调度（libvips 缩略图、GC、导入导出、R2、NodeImage）、图像生成核心、AI Assistant、Agent 与设置写入。
 - **P6（已完成）**：Go 接管全部 43 个 SQLite schema 迁移（`EnsureSchema` / `gpt-image-panel migrate`）、纯 Go 多阶段 `Dockerfile`、`GRANIAN_*` 与 `python -c ... /health` 兼容垫片、独立黑盒 `pytest` 契约测试，并正式移除 Python 运行时。
 - **P7（已完成，`v3.0.0-beta.1`）**：逐项 ADR（`plan/adr/0001`–`0006`）驱动的 Go 原生优化与独立回滚开关——单实例进程内 SSE 总线与内存限流器（支持多实例自动降级 SQLite）、2ms 进度写入 Group Commit、PGO 构建管线、`.br`/`.gz` 预压缩与可选 `embed.FS` 单二进制静态服务、`GOMAXPROCS` 并发默认值缩放、容器 cgroup `GOMEMLIMIT`/`GOMAXPROCS` 自感知，以及 L7 实时后端 Playwright E2E 与 L8 k6/Go 基准验证。
+
+Beta.2 保留进程内 SSE 事件总线，并使用共享 SQLite 统一管理各实例的连接配额。兼容性与运维修复见[更新日志](CHANGELOG.md#v300-beta2)。
 
 ## 许可证
 

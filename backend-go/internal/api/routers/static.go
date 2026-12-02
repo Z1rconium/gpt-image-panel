@@ -17,6 +17,7 @@ import (
 	"sync"
 	"time"
 
+	"golang.org/x/mod/semver"
 	"golang.org/x/net/proxy"
 
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/api/middleware"
@@ -220,6 +221,10 @@ func versionParts(v string) []int {
 }
 
 func compareVersions(a, b string) int {
+	leftSemver, rightSemver := "v"+normalizeVersion(a), "v"+normalizeVersion(b)
+	if semver.IsValid(leftSemver) && semver.IsValid(rightSemver) {
+		return semver.Compare(leftSemver, rightSemver)
+	}
 	left := versionParts(a)
 	right := versionParts(b)
 	width := max(len(left), len(right))

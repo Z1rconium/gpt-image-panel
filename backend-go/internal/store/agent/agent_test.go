@@ -28,6 +28,8 @@ func seedAgentStoreTest(t *testing.T) (*Store, *gallery.Store, *db.DB) {
 			return dbPath, true
 		case "DATA_DIR":
 			return dir, true
+		case "IMAGES_DIR":
+			return filepath.Join(dir, "images"), true
 		default:
 			return "", false
 		}

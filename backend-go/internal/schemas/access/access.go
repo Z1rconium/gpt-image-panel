@@ -18,7 +18,7 @@ type AccessStatusResponse struct {
 
 // DecodeAccessRequest strictly validates an AccessRequest JSON payload.
 func DecodeAccessRequest(raw []byte) (AccessRequest, *validate.ValidationErrors) {
-	errs := &validate.ValidationErrors{}
+	errs := validate.NewJSONErrors(raw)
 	obj, err := validate.DecodeJSONObject(raw)
 	if err != nil {
 		errs.Add("Input should be a valid dictionary or object to extract fields from")

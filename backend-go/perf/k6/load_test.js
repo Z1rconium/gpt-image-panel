@@ -1,6 +1,6 @@
 import http from 'k6/http';
 import { check, sleep } from 'k6';
-import { Rate, Trend } from 'k6/metrics';
+import { Trend } from 'k6/metrics';
 
 const BASE_URL = __ENV.BASE_URL || 'http://127.0.0.1:9090';
 const ACCESS_KEY = __ENV.ACCESS_KEY || '';
@@ -9,7 +9,6 @@ const ENABLE_GENERATE_SCENARIO = (__ENV.ENABLE_GENERATE_SCENARIO || 'false') ===
 
 const gallerySearchDuration = new Trend('gallery_search_duration_ms');
 const downloadDuration = new Trend('file_download_duration_ms');
-const sseConnectSuccess = new Rate('sse_connect_success');
 
 export const options = {
   scenarios: {
@@ -25,12 +24,6 @@ export const options = {
       duration: __ENV.DURATION || '30s',
       exec: 'fileDownload',
     },
-    sse_connections: {
-      executor: 'constant-vus',
-      vus: Number(__ENV.SSE_VUS || 20),
-      duration: __ENV.DURATION || '30s',
-      exec: 'sseLongConnections',
-    },
     ...(ENABLE_GENERATE_SCENARIO
       ? {
           concurrent_generate: {
@@ -44,39 +37,37 @@ export const options = {
   },
   thresholds: {
     http_req_failed: ['rate<0.02'],
+    checks: ['rate>0.98'],
     gallery_search_duration_ms: ['p(95)<500'],
     file_download_duration_ms: ['p(95)<500'],
-    sse_connect_success: ['rate>0.99'],
   },
 };
 
 export function setup() {
-  const jar = http.cookieJar();
-  if (!ACCESS_KEY) {
-    return { cookieHeader: '' };
+  if (!SAMPLE_IMAGE) {
+    throw new Error('Set SAMPLE_IMAGE to a seeded gallery filename. See backend-go/perf/k6/README.md.');
   }
-  const res = http.post(
-    `${BASE_URL}/api/access`,
-    JSON.stringify({ access_key: ACCESS_KEY }),
-    {
-      headers: {
-        'Content-Type': 'application/json',
-        Origin: BASE_URL,
-      },
-      jar,
-    }
-  );
-  check(res, {
-    'access unlock succeeded': (r) => r.status === 200,
+  let cookieHeader = '';
+  if (ACCESS_KEY) {
+    const jar = http.cookieJar();
+    const res = http.post(
+      `${BASE_URL}/api/access`,
+      JSON.stringify({ access_key: ACCESS_KEY }),
+      { headers: { 'Content-Type': 'application/json', Origin: BASE_URL }, jar }
+    );
+    if (res.status !== 200) throw new Error(`Access unlock failed with status ${res.status}`);
+    cookieHeader = Object.entries(jar.cookiesForURL(BASE_URL))
+      .map(([name, values]) => `${name}=${values[0]}`)
+      .join('; ');
+  }
+  const data = { cookieHeader, sampleImage: SAMPLE_IMAGE };
+  const response = http.head(`${BASE_URL}/api/image/${encodeURIComponent(SAMPLE_IMAGE)}`, {
+    headers: baseHeaders(data)
   });
-  const cookies = jar.cookiesForURL(BASE_URL);
-  const parts = [];
-  for (const [name, vals] of Object.entries(cookies)) {
-    if (Array.isArray(vals) && vals.length > 0) {
-      parts.push(`${name}=${vals[0]}`);
-    }
+  if (response.status !== 200 || !(response.headers['Content-Type'] || '').startsWith('image/')) {
+    throw new Error(`SAMPLE_IMAGE must name a downloadable gallery image. Got status ${response.status}.`);
   }
-  return { cookieHeader: parts.join('; ') };
+  return data;
 }
 
 function baseHeaders(data, extra = {}) {
@@ -89,7 +80,7 @@ function baseHeaders(data, extra = {}) {
 
 export function galleryPagination(data) {
   const listRes = http.get(
-    `${BASE_URL}/api/gallery?page=1&page_size=24&include_counts=true`,
+    `${BASE_URL}/api/gallery?page=1&page_size=8&include_counts=true`,
     { headers: baseHeaders(data) }
   );
   check(listRes, {
@@ -98,7 +89,7 @@ export function galleryPagination(data) {
 
   const searchRes = http.post(
     `${BASE_URL}/api/gallery/search`,
-    JSON.stringify({ page: 1, page_size: 24, prompt: 'portrait' }),
+    JSON.stringify({ page: 1, page_size: 8, prompt: __ENV.GALLERY_PROMPT || 'L8 benchmark fixture' }),
     {
       headers: baseHeaders(data, {
         'Content-Type': 'application/json',
@@ -115,7 +106,7 @@ export function galleryPagination(data) {
     const parsed = listRes.json();
     if (parsed && parsed.next_cursor) {
       const curRes = http.get(
-        `${BASE_URL}/api/gallery?page=2&page_size=24&cursor=${encodeURIComponent(parsed.next_cursor)}&direction=next`,
+        `${BASE_URL}/api/gallery?page=2&page_size=8&cursor=${encodeURIComponent(parsed.next_cursor)}&direction=next`,
         { headers: baseHeaders(data) }
       );
       check(curRes, {
@@ -127,44 +118,15 @@ export function galleryPagination(data) {
 }
 
 export function fileDownload(data) {
-  let filename = SAMPLE_IMAGE;
-  if (!filename) {
-    const listRes = http.get(`${BASE_URL}/api/gallery?page=1&page_size=1`, {
-      headers: baseHeaders(data),
-    });
-    if (listRes.status === 200) {
-      const items = listRes.json('images') || [];
-      if (items.length > 0) {
-        filename = items[0].filename || '';
-      }
-    }
-  }
-  if (!filename) {
-    const healthRes = http.get(`${BASE_URL}/health`);
-    downloadDuration.add(healthRes.timings.duration);
-    check(healthRes, { 'health fallback 200': (r) => r.status === 200 });
-    sleep(0.2);
-    return;
-  }
-
-  const imgRes = http.get(`${BASE_URL}/api/image/${encodeURIComponent(filename)}`, {
+  const response = http.get(`${BASE_URL}/api/image/${encodeURIComponent(data.sampleImage)}`, {
     headers: baseHeaders(data),
+    responseType: 'binary',
   });
-  downloadDuration.add(imgRes.timings.duration);
-  check(imgRes, {
-    'image download 200': (r) => r.status === 200,
+  downloadDuration.add(response.timings.duration);
+  check(response, {
+    'image download returned bytes': (r) => r.status === 200 && r.body && r.body.byteLength > 0,
   });
   sleep(0.2);
-}
-
-export function sseLongConnections(data) {
-  const res = http.get(`${BASE_URL}/api/generate/jobs/events`, {
-    headers: baseHeaders(data, { Accept: 'text/event-stream' }),
-    timeout: '3s',
-  });
-  const ok = res.status === 200 || (res.error_code === 1050 && res.body && res.body.includes('event: jobs'));
-  sseConnectSuccess.add(ok);
-  sleep(0.5);
 }
 
 export function concurrentGenerate(data) {
@@ -176,6 +138,7 @@ export function concurrentGenerate(data) {
         'Content-Type': 'application/json',
         Origin: BASE_URL,
       }),
+      responseCallback: http.expectedStatuses(200, 202, 429),
     }
   );
   check(res, {

@@ -21,7 +21,13 @@ type ValidationIssue struct {
 
 // ValidationErrors collects one or more issues and formats FastAPI's HTTP 422 detail.
 type ValidationErrors struct {
-	Issues []ValidationIssue
+	Issues    []ValidationIssue
+	jsonInput []byte
+}
+
+// NewJSONErrors records the input so extra-field messages can retain JSON key order.
+func NewJSONErrors(raw []byte) *ValidationErrors {
+	return &ValidationErrors{jsonInput: raw}
 }
 
 func (e *ValidationErrors) Error() string {
@@ -76,19 +82,68 @@ func DecodeJSONObject(raw []byte) (map[string]any, error) {
 	return obj, nil
 }
 
-// CheckAllowedFields rejects unknown keys in deterministic sorted order (extra="forbid").
+// CheckAllowedFields rejects unknown keys (extra="forbid").
 func CheckAllowedFields(obj map[string]any, allowed map[string]struct{}, prefix []string, errs *ValidationErrors) {
-	keys := make([]string, 0, len(obj))
+	var extra []string
 	for k := range obj {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	for _, k := range keys {
 		if _, ok := allowed[k]; !ok {
-			loc := append(append([]string{}, prefix...), k)
-			errs.Add("Extra inputs are not permitted", loc...)
+			extra = append(extra, k)
 		}
 	}
+	if len(extra) > 1 {
+		order := jsonFieldOrder(errs.jsonInput, prefix)
+		sort.Slice(extra, func(i, j int) bool {
+			iPos, jPos := order[extra[i]], order[extra[j]]
+			if iPos != jPos {
+				return iPos < jPos
+			}
+			return extra[i] < extra[j]
+		})
+	}
+	for _, k := range extra {
+		loc := append(append([]string{}, prefix...), k)
+		errs.Add("Extra inputs are not permitted", loc...)
+	}
+}
+
+func jsonFieldOrder(raw []byte, path []string) map[string]int {
+	for _, key := range path {
+		raw = bytes.TrimSpace(raw)
+		if len(raw) > 0 && raw[0] == '[' {
+			var items []json.RawMessage
+			index, err := strconv.Atoi(key)
+			if err != nil || json.Unmarshal(raw, &items) != nil || index < 0 || index >= len(items) {
+				return nil
+			}
+			raw = items[index]
+		} else {
+			var fields map[string]json.RawMessage
+			if json.Unmarshal(raw, &fields) != nil {
+				return nil
+			}
+			raw = fields[key]
+		}
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	if token, err := dec.Token(); err != nil || token != json.Delim('{') {
+		return nil
+	}
+	order := make(map[string]int)
+	for dec.More() {
+		token, err := dec.Token()
+		key, ok := token.(string)
+		if err != nil || !ok {
+			return nil
+		}
+		if order[key] == 0 {
+			order[key] = len(order) + 1
+		}
+		var value json.RawMessage
+		if dec.Decode(&value) != nil {
+			return nil
+		}
+	}
+	return order
 }
 
 // AsString validates a JSON string value.
@@ -123,6 +178,8 @@ func AsStrictInt(v any, loc []string, errs *ValidationErrors) (int64, bool) {
 	}
 }
 
+var laxIntegerString = regexp.MustCompile(`^[+-]?[0-9]+(?:_[0-9]+)*(?:\.0+)?$`)
+
 // AsIntLax parses an integer matching Pydantic v2 lax int coercion.
 func AsIntLax(v any, loc []string, errs *ValidationErrors) (int64, bool) {
 	switch x := v.(type) {
@@ -130,33 +187,45 @@ func AsIntLax(v any, loc []string, errs *ValidationErrors) (int64, bool) {
 		return int64(x), true
 	case int64:
 		return x, true
-	case float64:
-		if math.Trunc(x) == x {
-			return int64(x), true
+	case bool:
+		if x {
+			return 1, true
 		}
-		errs.Add("Input should be a valid integer", loc...)
-		return 0, false
+		return 0, true
+	case float64:
+		return floatAsInt(x, loc, errs)
 	case json.Number:
-		s := x.String()
-		if i, err := strconv.ParseInt(s, 10, 64); err == nil {
+		if i, err := x.Int64(); err == nil {
 			return i, true
 		}
-		if f, err := strconv.ParseFloat(s, 64); err == nil && math.Trunc(f) == f {
-			return int64(f), true
+		if f, err := x.Float64(); err == nil {
+			return floatAsInt(f, loc, errs)
 		}
-		errs.Add("Input should be a valid integer", loc...)
-		return 0, false
 	case string:
-		i, err := strconv.ParseInt(strings.TrimSpace(x), 10, 64)
-		if err != nil {
-			errs.Add("Input should be a valid integer, unable to parse string as an integer", loc...)
-			return 0, false
+		s := strings.TrimSpace(x)
+		if laxIntegerString.MatchString(s) {
+			whole, _, _ := strings.Cut(s, ".")
+			if i, err := strconv.ParseInt(strings.ReplaceAll(whole, "_", ""), 10, 64); err == nil {
+				return i, true
+			}
 		}
-		return i, true
-	default:
+		errs.Add("Input should be a valid integer, unable to parse string as an integer", loc...)
+		return 0, false
+	}
+	errs.Add("Input should be a valid integer", loc...)
+	return 0, false
+}
+
+func floatAsInt(n float64, loc []string, errs *ValidationErrors) (int64, bool) {
+	if n < -1<<63 || n >= 1<<63 || math.IsNaN(n) {
 		errs.Add("Input should be a valid integer", loc...)
 		return 0, false
 	}
+	if math.Trunc(n) != n {
+		errs.Add("Input should be a valid integer, got a number with a fractional part", loc...)
+		return 0, false
+	}
+	return int64(n), true
 }
 
 // AsBoolLax parses a boolean matching Pydantic v2 lax bool coercion.
@@ -165,16 +234,13 @@ func AsBoolLax(v any, loc []string, errs *ValidationErrors) (bool, bool) {
 	case bool:
 		return x, true
 	case json.Number:
-		if x.String() == "1" {
-			return true, true
-		}
-		if x.String() == "0" {
-			return false, true
+		if num, err := x.Float64(); err == nil && (num == 0 || num == 1) {
+			return num == 1, true
 		}
 		errs.Add("Input should be a valid boolean", loc...)
 		return false, false
 	case string:
-		switch strings.ToLower(strings.TrimSpace(x)) {
+		switch strings.ToLower(x) {
 		case "1", "true", "yes", "on", "t", "y":
 			return true, true
 		case "0", "false", "no", "off", "f", "n":

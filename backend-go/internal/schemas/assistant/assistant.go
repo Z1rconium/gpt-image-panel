@@ -326,7 +326,7 @@ func decodeGenerationHintFields(
 
 // DecodeAssistantPromptRewriteRequest strictly decodes POST /api/assistant/prompt/rewrite.
 func DecodeAssistantPromptRewriteRequest(raw []byte) (AssistantPromptRewriteRequest, *validate.ValidationErrors) {
-	errs := &validate.ValidationErrors{}
+	errs := validate.NewJSONErrors(raw)
 	obj, err := validate.DecodeJSONObject(raw)
 	if err != nil {
 		errs.Add("Input should be a valid dictionary or object to extract fields from")
@@ -351,7 +351,7 @@ func DecodeAssistantPromptRewriteRequest(raw []byte) (AssistantPromptRewriteRequ
 
 // DecodeAssistantPromptCheckRequest strictly decodes POST /api/assistant/prompt/check.
 func DecodeAssistantPromptCheckRequest(raw []byte) (AssistantPromptCheckRequest, *validate.ValidationErrors) {
-	errs := &validate.ValidationErrors{}
+	errs := validate.NewJSONErrors(raw)
 	obj, err := validate.DecodeJSONObject(raw)
 	if err != nil {
 		errs.Add("Input should be a valid dictionary or object to extract fields from")
@@ -373,7 +373,7 @@ func DecodeAssistantPromptCheckRequest(raw []byte) (AssistantPromptCheckRequest,
 
 // DecodeAssistantPromptVariantsRequest strictly decodes POST /api/assistant/prompt/variants.
 func DecodeAssistantPromptVariantsRequest(raw []byte) (AssistantPromptVariantsRequest, *validate.ValidationErrors) {
-	errs := &validate.ValidationErrors{}
+	errs := validate.NewJSONErrors(raw)
 	obj, err := validate.DecodeJSONObject(raw)
 	if err != nil {
 		errs.Add("Input should be a valid dictionary or object to extract fields from")
@@ -406,7 +406,7 @@ func DecodeAssistantPromptVariantsRequest(raw []byte) (AssistantPromptVariantsRe
 
 // DecodeAssistantRecommendParamsRequest strictly decodes POST /api/assistant/generate/recommend-params.
 func DecodeAssistantRecommendParamsRequest(raw []byte) (AssistantRecommendParamsRequest, *validate.ValidationErrors) {
-	errs := &validate.ValidationErrors{}
+	errs := validate.NewJSONErrors(raw)
 	obj, err := validate.DecodeJSONObject(raw)
 	if err != nil {
 		errs.Add("Input should be a valid dictionary or object to extract fields from")
@@ -437,7 +437,7 @@ func DecodeAssistantRecommendParamsRequest(raw []byte) (AssistantRecommendParams
 
 // DecodeAssistantEditPlanRequest strictly decodes POST /api/assistant/edit/plan.
 func DecodeAssistantEditPlanRequest(raw []byte) (AssistantEditPlanRequest, *validate.ValidationErrors) {
-	errs := &validate.ValidationErrors{}
+	errs := validate.NewJSONErrors(raw)
 	obj, err := validate.DecodeJSONObject(raw)
 	if err != nil {
 		errs.Add("Input should be a valid dictionary or object to extract fields from")
@@ -479,7 +479,7 @@ func DecodeAssistantEditPlanRequest(raw []byte) (AssistantEditPlanRequest, *vali
 
 // DecodeAssistantGalleryBatchAnalyzeRequest strictly decodes POST /api/assistant/gallery/batch/analyze.
 func DecodeAssistantGalleryBatchAnalyzeRequest(raw []byte) (AssistantGalleryBatchAnalyzeRequest, *validate.ValidationErrors) {
-	errs := &validate.ValidationErrors{}
+	errs := validate.NewJSONErrors(raw)
 	obj, err := validate.DecodeJSONObject(raw)
 	if err != nil {
 		errs.Add("Input should be a valid dictionary or object to extract fields from")

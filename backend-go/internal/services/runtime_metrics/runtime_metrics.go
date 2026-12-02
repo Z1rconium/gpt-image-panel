@@ -34,7 +34,6 @@ type Service struct {
 	coordMetrics        coordination.RuntimeCoordinationMetrics
 	resourceGauges      map[string]float64
 	visionPreviewGauges func() map[string]float64
-	inMemorySSECount    func() int
 	topologyRefresh     func(context.Context) bool
 }
 
@@ -42,13 +41,6 @@ type Service struct {
 func (s *Service) SetVisionPreviewGauges(fn func() map[string]float64) {
 	s.mu.Lock()
 	s.visionPreviewGauges = fn
-	s.mu.Unlock()
-}
-
-// SetInMemorySSECount attaches an optional provider for active in-memory SSE slot count.
-func (s *Service) SetInMemorySSECount(fn func() int) {
-	s.mu.Lock()
-	s.inMemorySSECount = fn
 	s.mu.Unlock()
 }
 
@@ -159,7 +151,6 @@ func (s *Service) RefreshOnce(ctx context.Context) error {
 	}
 	s.mu.RLock()
 	vpFn := s.visionPreviewGauges
-	inMemSSEFn := s.inMemorySSECount
 	topoRefreshFn := s.topologyRefresh
 	s.mu.RUnlock()
 	if vpFn != nil {
@@ -187,9 +178,6 @@ func (s *Service) RefreshOnce(ctx context.Context) error {
 	}
 	if coordRes.Gauges == nil {
 		coordRes.Gauges = map[string]float64{}
-	}
-	if inMemSSEFn != nil {
-		coordRes.Gauges["sse.active_connections"] += float64(inMemSSEFn())
 	}
 	if hasTopo {
 		if singleMode {

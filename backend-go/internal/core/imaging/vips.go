@@ -20,6 +20,7 @@ static int img_vips_prepare_thumb(VipsImage *img, int max_side, void **out_buf, 
 	if (vips_image_get_format(img) == VIPS_FORMAT_USHORT) {
 		VipsImage *msb = NULL;
 		if (vips_msb(img, &msb, NULL) != 0) {
+			g_object_unref(img);
 			return -1;
 		}
 		g_object_unref(img);
@@ -89,31 +90,29 @@ static int img_vips_prepare_thumb(VipsImage *img, int max_side, void **out_buf, 
 }
 
 static int img_vips_thumbnail(const void *buf, size_t len, int max_side, int64_t max_pixels, void **out_buf, size_t *out_len, int *out_w, int *out_h, int *out_has_alpha) {
-	VipsImage *probe = vips_image_new_from_buffer(buf, len, "", "access", VIPS_ACCESS_SEQUENTIAL, NULL);
-	if (probe == NULL) {
+	VipsImage *img = vips_image_new_from_buffer(buf, len, "", NULL);
+	if (img == NULL) {
 		return -1;
 	}
-	int raw_w = vips_image_get_width(probe);
-	int raw_h = vips_image_get_height(probe);
-	int n_pages = 1;
-	if (vips_image_get_typeof(probe, "n-pages") != 0) {
-		vips_image_get_int(probe, "n-pages", &n_pages);
-	}
-	g_object_unref(probe);
+	int raw_w = vips_image_get_width(img);
+	int raw_h = vips_image_get_height(img);
 
 	if (raw_w <= 0 || raw_h <= 0 || (max_pixels > 0 && (int64_t)raw_w * (int64_t)raw_h > max_pixels)) {
+		g_object_unref(img);
 		vips_error("imaging", "image exceeds pixel safety limit");
 		return -2;
 	}
 
-	VipsImage *img = NULL;
-	if (n_pages > 1) {
-		img = vips_image_new_from_buffer(buf, len, "", "page", 0, "n", 1, NULL);
-	} else {
-		img = vips_image_new_from_buffer(buf, len, "", NULL);
+	int n_pages = 1;
+	if (vips_image_get_typeof(img, "n-pages") != 0) {
+		vips_image_get_int(img, "n-pages", &n_pages);
 	}
-	if (img == NULL) {
-		return -1;
+	if (n_pages > 1) {
+		g_object_unref(img);
+		img = vips_image_new_from_buffer(buf, len, "", "page", 0, "n", 1, NULL);
+		if (img == NULL) {
+			return -1;
+		}
 	}
 
 	VipsImage *rot = NULL;
@@ -122,9 +121,7 @@ static int img_vips_thumbnail(const void *buf, size_t len, int max_side, int64_t
 		return -1;
 	}
 	g_object_unref(img);
-	img = rot;
-
-	return img_vips_prepare_thumb(img, max_side, out_buf, out_len, out_w, out_h, out_has_alpha);
+	return img_vips_prepare_thumb(rot, max_side, out_buf, out_len, out_w, out_h, out_has_alpha);
 }
 
 static int img_vips_inspect_raster(const void *buf, size_t len, int64_t max_pixels, int *out_w, int *out_h) {

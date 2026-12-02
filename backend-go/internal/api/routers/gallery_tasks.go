@@ -111,9 +111,8 @@ func (h *GalleryTasksHandler) StreamDirectExportJobEvents(w http.ResponseWriter,
 
 // CreateExportJob handles POST /api/gallery/export-jobs (optional JSON body).
 func (h *GalleryTasksHandler) CreateExportJob(w http.ResponseWriter, r *http.Request) {
-	raw, err := readRequestBody(r)
-	if err != nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusBadRequest, "", "Failed to read request body", nil)
+	raw, ok := readJSONBody(w, r, h.cfgStore)
+	if !ok {
 		return
 	}
 	var req galleryschema.GalleryExportRequest
@@ -316,9 +315,8 @@ func (h *GalleryTasksHandler) CreateSyncJob(w http.ResponseWriter, r *http.Reque
 		return
 	}
 
-	raw, err := readRequestBody(r)
-	if err != nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusBadRequest, "", "Failed to read request body", nil)
+	raw, ok := readJSONBody(w, r, h.cfgStore)
+	if !ok {
 		return
 	}
 	var req galleryschema.GallerySyncRequest

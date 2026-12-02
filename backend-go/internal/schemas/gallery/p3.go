@@ -286,7 +286,7 @@ func decodeSelectionToken(obj map[string]any, errs *validate.ValidationErrors) *
 
 // DecodeGalleryFavoriteRequest strictly validates PATCH /api/gallery/{id}/favorite.
 func DecodeGalleryFavoriteRequest(raw []byte) (GalleryFavoriteRequest, *validate.ValidationErrors) {
-	errs := &validate.ValidationErrors{}
+	errs := validate.NewJSONErrors(raw)
 	obj, err := validate.DecodeJSONObject(raw)
 	if err != nil {
 		errs.Add("Input should be a valid dictionary or object to extract fields from")
@@ -355,7 +355,7 @@ func decodeSelectionFilterObject(obj map[string]any, prefix []string, errs *vali
 
 // DecodeGallerySelectionTokenRequest strictly validates POST /api/gallery/batch/selection-tokens.
 func DecodeGallerySelectionTokenRequest(raw []byte) (GallerySelectionTokenRequest, *validate.ValidationErrors) {
-	errs := &validate.ValidationErrors{}
+	errs := validate.NewJSONErrors(raw)
 	obj, err := validate.DecodeJSONObject(raw)
 	if err != nil {
 		errs.Add("Input should be a valid dictionary or object to extract fields from")
@@ -379,7 +379,7 @@ func DecodeGallerySelectionTokenRequest(raw []byte) (GallerySelectionTokenReques
 
 // DecodeGalleryBatchRequest strictly validates GalleryBatchRequest (ids XOR selection_token).
 func DecodeGalleryBatchRequest(raw []byte) (GalleryBatchRequest, *validate.ValidationErrors) {
-	errs := &validate.ValidationErrors{}
+	errs := validate.NewJSONErrors(raw)
 	obj, err := validate.DecodeJSONObject(raw)
 	if err != nil {
 		errs.Add("Input should be a valid dictionary or object to extract fields from")
@@ -413,7 +413,7 @@ func decodeBatchCommon(obj map[string]any, errs *validate.ValidationErrors) Gall
 
 // DecodeGalleryBatchFavoriteRequest strictly validates PATCH /api/gallery/batch/favorite.
 func DecodeGalleryBatchFavoriteRequest(raw []byte) (GalleryBatchFavoriteRequest, *validate.ValidationErrors) {
-	errs := &validate.ValidationErrors{}
+	errs := validate.NewJSONErrors(raw)
 	obj, err := validate.DecodeJSONObject(raw)
 	if err != nil {
 		errs.Add("Input should be a valid dictionary or object to extract fields from")
@@ -439,7 +439,7 @@ func DecodeGalleryBatchFavoriteRequest(raw []byte) (GalleryBatchFavoriteRequest,
 
 // DecodeGalleryCollectionCreateRequest strictly validates POST /api/gallery/collections.
 func DecodeGalleryCollectionCreateRequest(raw []byte) (GalleryCollectionCreateRequest, *validate.ValidationErrors) {
-	errs := &validate.ValidationErrors{}
+	errs := validate.NewJSONErrors(raw)
 	obj, err := validate.DecodeJSONObject(raw)
 	if err != nil {
 		errs.Add("Input should be a valid dictionary or object to extract fields from")
@@ -467,7 +467,7 @@ func DecodeGalleryCollectionCreateRequest(raw []byte) (GalleryCollectionCreateRe
 
 // DecodeGalleryCollectionUpdateRequest strictly validates PATCH /api/gallery/collections/{id}.
 func DecodeGalleryCollectionUpdateRequest(raw []byte) (GalleryCollectionUpdateRequest, *validate.ValidationErrors) {
-	errs := &validate.ValidationErrors{}
+	errs := validate.NewJSONErrors(raw)
 	obj, err := validate.DecodeJSONObject(raw)
 	if err != nil {
 		errs.Add("Input should be a valid dictionary or object to extract fields from")
@@ -516,7 +516,7 @@ func DecodeGalleryCollectionUpdateRequest(raw []byte) (GalleryCollectionUpdateRe
 
 // DecodeIDOrderRequest strictly validates PUT /api/gallery/collections/order and /items/order.
 func DecodeIDOrderRequest(raw []byte) ([]string, *validate.ValidationErrors) {
-	errs := &validate.ValidationErrors{}
+	errs := validate.NewJSONErrors(raw)
 	obj, err := validate.DecodeJSONObject(raw)
 	if err != nil {
 		errs.Add("Input should be a valid dictionary or object to extract fields from")
@@ -541,7 +541,7 @@ func DecodeGalleryExportRequest(raw []byte) (GalleryExportRequest, *validate.Val
 	if trimmed == "" {
 		return GalleryExportRequest{}, nil
 	}
-	errs := &validate.ValidationErrors{}
+	errs := validate.NewJSONErrors(raw)
 	obj, err := validate.DecodeJSONObject(raw)
 	if err != nil {
 		errs.Add("Input should be a valid dictionary or object to extract fields from")
@@ -589,7 +589,7 @@ func DecodeGallerySyncRequest(raw []byte) (GallerySyncRequest, *validate.Validat
 	if trimmed == "" {
 		return GallerySyncRequest{}, nil
 	}
-	errs := &validate.ValidationErrors{}
+	errs := validate.NewJSONErrors(raw)
 	obj, err := validate.DecodeJSONObject(raw)
 	if err != nil {
 		errs.Add("Input should be a valid dictionary or object to extract fields from")

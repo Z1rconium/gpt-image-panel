@@ -83,9 +83,8 @@ func (h *AssistantHandler) readAssistantUploadImage(r *http.Request) ([]byte, st
 
 // Health handles POST /api/assistant/health.
 func (h *AssistantHandler) Health(w http.ResponseWriter, r *http.Request) {
-	raw, err := readRequestBody(r)
-	if err != nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusBadRequest, "", "Failed to read request body", nil)
+	raw, ok := readJSONBody(w, r, h.cfgStore)
+	if !ok {
 		return
 	}
 	var draft *settingsschema.AIAssistantSettingsRequest
@@ -102,9 +101,8 @@ func (h *AssistantHandler) Health(w http.ResponseWriter, r *http.Request) {
 
 // RewritePrompt handles POST /api/assistant/prompt/rewrite.
 func (h *AssistantHandler) RewritePrompt(w http.ResponseWriter, r *http.Request) {
-	raw, err := readRequestBody(r)
-	if err != nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusBadRequest, "", "Failed to read request body", nil)
+	raw, ok := readJSONBody(w, r, h.cfgStore)
+	if !ok {
 		return
 	}
 	req, vErrs := assistantschema.DecodeAssistantPromptRewriteRequest(raw)
@@ -122,9 +120,8 @@ func (h *AssistantHandler) RewritePrompt(w http.ResponseWriter, r *http.Request)
 
 // CheckPrompt handles POST /api/assistant/prompt/check.
 func (h *AssistantHandler) CheckPrompt(w http.ResponseWriter, r *http.Request) {
-	raw, err := readRequestBody(r)
-	if err != nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusBadRequest, "", "Failed to read request body", nil)
+	raw, ok := readJSONBody(w, r, h.cfgStore)
+	if !ok {
 		return
 	}
 	req, vErrs := assistantschema.DecodeAssistantPromptCheckRequest(raw)
@@ -142,9 +139,8 @@ func (h *AssistantHandler) CheckPrompt(w http.ResponseWriter, r *http.Request) {
 
 // PromptVariants handles POST /api/assistant/prompt/variants.
 func (h *AssistantHandler) PromptVariants(w http.ResponseWriter, r *http.Request) {
-	raw, err := readRequestBody(r)
-	if err != nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusBadRequest, "", "Failed to read request body", nil)
+	raw, ok := readJSONBody(w, r, h.cfgStore)
+	if !ok {
 		return
 	}
 	req, vErrs := assistantschema.DecodeAssistantPromptVariantsRequest(raw)
@@ -162,9 +158,8 @@ func (h *AssistantHandler) PromptVariants(w http.ResponseWriter, r *http.Request
 
 // RecommendParams handles POST /api/assistant/generate/recommend-params.
 func (h *AssistantHandler) RecommendParams(w http.ResponseWriter, r *http.Request) {
-	raw, err := readRequestBody(r)
-	if err != nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusBadRequest, "", "Failed to read request body", nil)
+	raw, ok := readJSONBody(w, r, h.cfgStore)
+	if !ok {
 		return
 	}
 	req, vErrs := assistantschema.DecodeAssistantRecommendParamsRequest(raw)
@@ -193,9 +188,8 @@ func (h *AssistantHandler) DiagnoseJob(w http.ResponseWriter, r *http.Request) {
 
 // PlanEdit handles POST /api/assistant/edit/plan.
 func (h *AssistantHandler) PlanEdit(w http.ResponseWriter, r *http.Request) {
-	raw, err := readRequestBody(r)
-	if err != nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusBadRequest, "", "Failed to read request body", nil)
+	raw, ok := readJSONBody(w, r, h.cfgStore)
+	if !ok {
 		return
 	}
 	req, vErrs := assistantschema.DecodeAssistantEditPlanRequest(raw)
@@ -335,9 +329,8 @@ func (h *AssistantHandler) AnalyzeGalleryImage(w http.ResponseWriter, r *http.Re
 
 // BatchAnalyzeGallery handles POST /api/assistant/gallery/batch/analyze (202).
 func (h *AssistantHandler) BatchAnalyzeGallery(w http.ResponseWriter, r *http.Request) {
-	raw, err := readRequestBody(r)
-	if err != nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusBadRequest, "", "Failed to read request body", nil)
+	raw, ok := readJSONBody(w, r, h.cfgStore)
+	if !ok {
 		return
 	}
 	req, vErrs := assistantschema.DecodeAssistantGalleryBatchAnalyzeRequest(raw)

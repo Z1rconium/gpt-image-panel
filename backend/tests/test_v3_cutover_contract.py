@@ -177,3 +177,33 @@ def test_standalone_go_crud_lifecycle(client):
     convs = client.get("/api/agent/conversations").json()
     items = convs.get("items") if isinstance(convs, dict) else convs
     assert any(c["title"] == "V3 Agent" for c in items)
+
+
+def test_sigterm_closes_active_sse_and_releases_worker_slots(tmp_path):
+    from backend.tests.support.contract import _go_test_client
+
+    with _go_test_client(tmp_path, with_process=True) as (client, process):
+        with client.stream("GET", "/api/generate/jobs/events") as stream:
+            assert stream.status_code == 200
+            lines = stream.iter_lines()
+            assert next(lines) == "event: jobs"
+            assert not stream.is_closed
+            process.terminate()
+            assert process.wait(timeout=4) == 0
+
+    with sqlite3.connect(tmp_path / "data" / "app.sqlite3") as database:
+        assert database.execute("SELECT COUNT(*) FROM worker_heartbeats").fetchone() == (0,)
+        assert database.execute("SELECT COUNT(*) FROM sse_slots").fetchone() == (0,)
+
+
+def test_svg_renderer_cli(tmp_path):
+    result = subprocess.run(
+        [str(resolve_go_backend_bin()), "svg-render", "32", "24"],
+        input=b'<svg xmlns="http://www.w3.org/2000/svg" width="32" height="24">'
+              b'<rect width="32" height="24" fill="blue"/><text x="2" y="18">a</text></svg>',
+        env=dict(os.environ, DATA_DIR=str(tmp_path)),
+        capture_output=True, timeout=15,
+    )
+    assert result.returncode == 0, result.stderr.decode()
+    assert result.stdout.startswith(b"RIFF")
+    assert result.stdout[8:12] == b"WEBP"

@@ -47,9 +47,8 @@ func (h *SnippetsHandler) List(w http.ResponseWriter, r *http.Request) {
 
 // Search handles POST /api/prompt-snippets/search.
 func (h *SnippetsHandler) Search(w http.ResponseWriter, r *http.Request) {
-	raw, err := readRequestBody(r)
-	if err != nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusBadRequest, "", "Failed to read request body", nil)
+	raw, ok := readJSONBody(w, r, h.cfgStore)
+	if !ok {
 		return
 	}
 	req, vErrs := snippetsschema.DecodePromptSnippetSearchRequest(raw)
@@ -67,9 +66,8 @@ func (h *SnippetsHandler) Search(w http.ResponseWriter, r *http.Request) {
 
 // Create handles POST /api/prompt-snippets.
 func (h *SnippetsHandler) Create(w http.ResponseWriter, r *http.Request) {
-	raw, err := readRequestBody(r)
-	if err != nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusBadRequest, "", "Failed to read request body", nil)
+	raw, ok := readJSONBody(w, r, h.cfgStore)
+	if !ok {
 		return
 	}
 	req, vErrs := snippetsschema.DecodePromptSnippetCreateRequest(raw)
@@ -87,9 +85,8 @@ func (h *SnippetsHandler) Create(w http.ResponseWriter, r *http.Request) {
 
 // Update handles PATCH /api/prompt-snippets/{snippet_id}.
 func (h *SnippetsHandler) Update(w http.ResponseWriter, r *http.Request) {
-	raw, err := readRequestBody(r)
-	if err != nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusBadRequest, "", "Failed to read request body", nil)
+	raw, ok := readJSONBody(w, r, h.cfgStore)
+	if !ok {
 		return
 	}
 	req, vErrs := snippetsschema.DecodePromptSnippetUpdateRequest(raw)

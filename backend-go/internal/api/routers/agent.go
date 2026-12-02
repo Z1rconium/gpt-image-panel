@@ -35,9 +35,8 @@ func (h *AgentHandler) ListConversations(w http.ResponseWriter, r *http.Request)
 
 // CreateConversation handles POST /api/agent/conversations (201).
 func (h *AgentHandler) CreateConversation(w http.ResponseWriter, r *http.Request) {
-	raw, err := readRequestBody(r)
-	if err != nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusBadRequest, "", "Failed to read request body", nil)
+	raw, ok := readJSONBody(w, r, h.cfgStore)
+	if !ok {
 		return
 	}
 	req, vErrs := agentschema.DecodeAgentConversationCreateRequest(raw)
@@ -90,9 +89,8 @@ func (h *AgentHandler) GetConversation(w http.ResponseWriter, r *http.Request) {
 // RenameConversation handles PATCH /api/agent/conversations/{conversation_id}.
 func (h *AgentHandler) RenameConversation(w http.ResponseWriter, r *http.Request) {
 	convID := r.PathValue("conversation_id")
-	raw, err := readRequestBody(r)
-	if err != nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusBadRequest, "", "Failed to read request body", nil)
+	raw, ok := readJSONBody(w, r, h.cfgStore)
+	if !ok {
 		return
 	}
 	req, vErrs := agentschema.DecodeAgentConversationRenameRequest(raw)
@@ -111,9 +109,8 @@ func (h *AgentHandler) RenameConversation(w http.ResponseWriter, r *http.Request
 // SelectBranch handles PATCH /api/agent/conversations/{conversation_id}/branch.
 func (h *AgentHandler) SelectBranch(w http.ResponseWriter, r *http.Request) {
 	convID := r.PathValue("conversation_id")
-	raw, err := readRequestBody(r)
-	if err != nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusBadRequest, "", "Failed to read request body", nil)
+	raw, ok := readJSONBody(w, r, h.cfgStore)
+	if !ok {
 		return
 	}
 	req, vErrs := agentschema.DecodeAgentBranchSelectRequest(raw)
@@ -145,9 +142,8 @@ func (h *AgentHandler) DeleteConversation(w http.ResponseWriter, r *http.Request
 // StartTurn handles POST /api/agent/conversations/{conversation_id}/turns (202 created, 200 replayed).
 func (h *AgentHandler) StartTurn(w http.ResponseWriter, r *http.Request) {
 	convID := r.PathValue("conversation_id")
-	raw, err := readRequestBody(r)
-	if err != nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusBadRequest, "", "Failed to read request body", nil)
+	raw, ok := readJSONBody(w, r, h.cfgStore)
+	if !ok {
 		return
 	}
 	req, vErrs := agentschema.DecodeAgentTurnRequest(raw, h.cfgStore.Load())

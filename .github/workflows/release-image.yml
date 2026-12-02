@@ -32,9 +32,52 @@ jobs:
     name: Verify
     uses: ./.github/workflows/verify.yml
 
+  existing:
+    name: Verify any pre-published image
+    needs: verify
+    runs-on: ubuntu-24.04
+    outputs:
+      present: ${{ steps.index.outputs.present }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check manifest and revision
+        id: index
+        env:
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          tag=$(tr -d '\r\n' < VERSION)
+          if [ "$REF_TYPE" = tag ] && [ "$REF_NAME" != "$tag" ]; then
+            echo "::error::git tag does not match VERSION"
+            exit 1
+          fi
+          revision=$(git rev-parse HEAD)
+          if ! docker buildx imagetools inspect --raw "$IMAGE:$tag" > "$RUNNER_TEMP/index.json" 2> "$RUNNER_TEMP/inspect-error"; then
+            if ! grep -Eqi 'not found|manifest unknown' "$RUNNER_TEMP/inspect-error"; then
+              cat "$RUNNER_TEMP/inspect-error" >&2
+              exit 1
+            fi
+            echo "present=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          platforms=$(jq -r '[.manifests[].platform | "\(.os)/\(.architecture)"] | sort | join(" ")' "$RUNNER_TEMP/index.json")
+          if [ "$platforms" != "linux/amd64 linux/arm64" ]; then
+            echo "::error::unexpected platform set: $platforms"
+            exit 1
+          fi
+          for digest in $(jq -r '.manifests[].digest' "$RUNNER_TEMP/index.json"); do
+            image_revision=$(docker buildx imagetools inspect "$IMAGE@$digest" --format '{{index .Image.Config.Labels "org.opencontainers.image.revision"}}')
+            if [ "$image_revision" != "$revision" ]; then
+              echo "::error::existing image $IMAGE:$tag does not match Git revision $revision"
+              exit 1
+            fi
+          done
+          echo "present=true" >> "$GITHUB_OUTPUT"
+
   build:
     name: Build ${{ matrix.arch }}
-    needs: verify
+    needs: existing
+    if: needs.existing.outputs.present != 'true'
     strategy:
       # Let both native builds report their own failure; cancelling the other
       # architecture hides the actionable CI error and leaves no digest.
@@ -61,6 +104,7 @@ jobs:
             exit 1
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          echo "revision=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - uses: docker/setup-buildx-action@v4
 
@@ -73,7 +117,7 @@ jobs:
       - name: Build and push by digest
         env:
           TAG: ${{ steps.release.outputs.tag }}
-          VCS_REF: ${{ github.sha }}
+          VCS_REF: ${{ steps.release.outputs.revision }}
         run: |
           docker buildx bake --progress=plain --metadata-file "$RUNNER_TEMP/bake-metadata.json" \
             "release-${{ matrix.arch }}"

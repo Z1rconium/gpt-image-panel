@@ -238,9 +238,8 @@ func (h *GalleryHandler) List(w http.ResponseWriter, r *http.Request) {
 
 // Search handles POST /api/gallery/search.
 func (h *GalleryHandler) Search(w http.ResponseWriter, r *http.Request) {
-	raw, err := readRequestBody(r)
-	if err != nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusBadRequest, "", "Failed to read request body", nil)
+	raw, ok := readJSONBody(w, r, h.cfgStore)
+	if !ok {
 		return
 	}
 	req, vErrs := galleryschema.DecodeGallerySearchRequest(raw)
@@ -253,9 +252,8 @@ func (h *GalleryHandler) Search(w http.ResponseWriter, r *http.Request) {
 
 // ThumbnailStatuses handles POST /api/gallery/thumbnails/status.
 func (h *GalleryHandler) ThumbnailStatuses(w http.ResponseWriter, r *http.Request) {
-	raw, err := readRequestBody(r)
-	if err != nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusBadRequest, "", "Failed to read request body", nil)
+	raw, ok := readJSONBody(w, r, h.cfgStore)
+	if !ok {
 		return
 	}
 	req, vErrs := galleryschema.DecodeGalleryThumbnailStatusRequest(raw)
@@ -347,9 +345,8 @@ func (h *GalleryHandler) ImageCollections(w http.ResponseWriter, r *http.Request
 // UpdateFavorite handles PATCH /api/gallery/{image_id}/favorite.
 func (h *GalleryHandler) UpdateFavorite(w http.ResponseWriter, r *http.Request) {
 	imageID := r.PathValue("image_id")
-	raw, err := readRequestBody(r)
-	if err != nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusBadRequest, "", "Failed to read request body", nil)
+	raw, ok := readJSONBody(w, r, h.cfgStore)
+	if !ok {
 		return
 	}
 	req, vErrs := galleryschema.DecodeGalleryFavoriteRequest(raw)

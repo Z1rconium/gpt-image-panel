@@ -70,7 +70,7 @@ func DecodeOverallConfigUpdateRequest(raw []byte) (*OverallConfigUpdateRequest, 
 	if err != nil {
 		return nil, err
 	}
-	errs := &validate.ValidationErrors{}
+	errs := validate.NewJSONErrors(raw)
 	validate.CheckAllowedFields(obj, overallConfigUpdateRequestFields, nil, errs)
 	req := &OverallConfigUpdateRequest{
 		Updates: []OverallConfigUpdateItem{},
@@ -187,7 +187,7 @@ func DecodeProviderMappingValidateRequest(raw []byte) (*ProviderMappingValidateR
 	if err != nil {
 		return nil, err
 	}
-	errs := &validate.ValidationErrors{}
+	errs := validate.NewJSONErrors(raw)
 	validate.CheckAllowedFields(obj, providerMappingValidateFields, nil, errs)
 	if errs.HasErrors() {
 		return nil, errs

@@ -1,5 +1,14 @@
 # Changelog
 
+## v3.0.0-beta.2
+
+- Close SSE streams at shutdown and reserve independent deadlines for HTTP draining, worker finalization, and SQLite heartbeat cleanup. Compose now allows a 30-second graceful stop.
+- Coordinate all SSE connection quotas in SQLite across replicas. The in-process event bus remains available for single-instance event fan-out.
+- Restore OpenAPI, Swagger UI, and ReDoc on the Go backend. Match v2.0.1 request coercion, JSON error details, extra-field ordering, and method errors covered by the differential replay.
+- Run SVG rasterization with a scrubbed environment, Linux Landlock filesystem isolation, seccomp network restrictions, and bounded subprocess output.
+- Speed up 2K masked edits with contiguous Gaussian convolution, eliminate repeated thumbnail probing for still images, and initialize libvips on the first image operation.
+- Compare prereleases with SemVer precedence and check published image revisions against the Git tag. Add repeatable v2.0.1 HTTP replay and distinct L8 download, SSE stability, and quota checks.
+
 ## v3.0.0-beta.1
 
 Pre-release cutover to the single-binary Go backend (Phases 6–7 of the backend migration). All HTTP endpoints, SSE streams, SQLite schema/migrations, background dispatchers, libvips image processing, and SVG rasterization run natively in Go (`gpt-image-panel`), with Python removed from the runtime image and Phase 7 native optimizations enabled behind per-item rollback switches (`plan/adr/`).

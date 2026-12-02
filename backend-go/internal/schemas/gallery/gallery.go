@@ -136,7 +136,7 @@ type GalleryThumbnailStatusRequest struct {
 
 // DecodeGallerySearchRequest strictly validates POST /api/gallery/search payloads.
 func DecodeGallerySearchRequest(raw []byte) (GallerySearchRequest, *validate.ValidationErrors) {
-	errs := &validate.ValidationErrors{}
+	errs := validate.NewJSONErrors(raw)
 	obj, err := validate.DecodeJSONObject(raw)
 	if err != nil {
 		errs.Add("Input should be a valid dictionary or object to extract fields from")
@@ -181,36 +181,36 @@ func DecodeGallerySearchRequest(raw []byte) (GallerySearchRequest, *validate.Val
 			req.MaskOnly = &b
 		}
 	}
-	if v, ok := obj["page"]; ok && v != nil {
+	if v, ok := obj["page"]; ok {
 		if p, ok := validate.AsIntLax(v, []string{"page"}, errs); ok {
 			if validate.CheckIntBounds(p, 1, 0, true, false, []string{"page"}, errs) {
 				req.Page = int(p)
 			}
 		}
 	}
-	if v, ok := obj["page_size"]; ok && v != nil {
+	if v, ok := obj["page_size"]; ok {
 		if ps, ok := validate.AsIntLax(v, []string{"page_size"}, errs); ok {
 			if validate.CheckIntBounds(ps, 1, 100, true, true, []string{"page_size"}, errs) {
 				req.PageSize = int(ps)
 			}
 		}
 	}
-	if v, ok := obj["include_total_bytes"]; ok && v != nil {
+	if v, ok := obj["include_total_bytes"]; ok {
 		if b, ok := validate.AsBoolLax(v, []string{"include_total_bytes"}, errs); ok {
 			req.IncludeTotalBytes = b
 		}
 	}
-	if v, ok := obj["include_counts"]; ok && v != nil {
+	if v, ok := obj["include_counts"]; ok {
 		if b, ok := validate.AsBoolLax(v, []string{"include_counts"}, errs); ok {
 			req.IncludeCounts = b
 		}
 	}
-	if v, ok := obj["include_filter_options"]; ok && v != nil {
+	if v, ok := obj["include_filter_options"]; ok {
 		if b, ok := validate.AsBoolLax(v, []string{"include_filter_options"}, errs); ok {
 			req.IncludeFilterOptions = b
 		}
 	}
-	if v, ok := obj["direction"]; ok && v != nil {
+	if v, ok := obj["direction"]; ok {
 		if s, ok := validate.AsString(v, []string{"direction"}, errs); ok {
 			if validate.CheckStringBounds(s, 0, 8, nil, []string{"direction"}, errs) {
 				req.Direction = s
@@ -245,7 +245,7 @@ func DecodeGallerySearchRequest(raw []byte) (GallerySearchRequest, *validate.Val
 
 // DecodeGalleryThumbnailStatusRequest strictly validates POST /api/gallery/thumbnails/status payloads.
 func DecodeGalleryThumbnailStatusRequest(raw []byte) (GalleryThumbnailStatusRequest, *validate.ValidationErrors) {
-	errs := &validate.ValidationErrors{}
+	errs := validate.NewJSONErrors(raw)
 	obj, err := validate.DecodeJSONObject(raw)
 	if err != nil {
 		errs.Add("Input should be a valid dictionary or object to extract fields from")

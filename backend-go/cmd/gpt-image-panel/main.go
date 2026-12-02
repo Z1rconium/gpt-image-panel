@@ -68,6 +68,11 @@ func main() {
 		}
 	case "svg-render":
 		if err := runSVGRender(os.Args[2:]); err != nil {
+			fmt.Fprintf(os.Stderr, "gpt-image-panel svg-render failed: %v\n", err)
+			os.Exit(1)
+		}
+	case "svg-render-worker":
+		if err := runSVGRenderWorker(os.Args[2:]); err != nil {
 			fmt.Fprintf(os.Stderr, "svg-render failed: %v\n", err)
 			os.Exit(1)
 		}
@@ -93,6 +98,20 @@ func runSVGRender(args []string) error {
 	if len(args) != 2 {
 		return errors.New("usage: gpt-image-panel svg-render <width> <height>")
 	}
+	maxInput := int64(25 * 1024 * 1024)
+	if cfg, err := config.LoadFromOS(); err == nil && cfg.MaxFileSizeMB > 0 {
+		maxInput = int64(cfg.MaxFileSizeMB) * 1024 * 1024
+	}
+	return execSVGWorker(
+		[]string{"svg-render-worker", args[0], args[1], strconv.FormatInt(maxInput, 10)},
+		[]string{"LANG=C.UTF-8", "GOMAXPROCS=1"},
+	)
+}
+
+func runSVGRenderWorker(args []string) error {
+	if len(args) != 3 {
+		return errors.New("invalid SVG renderer arguments")
+	}
 	width, err := strconv.Atoi(args[0])
 	if err != nil || width <= 0 || width > 16384 {
 		return fmt.Errorf("invalid target width %q", args[0])
@@ -105,9 +124,9 @@ func runSVGRender(args []string) error {
 	setBoundedRlimit(syscall.RLIMIT_CPU, 10)
 	setBoundedRlimit(syscall.RLIMIT_FSIZE, 10*1024*1024)
 
-	maxInput := int64(25 * 1024 * 1024)
-	if cfg, cfgErr := config.LoadFromOS(); cfgErr == nil && cfg != nil && cfg.MaxFileSizeMB > 0 {
-		maxInput = int64(cfg.MaxFileSizeMB) * 1024 * 1024
+	maxInput, err := strconv.ParseInt(args[2], 10, 64)
+	if err != nil || maxInput <= 0 {
+		return errors.New("invalid SVG input limit")
 	}
 	raw, err := io.ReadAll(io.LimitReader(os.Stdin, maxInput+1))
 	if err != nil {
@@ -119,6 +138,9 @@ func runSVGRender(args []string) error {
 	webpBytes, err := imaging.RenderSVGRasterToWebP(raw, width, height)
 	if err != nil {
 		return err
+	}
+	if len(webpBytes) > imaging.MaxSVGRenderOutputBytes {
+		return errors.New("SVG renderer output exceeds byte limit")
 	}
 	_, err = os.Stdout.Write(webpBytes)
 	return err
@@ -238,9 +260,8 @@ func runServe() error {
 		return err
 	}
 	metricsStore := observability.NewMetricsStore(2048)
-	if err := imaging.InitVips(); err != nil {
-		return fmt.Errorf("init libvips: %w", err)
-	}
+	// The image entry points initialize libvips on first use. Startup is
+	// gated on storage and configuration, without loading image codecs.
 	database, err := db.Open(cfgStore, metricsStore, logger)
 	if err != nil {
 		return fmt.Errorf("open sqlite database: %w", err)
@@ -274,8 +295,6 @@ func runServe() error {
 
 	topology := ssefeed.NewInstanceTopology(workerID, ssefeed.DefaultPeerHeartbeatWindow)
 	sseLimiter := ssefeed.NewLimiter(cfgStore, coordStore, metricsStore)
-	sseLimiter.SetTopology(topology)
-	rmService.SetInMemorySSECount(sseLimiter.ActiveCount)
 	rmService.SetTopologyRefresh(func(c context.Context) bool {
 		single, _ := topology.Refresh(c, coordStore, time.Now().UTC())
 		return single
@@ -417,9 +436,21 @@ func runServe() error {
 		return fmt.Errorf("listen %s: %w", listenAddr, err)
 	}
 
+	streamCtx, stopStreams := context.WithCancel(context.Background())
+	defer stopStreams()
 	srv := &http.Server{
-		Addr:              listenAddr,
-		Handler:           gw.Handler(),
+		Addr: listenAddr,
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !strings.HasPrefix(r.URL.Path, "/api/") || !strings.HasSuffix(r.URL.Path, "/events") {
+				gw.Handler().ServeHTTP(w, r)
+				return
+			}
+			ctx, cancel := context.WithCancel(r.Context())
+			defer cancel()
+			stop := context.AfterFunc(streamCtx, cancel)
+			defer stop()
+			gw.Handler().ServeHTTP(w, r.WithContext(ctx))
+		}),
 		ReadHeaderTimeout: 15 * time.Second,
 		IdleTimeout:       120 * time.Second,
 		// No global WriteTimeout so long-lived SSE streams stay open.
@@ -506,18 +537,22 @@ func runServe() error {
 
 	g.Go(func() error {
 		<-gCtx.Done()
-		// Strict shutdown sequence:
-		// drain HTTP -> wait agent admissions -> cancel bg workers & active agent runs -> wait bg/assistant/preview -> close DB.
-		drainCtx, cancelDrain := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancelDrain()
-		if err := srv.Shutdown(drainCtx); err != nil {
+		stopStreams()
+		httpCtx, cancelHTTP := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancelHTTP()
+		if err := srv.Shutdown(httpCtx); err != nil {
 			logger.Warn("HTTP server drain error", slog.String("error", err.Error()))
+			_ = srv.Close()
 		}
 		if pprofSrv != nil {
-			if err := pprofSrv.Shutdown(drainCtx); err != nil {
+			if err := pprofSrv.Shutdown(httpCtx); err != nil {
 				logger.Warn("Loopback pprof server drain error", slog.String("error", err.Error()))
+				_ = pprofSrv.Close()
 			}
 		}
+
+		drainCtx, cancelDrain := context.WithTimeout(context.Background(), 15*time.Second)
+		defer cancelDrain()
 		if err := agentService.WaitAdmissions(drainCtx); err != nil {
 			logger.Warn("Agent turn admissions drain error", slog.String("error", err.Error()))
 		}
@@ -530,7 +565,11 @@ func runServe() error {
 		if err := visionPreviews.Drain(drainCtx); err != nil {
 			logger.Warn("Vision preview drain error", slog.String("error", err.Error()))
 		}
-		_ = coordStore.DeleteWorkerHeartbeat(drainCtx, workerID)
+		cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancelCleanup()
+		if err := coordStore.DeleteWorkerHeartbeat(cleanupCtx, workerID); err != nil {
+			logger.Warn("Worker heartbeat cleanup failed", slog.String("error", err.Error()))
+		}
 		if err := database.Close(); err != nil {
 			logger.Warn("SQLite close error", slog.String("error", err.Error()))
 		}

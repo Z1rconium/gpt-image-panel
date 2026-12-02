@@ -213,7 +213,6 @@ type Config struct {
 	GoDispatchersEnabled      bool
 	GoDispatchersDisabled     map[string]bool
 	GoSSEInProcessBus         bool
-	GoSSEInMemoryLimiter      bool
 	GoProgressGroupCommit     bool
 	GoStaticPrecompressed     bool
 	GoStaticEmbedded          bool
@@ -605,7 +604,6 @@ func LoadWithProcs(lookup func(string) (string, bool), procs int) (*Config, erro
 		GoDispatchersEnabled:      envFlag(lookup, "GO_DISPATCHERS_ENABLED", "true"),
 		GoDispatchersDisabled:     parseRouteDisableSet(envOrDefault(lookup, "GO_DISPATCHERS_DISABLED", "")),
 		GoSSEInProcessBus:         envFlag(lookup, "GO_SSE_INPROCESS_BUS", "true"),
-		GoSSEInMemoryLimiter:      envFlag(lookup, "GO_SSE_INMEMORY_LIMITER", "true"),
 		GoProgressGroupCommit:     envFlag(lookup, "GO_PROGRESS_GROUP_COMMIT", "true"),
 		GoStaticPrecompressed:     envFlag(lookup, "GO_STATIC_PRECOMPRESSED", "true"),
 		GoStaticEmbedded:          envFlag(lookup, "GO_STATIC_EMBEDDED", "true"),

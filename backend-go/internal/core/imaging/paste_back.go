@@ -93,10 +93,9 @@ func PasteBackBytes(resultBytes, primaryBytes, maskBytes []byte, opts PasteBackO
 		band = featherBandMinPx
 	}
 
-	blurred := gaussianBlurGray(edited, w, h, float64(band)/2.0)
-	compositeMask := make([]byte, w*h)
-	for i := 0; i < w*h; i++ {
-		v := min(255, int(blurred[i])*featherGain)
+	compositeMask := gaussianBlurGray(edited, w, h, float64(band)/2.0)
+	for i, alpha := range compositeMask {
+		v := min(255, int(alpha)*featherGain)
 		if edited[i] > byte(v) {
 			compositeMask[i] = edited[i]
 		} else {
@@ -189,52 +188,6 @@ func PasteBackBytes(resultBytes, primaryBytes, maskBytes []byte, opts PasteBackO
 		"paste_back":       "applied",
 		"paste_back_scale": scaleRounded,
 	}, nil
-}
-
-func gaussianBlurGray(src []byte, w, h int, radius float64) []byte {
-	if radius <= 0 {
-		out := make([]byte, len(src))
-		copy(out, src)
-		return out
-	}
-	kRadius := max(1, int(math.Ceil(radius*3.0)))
-	kernel := make([]float64, 2*kRadius+1)
-	var sum float64
-	inv2s2 := 1.0 / (2.0 * radius * radius)
-	for i := -kRadius; i <= kRadius; i++ {
-		wt := math.Exp(-float64(i*i) * inv2s2)
-		kernel[i+kRadius] = wt
-		sum += wt
-	}
-	for i := range kernel {
-		kernel[i] /= sum
-	}
-	tmp := make([]float64, w*h)
-	for y := 0; y < h; y++ {
-		row := y * w
-		for x := 0; x < w; x++ {
-			var acc float64
-			for k := -kRadius; k <= kRadius; k++ {
-				sx := min(w-1, max(0, x+k))
-				acc += float64(src[row+sx]) * kernel[k+kRadius]
-			}
-			tmp[row+x] = acc
-		}
-	}
-	dst := make([]byte, w*h)
-	for y := 0; y < h; y++ {
-		row := y * w
-		for x := 0; x < w; x++ {
-			var acc float64
-			for k := -kRadius; k <= kRadius; k++ {
-				sy := min(h-1, max(0, y+k))
-				acc += tmp[sy*w+x] * kernel[k+kRadius]
-			}
-			v := int(math.Round(acc))
-			dst[row+x] = byte(min(255, max(0, v)))
-		}
-	}
-	return dst
 }
 
 func resizeNearestGray(src []byte, sw, sh, dw, dh int) []byte {

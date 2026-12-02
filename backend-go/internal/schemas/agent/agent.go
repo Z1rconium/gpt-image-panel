@@ -166,7 +166,7 @@ type AgentTurnStatus struct {
 
 // DecodeAgentConversationCreateRequest strictly validates POST /api/agent/conversations.
 func DecodeAgentConversationCreateRequest(raw []byte) (AgentConversationCreateRequest, *validate.ValidationErrors) {
-	errs := &validate.ValidationErrors{}
+	errs := validate.NewJSONErrors(raw)
 	obj, err := validate.DecodeJSONObject(raw)
 	if err != nil {
 		errs.Add("Input should be a valid dictionary or object to extract fields from")
@@ -189,7 +189,7 @@ func DecodeAgentConversationCreateRequest(raw []byte) (AgentConversationCreateRe
 
 // DecodeAgentConversationRenameRequest strictly validates PATCH /api/agent/conversations/{id}.
 func DecodeAgentConversationRenameRequest(raw []byte) (AgentConversationRenameRequest, *validate.ValidationErrors) {
-	errs := &validate.ValidationErrors{}
+	errs := validate.NewJSONErrors(raw)
 	obj, err := validate.DecodeJSONObject(raw)
 	if err != nil {
 		errs.Add("Input should be a valid dictionary or object to extract fields from")
@@ -217,7 +217,7 @@ func DecodeAgentConversationRenameRequest(raw []byte) (AgentConversationRenameRe
 
 // DecodeAgentBranchSelectRequest strictly validates PATCH /api/agent/conversations/{id}/branch.
 func DecodeAgentBranchSelectRequest(raw []byte) (AgentBranchSelectRequest, *validate.ValidationErrors) {
-	errs := &validate.ValidationErrors{}
+	errs := validate.NewJSONErrors(raw)
 	obj, err := validate.DecodeJSONObject(raw)
 	if err != nil {
 		errs.Add("Input should be a valid dictionary or object to extract fields from")
@@ -335,7 +335,7 @@ func decodeImageParams(v any, errs *validate.ValidationErrors) AgentImageParams 
 
 // DecodeAgentTurnRequest strictly validates POST /api/agent/conversations/{id}/turns.
 func DecodeAgentTurnRequest(raw []byte, cfg *config.Config) (AgentTurnRequest, *validate.ValidationErrors) {
-	errs := &validate.ValidationErrors{}
+	errs := validate.NewJSONErrors(raw)
 	obj, err := validate.DecodeJSONObject(raw)
 	if err != nil {
 		errs.Add("Input should be a valid dictionary or object to extract fields from")

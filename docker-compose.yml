@@ -1,6 +1,6 @@
 services:
   web:
-    image: ${GPT_IMAGE_PANEL_IMAGE:-ghcr.io/z1rconium/gpt-image-linux:v3.0.0-beta.1}
+    image: ${GPT_IMAGE_PANEL_IMAGE:-ghcr.io/z1rconium/gpt-image-linux:v3.0.0-beta.2}
     container_name: gpt-image-panel-web
     ports:
       - "127.0.0.1:9090:9090"
@@ -76,6 +76,7 @@ services:
       - LOG_LEVEL
       - LOG_RETENTION_HOURS
       - TURNSTILE_TIMEOUT_SECONDS
+    stop_grace_period: 30s
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "/usr/local/bin/gpt-image-panel", "healthcheck"]

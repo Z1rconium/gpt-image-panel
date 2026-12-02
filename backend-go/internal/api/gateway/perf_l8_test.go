@@ -94,8 +94,8 @@ func TestL8PerformanceComparison(t *testing.T) {
 		t.Fatal(err)
 	}
 	repoRoot := filepath.Dir(goRoot)
-	binPath := filepath.Join(goRoot, "bin", "gpt-image-panel")
-	if _, err := os.Stat(binPath); err != nil {
+	binPath := os.Getenv("GO_L8_BACKEND_BIN")
+	if binPath == "" {
 		binPath = filepath.Join(t.TempDir(), "gpt-image-panel")
 		buildCmd := exec.Command("go", "build", "-tags", "sqlite_fts5", "-pgo=auto", "-o", binPath, "./cmd/gpt-image-panel")
 		buildCmd.Dir = goRoot
@@ -233,6 +233,15 @@ func TestL8PerformanceComparison(t *testing.T) {
 	var maskBuf bytes.Buffer
 	_ = png.Encode(&maskBuf, maskImg)
 	mask2k := maskBuf.Bytes()
+	if corpusDir := os.Getenv("L8_CORPUS_OUT"); corpusDir != "" {
+		for name, data := range map[string][]byte{
+			"thumbnail.png": png2k, "primary.png": primary2k, "result.png": result2k, "mask.png": mask2k,
+		} {
+			if err := os.WriteFile(filepath.Join(corpusDir, name), data, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	pbOpts := imaging.PasteBackOptions{OutputFormat: "png"}
 
 	pbLat := make([]float64, 0, 8)

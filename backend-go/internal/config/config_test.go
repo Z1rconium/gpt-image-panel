@@ -353,7 +353,7 @@ func TestGOMAXPROCSConcurrencyDefaultsAndRollback(t *testing.T) {
 				tc.wantImg, tc.wantThm, tc.wantFile, tc.wantDB,
 			)
 		}
-		if !cfg.GoSSEInProcessBus || !cfg.GoSSEInMemoryLimiter || !cfg.GoProgressGroupCommit ||
+		if !cfg.GoSSEInProcessBus || !cfg.GoProgressGroupCommit ||
 			!cfg.GoStaticPrecompressed || !cfg.GoStaticEmbedded || !cfg.GoAutoConcurrencyDefaults {
 			t.Fatalf("procs=%d expected all P7 switches default true", tc.procs)
 		}
@@ -363,7 +363,6 @@ func TestGOMAXPROCSConcurrencyDefaultsAndRollback(t *testing.T) {
 	offEnv := map[string]string{
 		"GO_AUTO_CONCURRENCY_DEFAULTS": "false",
 		"GO_SSE_INPROCESS_BUS":         "false",
-		"GO_SSE_INMEMORY_LIMITER":      "false",
 		"GO_PROGRESS_GROUP_COMMIT":     "false",
 		"GO_STATIC_PRECOMPRESSED":      "false",
 		"GO_STATIC_EMBEDDED":           "false",
@@ -383,7 +382,7 @@ func TestGOMAXPROCSConcurrencyDefaultsAndRollback(t *testing.T) {
 		t.Fatalf("rollback defaults mismatch: img=%d thm=%d file=%d db=%d",
 			cfgOff.ImageCPUConcurrency, cfgOff.ThumbnailCPUConcurrency, cfgOff.FileIOConcurrency, cfgOff.DBExecutorWorkers)
 	}
-	if cfgOff.GoSSEInProcessBus || cfgOff.GoSSEInMemoryLimiter || cfgOff.GoProgressGroupCommit ||
+	if cfgOff.GoSSEInProcessBus || cfgOff.GoProgressGroupCommit ||
 		cfgOff.GoStaticPrecompressed || cfgOff.GoStaticEmbedded || cfgOff.GoAutoConcurrencyDefaults {
 		t.Fatalf("expected all P7 boolean switches false when disabled")
 	}

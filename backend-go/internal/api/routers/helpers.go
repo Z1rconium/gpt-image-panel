@@ -1,9 +1,14 @@
 package routers
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"mime"
 	"net/http"
+	"strings"
+	"unicode/utf8"
 
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/api/middleware"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/config"
@@ -36,11 +41,41 @@ func writeRouteError(
 	)
 }
 
-func readRequestBody(r *http.Request) ([]byte, error) {
+func readJSONBody(w http.ResponseWriter, r *http.Request, cfgStore *config.Store) ([]byte, bool) {
 	if r.Body == nil {
-		return nil, nil
+		return nil, true
 	}
-	return io.ReadAll(r.Body)
+	raw, err := io.ReadAll(r.Body)
+	if err != nil {
+		writeRouteError(w, r, cfgStore, http.StatusBadRequest, "", "Failed to read request body", nil)
+		return nil, false
+	}
+	if len(raw) == 0 {
+		return raw, true
+	}
+	if ct := r.Header.Get("Content-Type"); ct != "" {
+		mediaType, _, _ := mime.ParseMediaType(ct)
+		if mediaType != "application/json" && !(strings.HasPrefix(mediaType, "application/") && strings.HasSuffix(mediaType, "+json")) {
+			writeRouteError(w, r, cfgStore, http.StatusUnprocessableEntity, "validation_error", "Input should be a valid dictionary or object to extract fields from", nil)
+			return nil, false
+		}
+	}
+	if !utf8.Valid(raw) {
+		writeRouteError(w, r, cfgStore, http.StatusBadRequest, "", "There was an error parsing the body", nil)
+		return nil, false
+	}
+	if !json.Valid(raw) {
+		var parsed json.RawMessage
+		var syntax *json.SyntaxError
+		position := len(raw)
+		if errors.As(json.Unmarshal(raw, &parsed), &syntax) && syntax.Error() != "unexpected end of JSON input" {
+			position = int(syntax.Offset) - 1
+		}
+		detail := fmt.Sprintf("%d - JSON decode error", utf8.RuneCount(raw[:position]))
+		writeRouteError(w, r, cfgStore, http.StatusUnprocessableEntity, "validation_error", detail, nil)
+		return nil, false
+	}
+	return raw, true
 }
 
 func writeServiceError(w http.ResponseWriter, r *http.Request, cfgStore *config.Store, err error) {

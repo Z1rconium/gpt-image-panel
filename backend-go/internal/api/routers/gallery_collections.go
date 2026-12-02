@@ -25,9 +25,8 @@ func NewCollectionsHandler(cfgStore *config.Store, gallery *gallerystore.Store, 
 
 // CreateCollection handles POST /api/gallery/collections.
 func (h *CollectionsHandler) CreateCollection(w http.ResponseWriter, r *http.Request) {
-	raw, err := readRequestBody(r)
-	if err != nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusBadRequest, "", "Failed to read request body", nil)
+	raw, ok := readJSONBody(w, r, h.cfgStore)
+	if !ok {
 		return
 	}
 	req, vErrs := galleryschema.DecodeGalleryCollectionCreateRequest(raw)
@@ -49,9 +48,8 @@ func (h *CollectionsHandler) CreateCollection(w http.ResponseWriter, r *http.Req
 
 // ReorderCollections handles PUT /api/gallery/collections/order.
 func (h *CollectionsHandler) ReorderCollections(w http.ResponseWriter, r *http.Request) {
-	raw, err := readRequestBody(r)
-	if err != nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusBadRequest, "", "Failed to read request body", nil)
+	raw, ok := readJSONBody(w, r, h.cfgStore)
+	if !ok {
 		return
 	}
 	ids, vErrs := galleryschema.DecodeIDOrderRequest(raw)
@@ -74,9 +72,8 @@ func (h *CollectionsHandler) ReorderCollections(w http.ResponseWriter, r *http.R
 // UpdateCollection handles PATCH /api/gallery/collections/{collection_id}.
 func (h *CollectionsHandler) UpdateCollection(w http.ResponseWriter, r *http.Request) {
 	collectionID := r.PathValue("collection_id")
-	raw, err := readRequestBody(r)
-	if err != nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusBadRequest, "", "Failed to read request body", nil)
+	raw, ok := readJSONBody(w, r, h.cfgStore)
+	if !ok {
 		return
 	}
 	req, vErrs := galleryschema.DecodeGalleryCollectionUpdateRequest(raw)
@@ -118,9 +115,8 @@ func (h *CollectionsHandler) DeleteCollection(w http.ResponseWriter, r *http.Req
 // ReorderCollectionItems handles PUT /api/gallery/collections/{collection_id}/items/order.
 func (h *CollectionsHandler) ReorderCollectionItems(w http.ResponseWriter, r *http.Request) {
 	collectionID := r.PathValue("collection_id")
-	raw, err := readRequestBody(r)
-	if err != nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusBadRequest, "", "Failed to read request body", nil)
+	raw, ok := readJSONBody(w, r, h.cfgStore)
+	if !ok {
 		return
 	}
 	ids, vErrs := galleryschema.DecodeIDOrderRequest(raw)
@@ -155,9 +151,8 @@ func (h *CollectionsHandler) changeCollectionItems(w http.ResponseWriter, r *htt
 		writeRouteError(w, r, h.cfgStore, http.StatusNotFound, "", "Collection not found", nil)
 		return
 	}
-	raw, err := readRequestBody(r)
-	if err != nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusBadRequest, "", "Failed to read request body", nil)
+	raw, ok := readJSONBody(w, r, h.cfgStore)
+	if !ok {
 		return
 	}
 	req, vErrs := galleryschema.DecodeGalleryBatchRequest(raw)

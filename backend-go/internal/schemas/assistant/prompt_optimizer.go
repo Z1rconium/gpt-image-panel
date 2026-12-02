@@ -84,7 +84,7 @@ func DecodePromptOptimizerSystemPromptRequest(raw []byte) (*PromptOptimizerSyste
 	if err != nil {
 		return nil, err
 	}
-	errs := &validate.ValidationErrors{}
+	errs := validate.NewJSONErrors(raw)
 	req := &PromptOptimizerSystemPromptRequest{}
 	v, ok := obj["system_prompt"]
 	if !ok {
@@ -113,7 +113,7 @@ func DecodePromptOptimizeRequest(raw []byte) (*PromptOptimizeRequest, error) {
 	if err != nil {
 		return nil, err
 	}
-	errs := &validate.ValidationErrors{}
+	errs := validate.NewJSONErrors(raw)
 	req := &PromptOptimizeRequest{
 		TargetLanguage: "en",
 	}
@@ -205,7 +205,7 @@ func DecodeCredentialProbeRequest(raw []byte) (*CredentialProbeRequest, error) {
 	if len(obj) == 0 {
 		return &CredentialProbeRequest{}, nil
 	}
-	errs := &validate.ValidationErrors{}
+	errs := validate.NewJSONErrors(raw)
 	req := &CredentialProbeRequest{}
 	if v, ok := obj["use_credentials"]; ok {
 		if v == nil {

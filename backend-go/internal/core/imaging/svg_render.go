@@ -14,7 +14,22 @@ import (
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/svgvalidation"
 )
 
-const svgRenderTimeout = 10 * time.Second
+const (
+	svgRenderTimeout        = 10 * time.Second
+	MaxSVGRenderOutputBytes = 10 * 1024 * 1024
+)
+
+type cappedRenderBuffer struct {
+	buf   bytes.Buffer
+	limit int
+}
+
+func (b *cappedRenderBuffer) Write(p []byte) (int, error) {
+	if len(p) > b.limit-b.buf.Len() {
+		return 0, fmt.Errorf("SVG renderer exceeded %d-byte pipe limit", b.limit)
+	}
+	return b.buf.Write(p)
+}
 
 // SVGSubprocessFunc executes an isolated subprocess to rasterize SVG bytes into WebP.
 type SVGSubprocessFunc func(ctx context.Context, svgData []byte, width, height int) ([]byte, error)
@@ -73,11 +88,15 @@ func RunSVGRenderSubprocess(ctx context.Context, binaryPath string, svgData []by
 
 	cmd := exec.CommandContext(subCtx, binaryPath, "svg-render", strconv.Itoa(width), strconv.Itoa(height))
 	cmd.Stdin = bytes.NewReader(svgData)
-	var stdout, stderr bytes.Buffer
+	// Only the input-size setting is needed by the bootstrap process.
+	// The decoder itself inherits neither the server environment nor its secrets.
+	cmd.Env = []string{"MAX_FILE_SIZE_MB=" + strconv.Itoa(max(1, (len(svgData)+(1<<20)-1)>>20))}
+	stdout := cappedRenderBuffer{limit: MaxSVGRenderOutputBytes}
+	stderr := cappedRenderBuffer{limit: 16 * 1024}
 	cmd.Stdout = &stdout
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
-		tail := strings.TrimSpace(stderr.String())
+		tail := strings.TrimSpace(stderr.buf.String())
 		if len(tail) > 400 {
 			tail = tail[len(tail)-400:]
 		}
@@ -86,8 +105,8 @@ func RunSVGRenderSubprocess(ctx context.Context, binaryPath string, svgData []by
 		}
 		return nil, fmt.Errorf("svg-render subprocess failed: %w", err)
 	}
-	if stdout.Len() == 0 {
+	if stdout.buf.Len() == 0 {
 		return nil, fmt.Errorf("svg-render produced empty output")
 	}
-	return stdout.Bytes(), nil
+	return stdout.buf.Bytes(), nil
 }

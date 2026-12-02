@@ -90,9 +90,8 @@ func (h *PromptHandler) GetSystemPrompt(w http.ResponseWriter, r *http.Request) 
 
 // UpdateSystemPrompt handles POST /api/prompt/optimizer-system-prompt.
 func (h *PromptHandler) UpdateSystemPrompt(w http.ResponseWriter, r *http.Request) {
-	raw, err := readRequestBody(r)
-	if err != nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusBadRequest, "", "Failed to read request body", nil)
+	raw, ok := readJSONBody(w, r, h.cfgStore)
+	if !ok {
 		return
 	}
 	req, err := assistant.DecodePromptOptimizerSystemPromptRequest(raw)
@@ -110,9 +109,8 @@ func (h *PromptHandler) UpdateSystemPrompt(w http.ResponseWriter, r *http.Reques
 
 // Optimize handles POST /api/prompt/optimize.
 func (h *PromptHandler) Optimize(w http.ResponseWriter, r *http.Request) {
-	raw, err := readRequestBody(r)
-	if err != nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusBadRequest, "", "Failed to read request body", nil)
+	raw, ok := readJSONBody(w, r, h.cfgStore)
+	if !ok {
 		return
 	}
 	req, err := assistant.DecodePromptOptimizeRequest(raw)
@@ -163,9 +161,8 @@ func (h *PromptHandler) Optimize(w http.ResponseWriter, r *http.Request) {
 
 // Health handles POST /api/prompt/optimizer-health.
 func (h *PromptHandler) Health(w http.ResponseWriter, r *http.Request) {
-	raw, err := readRequestBody(r)
-	if err != nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusBadRequest, "", "Failed to read request body", nil)
+	raw, ok := readJSONBody(w, r, h.cfgStore)
+	if !ok {
 		return
 	}
 	req, err := assistant.DecodeCredentialProbeRequest(raw)

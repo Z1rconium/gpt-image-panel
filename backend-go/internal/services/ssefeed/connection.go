@@ -20,25 +20,18 @@ const (
 	DefaultKeepAliveSeconds = 15.0
 )
 
-// Lease identifies an acquired SSE slot (in-memory or SQLite).
+// Lease identifies an acquired SQLite SSE slot.
 type Lease struct {
 	ClientIP     string
 	ConnectionID string
-	InMemory     bool
 }
 
-// Limiter enforces global and per-IP SSE connection limits using in-memory counters in
-// single-instance mode and SQLite sse_slots in multi-instance or fallback mode.
+// Limiter enforces global and per-IP SSE connection limits across processes.
 type Limiter struct {
 	cfgStore *config.Store
 	coord    *coordination.Store
 	metrics  *observability.MetricsStore
 	nowFn    func() time.Time
-	topology *InstanceTopology
-
-	memMu    sync.Mutex
-	memSlots map[string]string
-	memByIP  map[string]int
 }
 
 // NewLimiter creates an SSE Limiter.
@@ -48,39 +41,7 @@ func NewLimiter(cfgStore *config.Store, coord *coordination.Store, m *observabil
 		coord:    coord,
 		metrics:  m,
 		nowFn:    func() time.Time { return time.Now().UTC() },
-		memSlots: make(map[string]string),
-		memByIP:  make(map[string]int),
 	}
-}
-
-// SetTopology attaches an InstanceTopology tracker to enable single-instance in-memory limiting.
-func (l *Limiter) SetTopology(t *InstanceTopology) {
-	l.memMu.Lock()
-	l.topology = t
-	l.memMu.Unlock()
-}
-
-// ActiveCount returns the number of currently held in-memory SSE slots.
-func (l *Limiter) ActiveCount() int {
-	l.memMu.Lock()
-	n := len(l.memSlots)
-	l.memMu.Unlock()
-	return n
-}
-
-func (l *Limiter) useInMemory() bool {
-	l.memMu.Lock()
-	t := l.topology
-	l.memMu.Unlock()
-	if t == nil || !t.IsSingleInstance() {
-		return false
-	}
-	if l.cfgStore != nil {
-		if cfg := l.cfgStore.Load(); cfg != nil && !cfg.GoSSEInMemoryLimiter {
-			return false
-		}
-	}
-	return true
 }
 
 func (l *Limiter) leaseSeconds() int {
@@ -102,7 +63,7 @@ func (l *Limiter) ttlLimit() time.Duration {
 	return 3600 * time.Second
 }
 
-// Acquire acquires an in-memory or SQLite SSE slot or returns a 429 DomainError.
+// Acquire acquires a SQLite SSE slot or returns a 429 DomainError.
 func (l *Limiter) Acquire(ctx context.Context, clientIP string) (*Lease, error) {
 	ip := strings.TrimSpace(clientIP)
 	if ip == "" {
@@ -124,58 +85,9 @@ func (l *Limiter) Acquire(ctx context.Context, clientIP string) (*Lease, error) 
 		}
 	}
 
-	if l.useInMemory() {
-		l.memMu.Lock()
-		if l.memSlots == nil {
-			l.memSlots = make(map[string]string)
-		}
-		if l.memByIP == nil {
-			l.memByIP = make(map[string]int)
-		}
-		if len(l.memSlots) >= maxGlobal {
-			l.memMu.Unlock()
-			if l.metrics != nil {
-				l.metrics.Increment("sse.rejected.global_limit", 1)
-			}
-			return nil, &errors.DomainError{Status: 429, Detail: "Too many SSE connections"}
-		}
-		if l.memByIP[ip] >= maxPerIP {
-			l.memMu.Unlock()
-			if l.metrics != nil {
-				l.metrics.Increment("sse.rejected.per_ip_limit", 1)
-			}
-			return nil, &errors.DomainError{Status: 429, Detail: "Too many SSE connections"}
-		}
-		l.memSlots[connID] = ip
-		l.memByIP[ip]++
-		l.memMu.Unlock()
-		if l.metrics != nil {
-			l.metrics.Increment("sse.acquired", 1)
-		}
-		return &Lease{ClientIP: ip, ConnectionID: connID, InMemory: true}, nil
-	}
-
-	// Account for any still-open in-memory slots from before a single->multi transition.
-	l.memMu.Lock()
-	memGlobal := len(l.memSlots)
-	memIP := l.memByIP[ip]
-	l.memMu.Unlock()
-	if memGlobal >= maxGlobal {
-		if l.metrics != nil {
-			l.metrics.Increment("sse.rejected.global_limit", 1)
-		}
-		return nil, &errors.DomainError{Status: 429, Detail: "Too many SSE connections"}
-	}
-	if memIP >= maxPerIP {
-		if l.metrics != nil {
-			l.metrics.Increment("sse.rejected.per_ip_limit", 1)
-		}
-		return nil, &errors.DomainError{Status: 429, Detail: "Too many SSE connections"}
-	}
-
 	now := l.nowFn()
 	exp := now.Add(time.Duration(l.leaseSeconds()) * time.Second)
-	ok, reason, err := l.coord.AcquireSSESlot(ctx, ip, connID, exp, now, maxGlobal-memGlobal, maxPerIP-memIP)
+	ok, reason, err := l.coord.AcquireSSESlot(ctx, ip, connID, exp, now, maxGlobal, maxPerIP)
 	if err != nil {
 		if l.metrics != nil {
 			l.metrics.Increment("sse.acquire.sqlite_errors", 1)
@@ -191,33 +103,12 @@ func (l *Limiter) Acquire(ctx context.Context, clientIP string) (*Lease, error) 
 	if l.metrics != nil {
 		l.metrics.Increment("sse.acquired", 1)
 	}
-	return &Lease{ClientIP: ip, ConnectionID: connID, InMemory: false}, nil
+	return &Lease{ClientIP: ip, ConnectionID: connID}, nil
 }
 
 // Release releases lease using a shielded non-cancellable context with 5s timeout so client disconnect never leaks a slot.
 func (l *Limiter) Release(ctx context.Context, lease *Lease) {
 	if lease == nil || lease.ConnectionID == "" {
-		return
-	}
-	if lease.InMemory {
-		l.memMu.Lock()
-		ip, ok := l.memSlots[lease.ConnectionID]
-		if ok {
-			delete(l.memSlots, lease.ConnectionID)
-			if cnt := l.memByIP[ip]; cnt <= 1 {
-				delete(l.memByIP, ip)
-			} else {
-				l.memByIP[ip] = cnt - 1
-			}
-		}
-		l.memMu.Unlock()
-		if l.metrics != nil {
-			if ok {
-				l.metrics.Increment("sse.released", 1)
-			} else {
-				l.metrics.Increment("sse.release_missed", 1)
-			}
-		}
 		return
 	}
 	relCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
@@ -333,29 +224,23 @@ func (c *Connection) HeartbeatWithIdle(ctx context.Context, idle bool) string {
 
 	now := c.limiter.nowFn()
 	if now.Sub(lastRefresh) >= c.limiter.refreshInterval() {
-		if lease.InMemory {
-			c.mu.Lock()
-			c.lastRefresh = now
-			c.mu.Unlock()
-		} else {
-			exp := now.Add(time.Duration(c.limiter.leaseSeconds()) * time.Second)
-			ok, err := c.limiter.coord.RefreshSSESlot(ctx, lease.ConnectionID, exp, now)
-			if c.limiter.metrics != nil {
-				if err != nil {
-					c.limiter.metrics.Increment("sse.refresh.sqlite_errors", 1)
-				} else if ok {
-					c.limiter.metrics.Increment("sse.refreshed", 1)
-				} else {
-					c.limiter.metrics.Increment("sse.refresh_missed", 1)
-				}
+		exp := now.Add(time.Duration(c.limiter.leaseSeconds()) * time.Second)
+		ok, err := c.limiter.coord.RefreshSSESlot(ctx, lease.ConnectionID, exp, now)
+		if c.limiter.metrics != nil {
+			if err != nil {
+				c.limiter.metrics.Increment("sse.refresh.sqlite_errors", 1)
+			} else if ok {
+				c.limiter.metrics.Increment("sse.refreshed", 1)
+			} else {
+				c.limiter.metrics.Increment("sse.refresh_missed", 1)
 			}
-			if err != nil || !ok {
-				return "stop"
-			}
-			c.mu.Lock()
-			c.lastRefresh = now
-			c.mu.Unlock()
 		}
+		if err != nil || !ok {
+			return "stop"
+		}
+		c.mu.Lock()
+		c.lastRefresh = now
+		c.mu.Unlock()
 	}
 
 	if !idle {

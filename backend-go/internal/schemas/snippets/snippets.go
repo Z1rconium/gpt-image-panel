@@ -44,7 +44,7 @@ type PromptSnippetSearchRequest struct {
 
 // DecodePromptSnippetCreateRequest validates POST /api/prompt-snippets payloads.
 func DecodePromptSnippetCreateRequest(raw []byte) (PromptSnippetCreateRequest, *validate.ValidationErrors) {
-	errs := &validate.ValidationErrors{}
+	errs := validate.NewJSONErrors(raw)
 	obj, err := validate.DecodeJSONObject(raw)
 	if err != nil {
 		errs.Add("Input should be a valid dictionary or object to extract fields from")
@@ -97,7 +97,7 @@ func DecodePromptSnippetCreateRequest(raw []byte) (PromptSnippetCreateRequest, *
 
 // DecodePromptSnippetUpdateRequest validates PATCH /api/prompt-snippets/{snippet_id} payloads.
 func DecodePromptSnippetUpdateRequest(raw []byte) (PromptSnippetUpdateRequest, *validate.ValidationErrors) {
-	errs := &validate.ValidationErrors{}
+	errs := validate.NewJSONErrors(raw)
 	obj, err := validate.DecodeJSONObject(raw)
 	if err != nil {
 		errs.Add("Input should be a valid dictionary or object to extract fields from")
@@ -150,7 +150,7 @@ func DecodePromptSnippetUpdateRequest(raw []byte) (PromptSnippetUpdateRequest, *
 
 // DecodePromptSnippetSearchRequest validates POST /api/prompt-snippets/search payloads.
 func DecodePromptSnippetSearchRequest(raw []byte) (PromptSnippetSearchRequest, *validate.ValidationErrors) {
-	errs := &validate.ValidationErrors{}
+	errs := validate.NewJSONErrors(raw)
 	obj, err := validate.DecodeJSONObject(raw)
 	if err != nil {
 		errs.Add("Input should be a valid dictionary or object to extract fields from")

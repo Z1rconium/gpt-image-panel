@@ -357,7 +357,7 @@ func DecodeSettingsRequest(raw []byte, cfg *config.Config) (*SettingsRequest, er
 	if err != nil {
 		return nil, err
 	}
-	errs := &validate.ValidationErrors{}
+	errs := validate.NewJSONErrors(raw)
 	validate.CheckAllowedFields(obj, settingsRequestFields, nil, errs)
 
 	req := &SettingsRequest{
@@ -575,7 +575,7 @@ func DecodeR2BackupSettingsRequest(raw []byte, cfg *config.Config) (*R2BackupSet
 	if err != nil {
 		return nil, err
 	}
-	errs := &validate.ValidationErrors{}
+	errs := validate.NewJSONErrors(raw)
 	req := decodeR2BackupObj(obj, reg, nil, errs)
 	if errs.HasErrors() {
 		return nil, errs
@@ -593,7 +593,7 @@ func DecodeAIAssistantSettingsRequest(raw []byte, cfg *config.Config) (*AIAssist
 	if err != nil {
 		return nil, err
 	}
-	errs := &validate.ValidationErrors{}
+	errs := validate.NewJSONErrors(raw)
 	req := decodeAIAssistantObj(obj, reg, nil, errs)
 	if errs.HasErrors() {
 		return nil, errs

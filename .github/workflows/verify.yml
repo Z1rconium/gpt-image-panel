@@ -56,6 +56,23 @@ jobs:
           GO_BACKEND_BIN: ${{ github.workspace }}/backend-go/bin/gpt-image-panel-testhooks
           GO_PYTHON_SHIM_BIN: ${{ github.workspace }}/backend-go/bin/python
         run: python -m pytest backend/tests -q
+      - name: Check out frozen v2.0.1 backend for differential replay
+        uses: actions/checkout@v7
+        with:
+          ref: b0feafd0869df96eb0fea295379b8966fb84f90e
+          path: .migration-baseline
+          persist-credentials: false
+          sparse-checkout: |
+            backend
+            requirements.lock
+          sparse-checkout-cone-mode: false
+      - name: Compare migration HTTP fixtures with v2.0.1
+        env:
+          GO_BACKEND_BIN: ${{ github.workspace }}/backend-go/bin/gpt-image-panel-testhooks
+          GO_MIGRATION_BASELINE_DIR: ${{ github.workspace }}/.migration-baseline
+        run: |
+          python -m pip install -r .migration-baseline/requirements.lock
+          python -m pytest backend/tests/test_migration_replay.py -q
 
   frontend:
     name: Frontend check, unit tests, build

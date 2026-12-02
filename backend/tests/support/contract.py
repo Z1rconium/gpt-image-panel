@@ -114,7 +114,7 @@ def _free_localhost_port() -> int:
 
 
 @contextmanager
-def _go_test_client(tmp_path: Path, upstream_base_url: str | None = None):
+def _go_test_client(tmp_path: Path, upstream_base_url: str | None = None, *, with_process=False):
     bin_path = resolve_go_backend_bin()
 
     images_dir = tmp_path / "images"
@@ -203,7 +203,7 @@ def _go_test_client(tmp_path: Path, upstream_base_url: str | None = None):
                 time.sleep(0.05)
             else:
                 raise TimeoutError(f"Go backend did not become healthy at {base_url}/health within 20s")
-            yield _CsrfTestClient(
+            client = _CsrfTestClient(
                 http_client,
                 origin=base_url,
                 images_dir=images_dir,
@@ -212,8 +212,10 @@ def _go_test_client(tmp_path: Path, upstream_base_url: str | None = None):
                 data_dir=data_dir,
                 database_file=database_file,
             )
+            yield (client, proc) if with_process else client
     finally:
-        proc.terminate()
+        if proc.poll() is None:
+            proc.terminate()
         try:
             proc.wait(timeout=5.0)
         except subprocess.TimeoutExpired:

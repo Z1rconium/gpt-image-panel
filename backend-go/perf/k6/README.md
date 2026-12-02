@@ -1,20 +1,21 @@
-# L8 k6 Load Test Suite
+# L8 HTTP and SSE load tests
 
-Covers the four load scenarios defined in `plan/go-backend-migration-plan.zh-CN.md` (§5 L8):
+Run against a disposable instance with the current backend and a temporary gallery. Install the Python tools from `backend/requirements-contract.txt`. Set `BASE_URL` and, for an authenticated instance, `ACCESS_KEY` in the environment before running the probes.
 
-1. `gallery_pagination`: `/api/gallery` page/cursor queries + `/api/gallery/search` FTS POST queries
-2. `file_download`: `/api/image/{filename}` binary file download (or `/health` fallback when gallery is empty)
-3. `sse_connections`: long-lived `/api/generate/jobs/events` SSE subscriptions
-4. `concurrent_generate` (opt-in via `ENABLE_GENERATE_SCENARIO=true`): concurrent `/api/generate` submissions against a local fake upstream
-
-## Usage
+Seed 12 deterministic images through the archive-import API, then run the k6 pagination, search, and binary-download scenarios.
 
 ```bash
-BASE_URL=http://127.0.0.1:9090 ACCESS_KEY=your-key k6 run backend-go/perf/k6/load_test.js
+SAMPLE_IMAGE=$(python backend-go/perf/k6/probe.py seed)
+SAMPLE_IMAGE="$SAMPLE_IMAGE" k6 run backend-go/perf/k6/load_test.js
 ```
 
-Enable concurrent generation against a fake upstream:
+For app-managed gallery data, set `SAMPLE_IMAGE` to an existing filename and optionally set `GALLERY_PROMPT` to a suitable search term. Enable generation load with `ENABLE_GENERATE_SCENARIO=true` on an instance configured with a fake upstream.
+
+Run the two streaming profiles separately. The stability profile keeps eight connections open through two keep-alive frames. The quota profile holds ten connections from one IP, verifies that the next gets 429, then checks that a replacement can connect after release.
 
 ```bash
-BASE_URL=http://127.0.0.1:9090 ACCESS_KEY=your-key ENABLE_GENERATE_SCENARIO=true k6 run backend-go/perf/k6/load_test.js
+python backend-go/perf/k6/probe.py sse-stability
+python backend-go/perf/k6/probe.py sse-quota
 ```
+
+Use `--connections` to match a target configured with different SSE limits. Run the quota profile on its own so other streams from the same client IP do not occupy its slots.

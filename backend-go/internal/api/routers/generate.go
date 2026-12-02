@@ -28,9 +28,8 @@ func NewGenerateHandler(cfgStore *config.Store, jobs *imagejobs.Service) *Genera
 
 // Generate handles POST /api/generate -> 202 GenerateJobResponse.
 func (h *GenerateHandler) Generate(w http.ResponseWriter, r *http.Request) {
-	raw, err := readRequestBody(r)
-	if err != nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusBadRequest, "", "Failed to read request body", nil)
+	raw, ok := readJSONBody(w, r, h.cfgStore)
+	if !ok {
 		return
 	}
 	req, err := generation.DecodeGenerateRequest(raw)

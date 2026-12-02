@@ -18,7 +18,7 @@
 
   <p>
     <img alt="CI passing" src="https://img.shields.io/badge/CI-passing-2cc653?logo=github&logoColor=white" />
-    <img alt="Release v3.0.0-beta.1" src="https://img.shields.io/badge/release-v3.0.0--beta.1-0e8dcc" />
+    <img alt="Release v3.0.0-beta.2" src="https://img.shields.io/badge/release-v3.0.0--beta.2-0e8dcc" />
     <img alt="Go 1.24" src="https://img.shields.io/badge/Go-1.24-00ADD8?logo=go&logoColor=white" />
     <img alt="Node.js 24" src="https://img.shields.io/badge/Node.js-24-339933?logo=node.js&logoColor=white" />
     <img alt="SvelteKit 3" src="https://img.shields.io/badge/SvelteKit-3-FF3E00?logo=svelte&logoColor=white" />
@@ -320,11 +320,13 @@ If Playwright browsers are missing: `npm --prefix frontend exec playwright insta
 
 ## Roadmap
 
-The Python-to-Go backend migration (`plan/go-backend-migration-plan.zh-CN.md`) completed **P0–P7 in `v3.0.0-beta.1`**:
+The Python-to-Go backend migration (`plan/go-backend-migration-plan.zh-CN.md`) switched the production runtime in **`v3.0.0-beta.1`**:
 
 - **P0–P5 (Complete)**: L1/L2 contracts & golden vectors, Go edge gateway, gallery/access reads, SQLite-leased background dispatchers (libvips thumbnails, GC, export/import, R2, NodeImage), image generation core, AI Assistant, Agent, and settings.
 - **P6 (Complete)**: Go took over all 43 SQLite schema migrations (`EnsureSchema` / `gpt-image-panel migrate`), pure-Go multi-stage `Dockerfile`, legacy `GRANIAN_*` & `python -c ... /health` compatibility shims, black-box `pytest` contract suite, and removal of the Python runtime.
 - **P7 (Complete, `v3.0.0-beta.1`)**: Go-native optimizations behind per-item ADRs (`plan/adr/0001`–`0006`) and rollback switches — single-instance in-process SSE bus & memory slot limiter with automatic SQLite multi-instance fallback, 2ms progress-write group commit, PGO build pipeline, `.br`/`.gz` precompressed & optional `embed.FS` static serving, `GOMAXPROCS`-scaled concurrency defaults, container cgroup `GOMEMLIMIT`/`GOMAXPROCS` auto-tuning, L7 live-backend Playwright E2E, and L8 k6/Go benchmarks.
+
+Beta.2 keeps the in-process SSE event bus and coordinates connection quotas through SQLite across all replicas. See the [changelog](CHANGELOG.md#v300-beta2) for compatibility and operational fixes.
 
 ## License
 

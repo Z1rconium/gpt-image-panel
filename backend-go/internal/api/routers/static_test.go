@@ -377,3 +377,19 @@ func TestStaticEmbeddedFSAndOverrides(t *testing.T) {
 		t.Fatalf("expected GO_STATIC_EMBEDDED=false to fall back to disk, got %s", rec.Body.String())
 	}
 }
+
+func TestCompareVersionsSemVer(t *testing.T) {
+	for _, pair := range [][2]string{
+		{"v3.0.0", "v3.0.0-beta.2"},
+		{"v3.0.0-rc.1", "v3.0.0-beta.9"},
+		{"v3.0.0-beta.10", "v3.0.0-beta.2"},
+		{"3.1", "3.0"},
+	} {
+		if got := compareVersions(pair[0], pair[1]); got <= 0 {
+			t.Errorf("compareVersions(%q, %q) = %d, want positive", pair[0], pair[1], got)
+		}
+	}
+	if got := compareVersions("v3.0.0+build.2", "v3.0.0+build.1"); got != 0 {
+		t.Errorf("compareVersions with build metadata = %d, want zero", got)
+	}
+}

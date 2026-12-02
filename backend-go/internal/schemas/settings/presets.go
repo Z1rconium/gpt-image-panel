@@ -211,7 +211,7 @@ func DecodePresetCreateRequest(raw []byte, cfg *config.Config) (*PresetCreateReq
 	if err != nil {
 		return nil, err
 	}
-	errs := &validate.ValidationErrors{}
+	errs := validate.NewJSONErrors(raw)
 	validate.CheckAllowedFields(obj, presetCreateFields, nil, errs)
 
 	req := &PresetCreateRequest{}
@@ -263,7 +263,7 @@ func DecodeCredentialProbeRequest(raw []byte) (*CredentialProbeRequest, error) {
 	if err != nil {
 		return nil, err
 	}
-	errs := &validate.ValidationErrors{}
+	errs := validate.NewJSONErrors(raw)
 	validate.CheckAllowedFields(obj, credentialProbeFields, nil, errs)
 	req := &CredentialProbeRequest{}
 	if uc, ok := parseOptBool(obj, "use_credentials", nil, errs); ok && uc != nil {
@@ -283,7 +283,7 @@ func DecodePresetExportRequest(raw []byte) (*PresetExportRequest, error) {
 	if err != nil {
 		return nil, err
 	}
-	errs := &validate.ValidationErrors{}
+	errs := validate.NewJSONErrors(raw)
 	validate.CheckAllowedFields(obj, presetExportFields, nil, errs)
 	req := &PresetExportRequest{}
 	if v, exists := obj["preset_id"]; !exists {
@@ -307,7 +307,7 @@ func DecodePresetOrderRequest(raw []byte) (*PresetOrderRequest, error) {
 	if err != nil {
 		return nil, err
 	}
-	errs := &validate.ValidationErrors{}
+	errs := validate.NewJSONErrors(raw)
 	validate.CheckAllowedFields(obj, presetOrderFields, nil, errs)
 	req := &PresetOrderRequest{}
 	v, exists := obj["preset_ids"]
@@ -343,7 +343,7 @@ func DecodePresetImportPreviewRequest(raw []byte) (*PresetImportPreviewRequest, 
 	if err != nil {
 		return nil, err
 	}
-	errs := &validate.ValidationErrors{}
+	errs := validate.NewJSONErrors(raw)
 	validate.CheckAllowedFields(obj, presetImportPreviewFields, nil, errs)
 	if errs.HasErrors() {
 		return nil, errs
@@ -357,7 +357,7 @@ func DecodePresetImportApplyRequest(raw []byte) (*PresetImportApplyRequest, erro
 	if err != nil {
 		return nil, err
 	}
-	errs := &validate.ValidationErrors{}
+	errs := validate.NewJSONErrors(raw)
 	validate.CheckAllowedFields(obj, presetImportApplyFields, nil, errs)
 	req := &PresetImportApplyRequest{
 		Package: obj["package"],
