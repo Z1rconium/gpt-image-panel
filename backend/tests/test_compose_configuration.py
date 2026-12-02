@@ -31,10 +31,12 @@ def test_compose_forwards_only_named_settings_and_documents_each():
     retired = {"UPSTREAM_HOST_ALLOWLIST", "UPSTREAM_PROXY_HOST_ALLOWLIST",
                "PROMPT_OPTIMIZER_HOST_ALLOWLIST", "WEBHOOK_HOST_ALLOWLIST",
                "R2_ENDPOINT_HOST_ALLOWLIST", "RUNTIME_METRICS_REFRESH_SECONDS",
-               "DB_EXECUTOR_WORKERS", "PROMPT_OPTIMIZER_MAX_OUTPUT_CHARS"}
+               "DB_EXECUTOR_WORKERS", "PROMPT_OPTIMIZER_MAX_OUTPUT_CHARS",
+               "GRANIAN_WORKERS"}
     assert not retired.intersection(names)
     reference = REFERENCE.read_text()
-    assert all(f"| `{name}` |" in reference for name in names)
+    missing = [name for name in names if f"| `{name}` |" not in reference]
+    assert not missing, f"Compose forwards undocumented settings: {missing}"
 
 
 def test_compose_project_env_forwarding(tmp_path):
