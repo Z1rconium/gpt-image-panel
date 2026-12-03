@@ -79,7 +79,7 @@ type ClientPool struct {
 	lookupIPAddr      func(context.Context, string) ([]net.IPAddr, error)
 	hostRewrite       func(string) string
 	testOrigins       []string
-	mu                sync.Mutex
+	mu                sync.RWMutex
 	clients           map[poolKey]*http.Client
 	trKeys            map[transportKey]*http.Transport
 }
@@ -270,30 +270,27 @@ func (p *ClientPool) Get(timeoutKind, socks5Proxy string, disableRedirects bool)
 	if timeoutKind == "" {
 		timeoutKind = TimeoutUpstream
 	}
-	proxyKey := strings.TrimSpace(socks5Proxy)
+	proxyKey, err := validators.NormalizeSocks5ProxyURL(socks5Proxy)
+	if err != nil {
+		return nil, err
+	}
 	cKey := poolKey{kind: timeoutKind, socks5Proxy: proxyKey, disableRedirects: disableRedirects}
 	tKey := transportKey{kind: timeoutKind, socks5Proxy: proxyKey}
 
-	p.mu.Lock()
-	defer p.mu.Unlock()
-
+	p.mu.RLock()
 	if c, ok := p.clients[cKey]; ok {
+		p.mu.RUnlock()
+		return c, nil
+	}
+	p.mu.RUnlock()
+
+	p.mu.Lock()
+	if c, ok := p.clients[cKey]; ok {
+		p.mu.Unlock()
 		return c, nil
 	}
 
-	// Retire transports for the same timeout kind with a stale proxy string.
-	for k, tr := range p.trKeys {
-		if k.kind == timeoutKind && k.socks5Proxy != proxyKey {
-			tr.CloseIdleConnections()
-			delete(p.trKeys, k)
-			for ck := range p.clients {
-				if ck.kind == timeoutKind && ck.socks5Proxy == k.socks5Proxy {
-					delete(p.clients, ck)
-				}
-			}
-		}
-	}
-
+	var retired []*http.Transport
 	tr, ok := p.trKeys[tKey]
 	spec := timeoutSpecFor(timeoutKind, p.cfg)
 	if !ok {
@@ -307,7 +304,6 @@ func (p *ClientPool) Get(timeoutKind, socks5Proxy string, disableRedirects bool)
 				maxConns = p.cfg.AiohttpConnectionLimit
 			}
 		}
-		var err error
 		tr, err = newSafeTransport(TransportOptions{
 			MaxConnsPerHost:       maxPerHost,
 			MaxConns:              maxConns,
@@ -318,7 +314,22 @@ func (p *ClientPool) Get(timeoutKind, socks5Proxy string, disableRedirects bool)
 			LookupIPAddr:          p.lookupIPAddr,
 		})
 		if err != nil {
+			p.mu.Unlock()
 			return nil, err
+		}
+		// shortcut: retains 1 active SOCKS5 proxy per timeoutKind (global proxy setting); upgrade to bounded LRU if per-preset proxies are added.
+		if proxyKey != "" {
+			for k, oldTr := range p.trKeys {
+				if k.kind == timeoutKind && k.socks5Proxy != "" && k.socks5Proxy != proxyKey {
+					retired = append(retired, oldTr)
+					delete(p.trKeys, k)
+					for ck := range p.clients {
+						if ck.kind == timeoutKind && ck.socks5Proxy == k.socks5Proxy {
+							delete(p.clients, ck)
+						}
+					}
+				}
+			}
 		}
 		p.trKeys[tKey] = tr
 	}
@@ -333,18 +344,28 @@ func (p *ClientPool) Get(timeoutKind, socks5Proxy string, disableRedirects bool)
 		}
 	}
 	p.clients[cKey] = client
+	p.mu.Unlock()
+
+	for _, oldTr := range retired {
+		oldTr.CloseIdleConnections()
+	}
 	return client, nil
 }
 
 // Close closes idle connections on all pooled transports.
 func (p *ClientPool) Close() {
 	p.mu.Lock()
-	defer p.mu.Unlock()
+	transports := make([]*http.Transport, 0, len(p.trKeys))
 	for _, tr := range p.trKeys {
-		tr.CloseIdleConnections()
+		transports = append(transports, tr)
 	}
 	clear(p.trKeys)
 	clear(p.clients)
+	p.mu.Unlock()
+
+	for _, tr := range transports {
+		tr.CloseIdleConnections()
+	}
 }
 
 // MemoryBudget coordinates bounded in-flight upstream download memory across tasks.

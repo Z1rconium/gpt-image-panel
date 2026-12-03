@@ -1,5 +1,10 @@
 # Changelog
 
+## v3.0.0-beta.6
+
+- Fix `httpx.ClientPool` evicting direct (`""`) and active SOCKS5 proxy transports against each other under the shared `TimeoutUpstream` pool (preventing TCP/TLS/SOCKS5 keep-alive thrashing across upstream image generation, direct image URL downloads, and AI Assistant/Agent LLM calls), normalize/validate proxy URLs before locking so invalid proxies never evict healthy entries, switch cache hits to `sync.RWMutex` with lock-free `CloseIdleConnections()`, and add regression tests and benchmarks.
+- Restore the `v2.0.1` `Allow: DELETE` response header on `/api/gallery` method-not-allowed responses (`d03e0f5`).
+
 ## v3.0.0-beta.5
 
 - Consolidate Go backend wiring into a single `internal/app` composition root (`Container`), retire legacy Strangler proxy switches (`GO_UPSTREAM_URL` / `GO_ROUTES_DISABLE`), and simplify `api/gateway` and `cmd/gpt-image-panel`.
