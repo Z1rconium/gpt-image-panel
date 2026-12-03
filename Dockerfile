@@ -11,22 +11,27 @@ COPY frontend/package*.json ./
 RUN --mount=type=cache,target=/root/.npm \
     npm ci --no-audit --no-fund
 COPY frontend/vite.config.ts frontend/tsconfig.json ./
-COPY frontend/scripts/precompress.mjs ./scripts/precompress.mjs
 COPY frontend/static/ ./static/
 COPY frontend/src/ ./src/
-RUN --mount=type=cache,target=/root/.npm \
-    --mount=type=cache,target=/frontend/node_modules/.vite \
-    ./node_modules/.bin/svelte-kit sync && npm run build && npm run precompress
+RUN --mount=type=cache,target=/frontend/node_modules/.vite \
+    ./node_modules/.bin/svelte-kit sync && npm run build
+COPY frontend/scripts/precompress.mjs ./scripts/precompress.mjs
+RUN UV_THREADPOOL_SIZE="$(node -p 'require("node:os").availableParallelism()')" npm run precompress
 
-# Materialize the filesystem copy of the frontend only when it is not embedded
-# in the Go binary. The default build embeds it, so the runtime stage gets an
-# empty directory instead of duplicating the whole bundle inside the image.
-FROM --platform=$BUILDPLATFORM ${NODE_BASE_IMAGE} AS frontend-assets
-ARG EMBED_FRONTEND=true
-COPY --from=frontend-builder /frontend/build /tmp/frontend-build
-RUN mkdir -p /out && \
-    if [ "${EMBED_FRONTEND}" != "true" ]; then mv /tmp/frontend-build /out/build; fi && \
-    rm -rf /tmp/frontend-build
+FROM --platform=$BUILDPLATFORM ${GO_BASE_IMAGE} AS go-modules
+ARG GOPROXY=""
+WORKDIR /src/backend-go
+COPY backend-go/go.mod backend-go/go.sum ./
+RUN --mount=type=cache,id=go-mod,target=/go/pkg/mod \
+    if [ -n "${GOPROXY}" ]; then export GOPROXY="${GOPROXY}"; fi && \
+    go mod download
+
+FROM go-modules AS python-shim
+ARG TARGETOS
+ARG TARGETARCH
+COPY backend-go/cmd/python-healthcheck-shim/ ./cmd/python-healthcheck-shim/
+RUN --mount=type=cache,id=go-build-${TARGETARCH},target=/root/.cache/go-build \
+    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" go build -trimpath -ldflags="-s -w" -o /out/python ./cmd/python-healthcheck-shim
 
 FROM --platform=$BUILDPLATFORM ${GO_BASE_IMAGE} AS go-builder
 ARG TARGETOS
@@ -47,30 +52,27 @@ RUN rm -f /etc/apt/apt.conf.d/docker-clean && \
       done; \
     fi
 
+# Package files land in a disposable build layer, so avoid per-file fsync on unpack.
 RUN --mount=type=cache,id=apt-cache-builder-${BUILDARCH}-${TARGETARCH},target=/var/cache/apt,sharing=locked \
     --mount=type=cache,id=apt-lists-builder-${BUILDARCH}-${TARGETARCH},target=/var/lib/apt/lists,sharing=locked \
     case "${BUILDARCH}:${TARGETARCH}" in \
       amd64:amd64|arm64:arm64) \
         apt-get update && \
-        apt-get install -y --no-install-recommends libvips-dev pkg-config ;; \
+        apt-get install -y --no-install-recommends -o Dpkg::Options::=--force-unsafe-io libvips-dev pkg-config ;; \
       amd64:arm64) \
         dpkg --add-architecture arm64 && \
         apt-get update && \
-        apt-get install -y --no-install-recommends crossbuild-essential-arm64 libvips-dev:arm64 pkg-config ;; \
+        apt-get install -y --no-install-recommends -o Dpkg::Options::=--force-unsafe-io crossbuild-essential-arm64 libvips-dev:arm64 pkg-config ;; \
       arm64:amd64) \
         dpkg --add-architecture amd64 && \
         apt-get update && \
-        apt-get install -y --no-install-recommends crossbuild-essential-amd64 libvips-dev:amd64 pkg-config ;; \
+        apt-get install -y --no-install-recommends -o Dpkg::Options::=--force-unsafe-io crossbuild-essential-amd64 libvips-dev:amd64 pkg-config ;; \
       *) \
         echo "Unsupported cross-compile pair ${BUILDARCH} -> ${TARGETARCH}" >&2; \
         exit 1 ;; \
     esac
 
-COPY backend-go/go.mod backend-go/go.sum ./
-RUN --mount=type=cache,id=go-mod,target=/go/pkg/mod \
-    if [ -n "${GOPROXY}" ]; then export GOPROXY="${GOPROXY}"; fi && \
-    go mod download
-
+COPY --from=go-modules /src/backend-go/go.mod /src/backend-go/go.sum ./
 COPY backend-go/ ./
 COPY --from=frontend-builder /frontend/build ./internal/api/frontendembed/dist
 RUN --mount=type=cache,id=go-mod,target=/go/pkg/mod \
@@ -91,8 +93,7 @@ RUN --mount=type=cache,id=go-mod,target=/go/pkg/mod \
     fi && \
     TAGS="sqlite_fts5" && \
     if [ "${EMBED_FRONTEND}" = "true" ]; then TAGS="${TAGS} embed_frontend"; fi && \
-    CGO_ENABLED=1 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" go build -tags "${TAGS}" -pgo="${GO_PGO}" -trimpath -ldflags="-s -w" -o /out/gpt-image-panel ./cmd/gpt-image-panel && \
-    CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" go build -trimpath -ldflags="-s -w" -o /out/python ./cmd/python-healthcheck-shim
+    CGO_ENABLED=1 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" go build -tags "${TAGS}" -pgo="${GO_PGO}" -trimpath -ldflags="-s -w" -o /out/gpt-image-panel ./cmd/gpt-image-panel
 
 FROM ${RUNTIME_BASE_IMAGE} AS runtime
 ARG TARGETARCH
@@ -112,7 +113,7 @@ RUN rm -f /etc/apt/apt.conf.d/docker-clean && \
 RUN --mount=type=cache,id=apt-cache-runtime-${TARGETARCH},target=/var/cache/apt,sharing=locked \
     --mount=type=cache,id=apt-lists-runtime-${TARGETARCH},target=/var/lib/apt/lists,sharing=locked \
     apt-get update && \
-    apt-get install -y --no-install-recommends ca-certificates fonts-dejavu-core libvips42 librsvg2-2 && \
+    apt-get install -y --no-install-recommends -o Dpkg::Options::=--force-unsafe-io ca-certificates fonts-dejavu-core libvips42 librsvg2-2 && \
     rm -rf /usr/share/doc/* /usr/share/man/* /usr/share/mime /usr/share/X11
 
 RUN groupadd -g 1001 appgroup && \
@@ -122,8 +123,8 @@ WORKDIR /app
 RUN mkdir images data && \
     chown -R appuser:appgroup images data
 COPY --from=go-builder --chown=appuser:appgroup /out/gpt-image-panel /usr/local/bin/gpt-image-panel
-COPY --from=go-builder --chown=appuser:appgroup /out/python /usr/local/bin/python
-COPY --from=frontend-assets --chown=appuser:appgroup /out/ ./frontend/
+COPY --from=python-shim --chown=appuser:appgroup /out/python /usr/local/bin/python
+COPY --from=frontend-builder --chown=appuser:appgroup /frontend/build ./frontend/build/
 COPY --chown=appuser:appgroup VERSION .
 
 EXPOSE 9090

@@ -48,6 +48,10 @@ variable "GOPROXY" {
   default = ""
 }
 
+variable "LOCAL_COMPRESSION" {
+  default = "gzip"
+}
+
 target "_common" {
   context    = "."
   dockerfile = "Dockerfile"
@@ -64,6 +68,10 @@ target "_common" {
     "type=provenance,disabled=true",
     "type=sbom,disabled=true",
   ]
+}
+
+target "_release" {
+  inherits = ["_common"]
   # Registry cache layout: the multi-platform release target writes both
   # platforms into ${CACHE_IMAGE}; the per-platform CI targets each write
   # ${CACHE_IMAGE}:<arch>. Every target imports all three so a local release
@@ -79,7 +87,7 @@ target "_common" {
 
 // Multi-arch image pushed to GHCR from one builder (add --push on the command line).
 target "release" {
-  inherits  = ["_common"]
+  inherits  = ["_release"]
   platforms = ["linux/amd64", "linux/arm64"]
   tags      = ["${IMAGE}:${TAG}"]
   cache-to = equal(EXPORT_CACHE, "true") ? [
@@ -95,7 +103,7 @@ target "release" {
 target "release-platform" {
   name      = "release-${arch}"
   matrix    = { arch = ["amd64", "arm64"] }
-  inherits  = ["_common"]
+  inherits  = ["_release"]
   platforms = ["linux/${arch}"]
   output    = ["type=image,name=${IMAGE},push-by-digest=true,name-canonical=true,push=true"]
   cache-to = equal(EXPORT_CACHE, "true") ? [
@@ -106,8 +114,13 @@ target "release-platform" {
 // Single-platform image loaded into the local daemon for smoke testing:
 //   docker buildx bake --load local            (amd64 host)
 //   docker buildx bake --load --set local.platform=linux/arm64 local
-target "local" {
+target "_local" {
   inherits  = ["_common"]
+  output    = equal(LOCAL_COMPRESSION, "zstd") ? ["type=docker,compression=zstd,force-compression=true,oci-mediatypes=true"] : []
+}
+
+target "local" {
+  inherits  = ["_local"]
   platforms = ["linux/amd64"]
   tags      = ["gpt-image-panel:${TAG}"]
 }
@@ -115,7 +128,7 @@ target "local" {
 // Single-platform cross-compiled arm64 image loaded locally for QEMU verification:
 //   docker buildx bake --load local-arm64
 target "local-arm64" {
-  inherits  = ["_common"]
+  inherits  = ["_local"]
   platforms = ["linux/arm64"]
   tags      = ["gpt-image-panel:${TAG}-arm64"]
 }

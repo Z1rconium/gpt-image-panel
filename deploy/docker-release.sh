@@ -13,6 +13,7 @@ APT_MIRROR="${APT_MIRROR:-}"
 GOPROXY="${GOPROXY:-}"
 GO_PGO="${GO_PGO:-auto}"
 EMBED_FRONTEND="${EMBED_FRONTEND:-true}"
+LOCAL_COMPRESSION="${LOCAL_COMPRESSION:-gzip}"
 EXPORT_CACHE="${EXPORT_CACHE:-true}"
 IMAGE="${IMAGE:-ghcr.io/z1rconium/gpt-image-linux}"
 PREFLIGHT=false
@@ -47,6 +48,10 @@ Options:
   --no-smoke            Skip post-build container healthcheck smoke test
   --dry-run             Print resolved configuration and bake command without running
   -h, --help            Show this help message
+
+Environment:
+  LOCAL_COMPRESSION=zstd
+                        Load a smaller local image using the containerd image store
 EOF
 }
 
@@ -83,6 +88,11 @@ if [[ "$PROMOTE_LATEST" == "true" ]]; then
     echo "Error: refusing --promote-latest for pre-release tag '$TAG' (contains '-')." >&2
     exit 2
   fi
+fi
+
+if [[ "$MODE" == local* && "$LOCAL_COMPRESSION" != "gzip" && "$LOCAL_COMPRESSION" != "zstd" ]]; then
+  echo "Error: LOCAL_COMPRESSION must be gzip or zstd." >&2
+  exit 2
 fi
 
 USE_SUDO=false
@@ -146,6 +156,7 @@ run_bake() {
     "EXPORT_CACHE=$EXPORT_CACHE"
     "GO_PGO=$GO_PGO"
     "EMBED_FRONTEND=$EMBED_FRONTEND"
+    "LOCAL_COMPRESSION=$LOCAL_COMPRESSION"
     "APT_MIRROR=$APT_MIRROR"
     "GOPROXY=$GOPROXY"
     "IMAGE=$IMAGE"
@@ -308,6 +319,7 @@ if [[ "$DRY_RUN" == "true" ]]; then
   GOPROXY=${GOPROXY:-<default>}
   GO_PGO=$GO_PGO
   EMBED_FRONTEND=$EMBED_FRONTEND
+  LOCAL_COMPRESSION=$LOCAL_COMPRESSION
   EXPORT_CACHE=$EXPORT_CACHE
   PREFLIGHT=$PREFLIGHT
   REFRESH_PGO=$REFRESH_PGO
