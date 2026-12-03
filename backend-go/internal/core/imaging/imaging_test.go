@@ -1,9 +1,12 @@
 package imaging
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"image"
+	"image/png"
 	"math"
 	"os"
 	"path/filepath"
@@ -302,5 +305,127 @@ func TestExifOrientationGoldenVectors(t *testing.T) {
 		if tw != tc.UprightSize[0] || th != tc.UprightSize[1] {
 			t.Fatalf("orientation %d thumb=%dx%d want %dx%d", tc.Orientation, tw, th, tc.UprightSize[0], tc.UprightSize[1])
 		}
+	}
+}
+
+func TestThumbnailFastPathAndLimits(t *testing.T) {
+	t.Parallel()
+
+	makePNG := func(w, h int, rgba bool, alpha byte) []byte {
+		if rgba {
+			img := image.NewNRGBA(image.Rect(0, 0, w, h))
+			for y := 0; y < h; y++ {
+				for x := 0; x < w; x++ {
+					off := y*img.Stride + x*4
+					img.Pix[off+0] = byte(x)
+					img.Pix[off+1] = byte(y)
+					img.Pix[off+2] = byte(x ^ y)
+					img.Pix[off+3] = alpha
+				}
+			}
+			var buf bytes.Buffer
+			if err := png.Encode(&buf, img); err != nil {
+				t.Fatalf("png.Encode: %v", err)
+			}
+			return buf.Bytes()
+		}
+		rawRGB := make([]byte, w*h*3)
+		for y := 0; y < h; y++ {
+			for x := 0; x < w; x++ {
+				off := (y*w + x) * 3
+				rawRGB[off+0] = byte(x)
+				rawRGB[off+1] = byte(y)
+				rawRGB[off+2] = byte(x + y)
+			}
+		}
+		encoded, err := EncodeRaster(rawRGB, w, h, 3, "png", 1, false, nil)
+		if err != nil {
+			t.Fatalf("EncodeRaster png: %v", err)
+		}
+		return encoded
+	}
+
+	// 1. 2048x2048 RGB PNG
+	rgbPNG := makePNG(2048, 2048, false, 255)
+	webpRGB, w, h, hasAlpha, err := RenderThumbnailWebP(rgbPNG, 512, 100_000_000)
+	if err != nil || w != 512 || h != 512 || hasAlpha || DetectImageFormat(webpRGB) != "webp" {
+		t.Fatalf("rgb png thumb=(%dx%d alpha=%v fmt=%q err=%v)", w, h, hasAlpha, DetectImageFormat(webpRGB), err)
+	}
+
+	// 2. 2048x2048 Opaque RGBA PNG strips alpha
+	opaquePNG := makePNG(2048, 2048, true, 255)
+	webpOp, w, h, hasAlpha, err := RenderThumbnailWebP(opaquePNG, 512, 100_000_000)
+	if err != nil || w != 512 || h != 512 || hasAlpha || DetectImageFormat(webpOp) != "webp" {
+		t.Fatalf("opaque rgba png thumb=(%dx%d alpha=%v fmt=%q err=%v)", w, h, hasAlpha, DetectImageFormat(webpOp), err)
+	}
+
+	// 3. 2048x2048 Translucent RGBA PNG preserves alpha
+	transPNG := makePNG(2048, 2048, true, 180)
+	webpTr, w, h, hasAlpha, err := RenderThumbnailWebP(transPNG, 512, 100_000_000)
+	if err != nil || w != 512 || h != 512 || !hasAlpha || DetectImageFormat(webpTr) != "webp" {
+		t.Fatalf("translucent rgba png thumb=(%dx%d alpha=%v fmt=%q err=%v)", w, h, hasAlpha, DetectImageFormat(webpTr), err)
+	}
+
+	// 4. JPEG downscale
+	rawRGB := make([]byte, 2048*1024*3)
+	for i := range rawRGB {
+		rawRGB[i] = byte(i * 31)
+	}
+	jpegSrc, err := EncodeRaster(rawRGB, 2048, 1024, 3, "jpeg", 90, false, nil)
+	if err != nil {
+		t.Fatalf("EncodeRaster jpeg: %v", err)
+	}
+	webpJPG, w, h, hasAlpha, err := RenderThumbnailWebP(jpegSrc, 512, 100_000_000)
+	if err != nil || w != 512 || h != 256 || hasAlpha || DetectImageFormat(webpJPG) != "webp" {
+		t.Fatalf("jpeg thumb=(%dx%d alpha=%v fmt=%q err=%v)", w, h, hasAlpha, DetectImageFormat(webpJPG), err)
+	}
+
+	// 5. WebP downscale (RGB & RGBA opaque strip)
+	webpSrcRGB, err := EncodeRaster(rawRGB, 2048, 1024, 3, "webp", 90, false, nil)
+	if err != nil {
+		t.Fatalf("EncodeRaster webp rgb: %v", err)
+	}
+	webpOutRGB, w, h, hasAlpha, err := RenderThumbnailWebP(webpSrcRGB, 512, 100_000_000)
+	if err != nil || w != 512 || h != 256 || hasAlpha || DetectImageFormat(webpOutRGB) != "webp" {
+		t.Fatalf("webp rgb thumb=(%dx%d alpha=%v fmt=%q err=%v)", w, h, hasAlpha, DetectImageFormat(webpOutRGB), err)
+	}
+	rawRGBA := make([]byte, 1024*1024*4)
+	for i := 0; i < 1024*1024; i++ {
+		rawRGBA[i*4+0] = byte(i)
+		rawRGBA[i*4+1] = byte(i >> 2)
+		rawRGBA[i*4+2] = byte(i >> 4)
+		rawRGBA[i*4+3] = 255
+	}
+	webpSrcRGBA, err := EncodeRaster(rawRGBA, 1024, 1024, 4, "webp", 90, false, nil)
+	if err != nil {
+		t.Fatalf("EncodeRaster webp rgba: %v", err)
+	}
+	webpOutRGBA, w, h, hasAlpha, err := RenderThumbnailWebP(webpSrcRGBA, 512, 100_000_000)
+	if err != nil || w != 512 || h != 512 || hasAlpha || DetectImageFormat(webpOutRGBA) != "webp" {
+		t.Fatalf("webp opaque rgba thumb=(%dx%d alpha=%v fmt=%q err=%v)", w, h, hasAlpha, DetectImageFormat(webpOutRGBA), err)
+	}
+
+	// 6. Decompression bomb rejection across PNG, JPEG, WebP
+	for name, payload := range map[string][]byte{
+		"png":  rgbPNG,
+		"jpeg": jpegSrc,
+		"webp": webpSrcRGB,
+	} {
+		if _, _, _, _, err := RenderThumbnailWebP(payload, 512, 100_000); err == nil {
+			t.Fatalf("%s bomb expected error under maxPixels=100000", name)
+		}
+	}
+
+	// 7. RenderThumbnailWebPFromFile & byte limit
+	tmpFile := filepath.Join(t.TempDir(), "sample.png")
+	if err := os.WriteFile(tmpFile, rgbPNG, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, _, _, err := RenderThumbnailWebPFromFile(tmpFile, 512, 10, 100_000_000); err == nil {
+		t.Fatalf("expected file byte limit error")
+	}
+	fromFileOut, w, h, hasAlpha, err := RenderThumbnailWebPFromFile(tmpFile, 512, 50<<20, 100_000_000)
+	if err != nil || w != 512 || h != 512 || hasAlpha || DetectImageFormat(fromFileOut) != "webp" {
+		t.Fatalf("fromFile thumb=(%dx%d alpha=%v fmt=%q err=%v)", w, h, hasAlpha, DetectImageFormat(fromFileOut), err)
 	}
 }

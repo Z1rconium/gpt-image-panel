@@ -221,11 +221,14 @@ func (s *Service) processThumbnailJob(ctx context.Context, filename, owner strin
 		completeJob()
 		return nil
 	}
+	completeWithThumb := func() error {
+		_, err := s.thumbs.CompleteJobWithThumbnail(context.Background(), filename, owner, thumbName)
+		return err
+	}
 	thumbPath, thumbPathOK := media.SafeThumbnailPath(cfg.ThumbnailsDir, thumbName)
 	if thumbPathOK {
 		if thumbInfo, tErr := os.Stat(thumbPath); tErr == nil && thumbInfo.Mode().IsRegular() {
-			_ = s.thumbs.SetThumbnailFilenameForImage(context.Background(), filename, thumbName)
-			completeJob()
+			_ = completeWithThumb()
 			return nil
 		}
 	}
@@ -256,8 +259,7 @@ func (s *Service) processThumbnailJob(ctx context.Context, filename, owner strin
 
 	if thumbPathOK {
 		if thumbInfo, tErr := os.Stat(thumbPath); tErr == nil && thumbInfo.Mode().IsRegular() {
-			_ = s.thumbs.SetThumbnailFilenameForImage(context.Background(), filename, thumbName)
-			completeJob()
+			_ = completeWithThumb()
 			return nil
 		}
 	}
@@ -288,8 +290,7 @@ func (s *Service) processThumbnailJob(ctx context.Context, filename, owner strin
 
 	if thumbPathOK {
 		if thumbInfo, tErr := os.Stat(thumbPath); tErr == nil && thumbInfo.Mode().IsRegular() {
-			_ = s.thumbs.SetThumbnailFilenameForImage(context.Background(), filename, thumbName)
-			completeJob()
+			_ = completeWithThumb()
 			return nil
 		}
 	}
@@ -309,11 +310,10 @@ func (s *Service) processThumbnailJob(ctx context.Context, filename, owner strin
 		failJob(s.redactError(err))
 		return nil
 	}
-	if err := s.thumbs.SetThumbnailFilenameForImage(context.Background(), filename, thumbName); err != nil {
+	if err := completeWithThumb(); err != nil {
 		failJob(s.redactError(err))
 		return nil
 	}
-	completeJob()
 	return nil
 }
 

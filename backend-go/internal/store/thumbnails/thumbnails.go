@@ -284,6 +284,24 @@ func (s *Store) CompleteJob(ctx context.Context, filename, owner string) (bool, 
 	return ok, err
 }
 
+// CompleteJobWithThumbnail persists thumbnail_filename and removes the owned thumbnail_jobs row in one WriteTx.
+func (s *Store) CompleteJobWithThumbnail(ctx context.Context, filename, owner, thumbFilename string) (bool, error) {
+	var ok bool
+	err := s.db.WriteTx(ctx, func(conn *sql.Conn) error {
+		if _, err := conn.ExecContext(ctx, `UPDATE gallery_entries SET thumbnail_filename = ? WHERE filename = ?`, thumbFilename, filename); err != nil {
+			return err
+		}
+		res, err := conn.ExecContext(ctx, `DELETE FROM thumbnail_jobs WHERE filename = ? AND lease_owner = ?`, filename, owner)
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		ok = n > 0
+		return nil
+	}, db.WithMetricName("complete_thumbnail_job"))
+	return ok, err
+}
+
 // FailJob deletes the row after maxAttempts failures, otherwise resets status='queued'.
 func (s *Store) FailJob(ctx context.Context, filename, owner, errMsg string, maxAttempts int, now time.Time) (bool, error) {
 	if maxAttempts <= 0 {

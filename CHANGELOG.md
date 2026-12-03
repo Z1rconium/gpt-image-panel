@@ -1,5 +1,11 @@
 # Changelog
 
+## v3.0.0
+
+- Graduate the single-binary Go backend (`v3.0.0-beta.1`–`beta.6`) to stable `v3.0.0` with zero-downtime SQLite schema `v43` compatibility.
+- Add a hybrid CGO thumbnail fast-path (`libpng16` / `libjpeg-turbo` / `libwebp` with SIMD-friendly 14-bit fixed-point `Lanczos3` and division-free premultiplied alpha) plus an optimized `vips_thumbnail_buffer` fallback and direct C file reads, lifting 2K RGBA PNG single-core throughput from `2.53 img/s` to `~9.3 img/s` (`3.7×` vs previous Go, `1.75×` vs Python Pillow) and multi-core throughput to `~37.6 img/s`.
+- Consolidate `CompleteJobWithThumbnail` into a single atomic SQLite `WriteTx` in thumbnail background maintenance (`425e828`, `52849c1` also slimmed the Docker runtime image and sped up local/zstd Buildx iteration).
+
 ## v3.0.0-beta.6
 
 - Fix `httpx.ClientPool` evicting direct (`""`) and active SOCKS5 proxy transports against each other under the shared `TimeoutUpstream` pool (preventing TCP/TLS/SOCKS5 keep-alive thrashing across upstream image generation, direct image URL downloads, and AI Assistant/Agent LLM calls), normalize/validate proxy URLs before locking so invalid proxies never evict healthy entries, switch cache hits to `sync.RWMutex` with lock-free `CloseIdleConnections()`, and add regression tests and benchmarks.

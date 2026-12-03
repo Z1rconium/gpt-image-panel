@@ -1,9 +1,14 @@
 package imaging
 
 /*
-#cgo pkg-config: vips
+#cgo pkg-config: vips libpng libjpeg libwebp
+#cgo CFLAGS: -O3
+#cgo LDFLAGS: -lm
 #include <vips/vips.h>
+#include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include "thumb_fast.h"
 
 static int img_vips_init() {
 	if (VIPS_INIT("gpt-image-panel") != 0) {
@@ -47,17 +52,34 @@ static int img_vips_prepare_thumb(VipsImage *img, int max_side, void **out_buf, 
 	}
 
 	if (vips_image_hasalpha(img) && vips_image_get_bands(img) == 4) {
-		VipsImage *alpha_band = NULL;
-		if (vips_extract_band(img, &alpha_band, 3, NULL) == 0) {
-			double min_alpha = 0.0;
-			if (vips_min(alpha_band, &min_alpha, NULL) == 0 && min_alpha >= 254.5) {
-				VipsImage *rgb = NULL;
-				if (vips_extract_band(img, &rgb, 0, "n", 3, NULL) == 0) {
-					g_object_unref(img);
-					img = rgb;
+		VipsImage *mem = vips_image_copy_memory(img);
+		if (mem == NULL) {
+			g_object_unref(img);
+			return -1;
+		}
+		g_object_unref(img);
+		img = mem;
+		const unsigned char *p = (const unsigned char *)vips_image_get_data(img);
+		int w = vips_image_get_width(img);
+		int h = vips_image_get_height(img);
+		size_t n = (size_t)w * (size_t)h;
+		int all_opaque = 1;
+		if (p != NULL) {
+			for (size_t i = 0; i < n; i++) {
+				if (p[i * 4 + 3] < 255) {
+					all_opaque = 0;
+					break;
 				}
 			}
-			g_object_unref(alpha_band);
+		} else {
+			all_opaque = 0;
+		}
+		if (all_opaque) {
+			VipsImage *rgb = NULL;
+			if (vips_extract_band(img, &rgb, 0, "n", 3, NULL) == 0) {
+				g_object_unref(img);
+				img = rgb;
+			}
 		}
 	}
 
@@ -90,38 +112,112 @@ static int img_vips_prepare_thumb(VipsImage *img, int max_side, void **out_buf, 
 }
 
 static int img_vips_thumbnail(const void *buf, size_t len, int max_side, int64_t max_pixels, void **out_buf, size_t *out_len, int *out_w, int *out_h, int *out_has_alpha) {
-	VipsImage *img = vips_image_new_from_buffer(buf, len, "", NULL);
-	if (img == NULL) {
-		return -1;
+	int fast_rc = img_thumb_fast_render(buf, len, max_side, max_pixels, out_buf, out_len, out_w, out_h, out_has_alpha);
+	if (fast_rc == THUMB_FAST_OK) {
+		return 0;
 	}
-	int raw_w = vips_image_get_width(img);
-	int raw_h = vips_image_get_height(img);
-
-	if (raw_w <= 0 || raw_h <= 0 || (max_pixels > 0 && (int64_t)raw_w * (int64_t)raw_h > max_pixels)) {
-		g_object_unref(img);
+	if (fast_rc == THUMB_FAST_BOMB) {
 		vips_error("imaging", "image exceeds pixel safety limit");
 		return -2;
 	}
 
-	int n_pages = 1;
-	if (vips_image_get_typeof(img, "n-pages") != 0) {
-		vips_image_get_int(img, "n-pages", &n_pages);
+	VipsImage *probe = vips_image_new_from_buffer(buf, len, "", "access", VIPS_ACCESS_SEQUENTIAL, NULL);
+	if (probe == NULL) {
+		return -1;
 	}
-	if (n_pages > 1) {
-		g_object_unref(img);
-		img = vips_image_new_from_buffer(buf, len, "", "page", 0, "n", 1, NULL);
-		if (img == NULL) {
-			return -1;
-		}
+	int raw_w = vips_image_get_width(probe);
+	int raw_h = vips_image_get_height(probe);
+	int n_pages = 1;
+	if (vips_image_get_typeof(probe, "n-pages") != 0) {
+		vips_image_get_int(probe, "n-pages", &n_pages);
+	}
+	g_object_unref(probe);
+
+	if (raw_w <= 0 || raw_h <= 0 || (max_pixels > 0 && (int64_t)raw_w * (int64_t)raw_h > max_pixels)) {
+		vips_error("imaging", "image exceeds pixel safety limit");
+		return -2;
 	}
 
+	if (max_side > 0) {
+		VipsImage *thumb = NULL;
+		int rc = -1;
+		if (n_pages > 1) {
+			rc = vips_thumbnail_buffer((void *)buf, len, &thumb, max_side,
+				"height", max_side,
+				"size", VIPS_SIZE_DOWN,
+				"option_string", "page=0,n=1",
+				NULL);
+		} else {
+			rc = vips_thumbnail_buffer((void *)buf, len, &thumb, max_side,
+				"height", max_side,
+				"size", VIPS_SIZE_DOWN,
+				NULL);
+		}
+		if (rc != 0 || thumb == NULL) {
+			return -1;
+		}
+		return img_vips_prepare_thumb(thumb, 0, out_buf, out_len, out_w, out_h, out_has_alpha);
+	}
+
+	VipsImage *img = NULL;
+	if (n_pages > 1) {
+		img = vips_image_new_from_buffer(buf, len, "", "page", 0, "n", 1, NULL);
+	} else {
+		img = vips_image_new_from_buffer(buf, len, "", NULL);
+	}
+	if (img == NULL) {
+		return -1;
+	}
 	VipsImage *rot = NULL;
 	if (vips_autorot(img, &rot, NULL) != 0) {
 		g_object_unref(img);
 		return -1;
 	}
 	g_object_unref(img);
-	return img_vips_prepare_thumb(rot, max_side, out_buf, out_len, out_w, out_h, out_has_alpha);
+	return img_vips_prepare_thumb(rot, 0, out_buf, out_len, out_w, out_h, out_has_alpha);
+}
+
+static int img_vips_thumbnail_file(const char *path, int max_side, int64_t max_file_bytes, int64_t max_pixels, void **out_buf, size_t *out_len, int *out_w, int *out_h, int *out_has_alpha) {
+	FILE *f = fopen(path, "rb");
+	if (f == NULL) {
+		return -4;
+	}
+	if (fseek(f, 0, SEEK_END) != 0) {
+		fclose(f);
+		return -4;
+	}
+	long sz = ftell(f);
+	if (sz < 0 || fseek(f, 0, SEEK_SET) != 0) {
+		fclose(f);
+		return -4;
+	}
+	if (sz == 0) {
+		fclose(f);
+		vips_error("imaging", "empty image file");
+		return -1;
+	}
+	if (max_file_bytes > 0 && (int64_t)sz > max_file_bytes) {
+		fclose(f);
+		return -3;
+	}
+	void *buf = malloc((size_t)sz);
+	if (buf == NULL) {
+		fclose(f);
+		return -1;
+	}
+	size_t nread = fread(buf, 1, (size_t)sz, f);
+	fclose(f);
+	if (nread != (size_t)sz) {
+		free(buf);
+		return -4;
+	}
+	if (max_file_bytes > 0 && (int64_t)nread > max_file_bytes) {
+		free(buf);
+		return -3;
+	}
+	int rc = img_vips_thumbnail(buf, nread, max_side, max_pixels, out_buf, out_len, out_w, out_h, out_has_alpha);
+	free(buf);
+	return rc;
 }
 
 static int img_vips_inspect_raster(const void *buf, size_t len, int64_t max_pixels, int *out_w, int *out_h) {
@@ -459,23 +555,46 @@ func RenderThumbnailWebP(src []byte, maxSide int, maxPixels int64) (webpBytes []
 
 // RenderThumbnailWebPFromFile reads path (bounded by maxFileBytes if > 0) and renders a WebP thumbnail.
 func RenderThumbnailWebPFromFile(path string, maxSide int, maxFileBytes int64, maxPixels int64) ([]byte, int, int, bool, error) {
-	if maxFileBytes > 0 {
-		info, err := os.Stat(path)
-		if err != nil {
-			return nil, 0, 0, false, err
-		}
-		if info.Size() > maxFileBytes {
-			return nil, 0, 0, false, fmt.Errorf("image file exceeds byte limit")
-		}
+	if err := InitVips(); err != nil {
+		return nil, 0, 0, false, err
 	}
-	data, err := os.ReadFile(path)
+	info, err := os.Stat(path)
 	if err != nil {
 		return nil, 0, 0, false, err
 	}
-	if maxFileBytes > 0 && int64(len(data)) > maxFileBytes {
+	if maxFileBytes > 0 && info.Size() > maxFileBytes {
 		return nil, 0, 0, false, fmt.Errorf("image file exceeds byte limit")
 	}
-	return RenderThumbnailWebP(data, maxSide, maxPixels)
+
+	cPath := C.CString(path)
+	defer C.free(unsafe.Pointer(cPath))
+
+	var outBuf unsafe.Pointer
+	var outLen C.size_t
+	var outW, outH, outAlpha C.int
+
+	rc := C.img_vips_thumbnail_file(
+		cPath,
+		C.int(maxSide),
+		C.int64_t(maxFileBytes),
+		C.int64_t(maxPixels),
+		&outBuf,
+		&outLen,
+		&outW,
+		&outH,
+		&outAlpha,
+	)
+	if rc == -3 {
+		C.img_vips_clear_error()
+		return nil, 0, 0, false, fmt.Errorf("image file exceeds byte limit")
+	}
+	if rc != 0 {
+		msg := C.GoString(C.img_vips_last_error())
+		C.img_vips_clear_error()
+		return nil, 0, 0, false, fmt.Errorf("thumbnail failed (%d): %s", int(rc), msg)
+	}
+	defer C.img_g_free(outBuf)
+	return C.GoBytes(outBuf, C.int(outLen)), int(outW), int(outH), outAlpha != 0, nil
 }
 
 // InspectRaster forces full pixel decoding via libvips to verify integrity and return dimensions.

@@ -2,6 +2,7 @@ package thumbnails
 
 import (
 	"context"
+	"database/sql"
 	"os"
 	"path/filepath"
 	"testing"
@@ -9,6 +10,7 @@ import (
 
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/config"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/observability"
+	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/utils"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/db"
 )
 
@@ -78,5 +80,40 @@ func TestThumbnailJobLifecycle(t *testing.T) {
 	}
 	if has, err := st.HasClaimableJob(ctx, now); err != nil || has {
 		t.Fatalf("expected no remaining claimable jobs, got (%v,%v)", has, err)
+	}
+
+	// CompleteJobWithThumbnail persists thumbnail_filename and deletes the owned job atomically.
+	_ = os.WriteFile(filepath.Join(imagesDir, "b.png"), []byte("png"), 0o600)
+	err = database.WriteTx(ctx, func(conn *sql.Conn) error {
+		_, e := conn.ExecContext(
+			ctx,
+			`INSERT INTO gallery_entries (id, prompt, size, filename, created_at, bytes, favorite, sort_seq)
+			 VALUES ('id-b', 'test', '64x64', 'b.png', ?, 3, 0, 1)`,
+			utils.UTCNow(now),
+		)
+		return e
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := st.Enqueue(ctx, "b.png", false, now); err != nil || !ok {
+		t.Fatalf("Enqueue b=(%v,%v)", ok, err)
+	}
+	jobB, err := st.ClaimNextJob(ctx, "w3", now.Add(time.Minute), now)
+	if err != nil || jobB == nil {
+		t.Fatalf("ClaimNextJob b=(%+v,%v)", jobB, err)
+	}
+	if ok, err := st.CompleteJobWithThumbnail(ctx, "b.png", "w3", "b-thumb.webp"); err != nil || !ok {
+		t.Fatalf("CompleteJobWithThumbnail=(%v,%v)", ok, err)
+	}
+	var gotThumb string
+	err = database.Read(ctx, func(conn *sql.Conn) error {
+		return conn.QueryRowContext(ctx, `SELECT thumbnail_filename FROM gallery_entries WHERE id = 'id-b'`).Scan(&gotThumb)
+	})
+	if err != nil || gotThumb != "b-thumb.webp" {
+		t.Fatalf("thumbnail_filename=%q err=%v", gotThumb, err)
+	}
+	if has, err := st.HasClaimableJob(ctx, now); err != nil || has {
+		t.Fatalf("expected no remaining claimable jobs after CompleteJobWithThumbnail, got (%v,%v)", has, err)
 	}
 }
