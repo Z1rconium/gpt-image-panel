@@ -25,6 +25,20 @@ README.md
 *.md
 tests/
 frontend/tests/
+backend/
 backend/tests/
 backend/requirements-dev.txt
+contracts/
 frontend/playwright.config.*
+frontend/vitest.config.ts
+frontend/src/**/*.test.ts
+frontend/src/**/*.spec.ts
+
+# Source only needed for local checks, never for the image build. Excluding
+# them keeps the build context small and stops test-only changes from
+# invalidating the Go/frontend build layers.
+backend-go/**/*_test.go
+backend-go/perf/
+backend-go/spikes/
+backend-go/testdata/
+backend-go/scripts/

@@ -9,14 +9,24 @@ FROM --platform=$BUILDPLATFORM ${NODE_BASE_IMAGE} AS frontend-builder
 WORKDIR /frontend
 COPY frontend/package*.json ./
 RUN --mount=type=cache,target=/root/.npm \
-    npm ci
+    npm ci --no-audit --no-fund
 COPY frontend/vite.config.ts frontend/tsconfig.json ./
 COPY frontend/scripts/precompress.mjs ./scripts/precompress.mjs
 COPY frontend/static/ ./static/
 COPY frontend/src/ ./src/
 RUN --mount=type=cache,target=/root/.npm \
     --mount=type=cache,target=/frontend/node_modules/.vite \
-    npx svelte-kit sync && npm run build && npm run precompress
+    ./node_modules/.bin/svelte-kit sync && npm run build && npm run precompress
+
+# Materialize the filesystem copy of the frontend only when it is not embedded
+# in the Go binary. The default build embeds it, so the runtime stage gets an
+# empty directory instead of duplicating the whole bundle inside the image.
+FROM --platform=$BUILDPLATFORM ${NODE_BASE_IMAGE} AS frontend-assets
+ARG EMBED_FRONTEND=true
+COPY --from=frontend-builder /frontend/build /tmp/frontend-build
+RUN mkdir -p /out && \
+    if [ "${EMBED_FRONTEND}" != "true" ]; then mv /tmp/frontend-build /out/build; fi && \
+    rm -rf /tmp/frontend-build
 
 FROM --platform=$BUILDPLATFORM ${GO_BASE_IMAGE} AS go-builder
 ARG TARGETOS
@@ -26,6 +36,7 @@ ARG GO_PGO=auto
 ARG EMBED_FRONTEND=true
 ARG APT_MIRROR=""
 ARG GOPROXY=""
+ARG DEBIAN_FRONTEND=noninteractive
 WORKDIR /src/backend-go
 
 RUN rm -f /etc/apt/apt.conf.d/docker-clean && \
@@ -86,6 +97,7 @@ RUN --mount=type=cache,id=go-mod,target=/go/pkg/mod \
 FROM ${RUNTIME_BASE_IMAGE} AS runtime
 ARG TARGETARCH
 ARG APT_MIRROR=""
+ARG DEBIAN_FRONTEND=noninteractive
 RUN rm -f /etc/apt/apt.conf.d/docker-clean && \
     printf 'Binary::apt::APT::Keep-Downloaded-Packages "true";\n' > /etc/apt/apt.conf.d/keep-cache && \
     if [ -n "${APT_MIRROR}" ]; then \
@@ -94,11 +106,14 @@ RUN rm -f /etc/apt/apt.conf.d/docker-clean && \
       done; \
     fi
 
+# ImageMagick pulls in desktop data that this headless service never reads: the
+# shared MIME database and X11 client data. Both are installed in this same
+# layer, so removing them here actually shrinks the image.
 RUN --mount=type=cache,id=apt-cache-runtime-${TARGETARCH},target=/var/cache/apt,sharing=locked \
     --mount=type=cache,id=apt-lists-runtime-${TARGETARCH},target=/var/lib/apt/lists,sharing=locked \
     apt-get update && \
     apt-get install -y --no-install-recommends ca-certificates fonts-dejavu-core libvips42 librsvg2-2 && \
-    rm -rf /usr/share/doc/* /usr/share/man/*
+    rm -rf /usr/share/doc/* /usr/share/man/* /usr/share/mime /usr/share/X11
 
 RUN groupadd -g 1001 appgroup && \
     useradd -u 1001 -g appgroup -s /bin/bash -m appuser
@@ -108,7 +123,7 @@ RUN mkdir images data && \
     chown -R appuser:appgroup images data
 COPY --from=go-builder --chown=appuser:appgroup /out/gpt-image-panel /usr/local/bin/gpt-image-panel
 COPY --from=go-builder --chown=appuser:appgroup /out/python /usr/local/bin/python
-COPY --from=frontend-builder --chown=appuser:appgroup /frontend/build ./frontend/build
+COPY --from=frontend-assets --chown=appuser:appgroup /out/ ./frontend/
 COPY --chown=appuser:appgroup VERSION .
 
 EXPOSE 9090
