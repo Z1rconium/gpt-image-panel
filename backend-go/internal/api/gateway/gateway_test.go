@@ -131,6 +131,22 @@ func TestGatewayMiddlewareGzipSPAAndOverallConfigReload(t *testing.T) {
 	if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != "GET, HEAD" {
 		t.Fatalf("PUT /api/generate/jobs expected 405 Allow=GET, HEAD; got %d Allow=%q", rec.Code, rec.Header().Get("Allow"))
 	}
+	postGallery := httptest.NewRequest(http.MethodPost, "/api/gallery", strings.NewReader(`{}`))
+	postGallery.Header.Set("Origin", "http://example.com")
+	postGallery.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	gw.Handler().ServeHTTP(rec, postGallery)
+	if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != "DELETE" || !strings.Contains(rec.Body.String(), `"Method Not Allowed"`) {
+		t.Fatalf("POST /api/gallery expected 405 Allow=DELETE Method Not Allowed; got %d Allow=%q body=%s", rec.Code, rec.Header().Get("Allow"), rec.Body.String())
+	}
+	putVersion := httptest.NewRequest(http.MethodPut, "/api/version", strings.NewReader(`{}`))
+	putVersion.Header.Set("Origin", "http://example.com")
+	putVersion.Header.Set("Content-Type", "application/json")
+	rec = httptest.NewRecorder()
+	gw.Handler().ServeHTTP(rec, putVersion)
+	if rec.Code != http.StatusMethodNotAllowed || rec.Header().Get("Allow") != "GET" {
+		t.Fatalf("PUT /api/version expected 405 Allow=GET; got %d Allow=%q", rec.Code, rec.Header().Get("Allow"))
+	}
 	rec = httptest.NewRecorder()
 	gw.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/agent/conversations", nil))
 	if rec.Code != http.StatusOK {

@@ -155,7 +155,8 @@ func New(container *app.Container, opts ...GatewayOption) *Gateway {
 			case http.MethodDelete:
 				batchHandler.DeleteAll(w, r)
 			default:
-				methodNotAllowed(w, r, "GET, HEAD, DELETE")
+				// Match v2.0.1 Starlette Allow header on /api/gallery (test_migration_replay.py).
+				methodNotAllowed(w, r, "DELETE")
 			}
 		})
 		registerMethodPath("/api/gallery/search", http.MethodPost, galleryHandler.Search)
