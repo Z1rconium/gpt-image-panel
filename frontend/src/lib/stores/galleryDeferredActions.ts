@@ -17,7 +17,7 @@ import type {
 } from '$lib/api/types/gallery';
 import { batchRequestBody, type GalleryLoadOptions, type GalleryNavigation, type GalleryOperationStatus, type GalleryState } from '$lib/stores/gallery';
 import { nodeImageResult, type NodeImageResultItem } from '$lib/stores/nodeImage';
-import { abortError, waitForGalleryJob } from '$lib/stores/galleryJobEvents';
+import { abortError, waitForGalleryJob } from '$lib/api/galleryJobs';
 import { downloadBlob, isAbortError } from '$lib/utils/network';
 import { galleryCollectionsStore } from '$lib/stores/galleryCollections';
 

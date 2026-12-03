@@ -79,3 +79,39 @@ func TestSafeTransportLoopbackBlockedWithoutTesthooks(t *testing.T) {
 		t.Fatal("expected SSRF dialer to block loopback URL")
 	}
 }
+
+func TestClientPoolWithTestOriginsAdapter(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	cfg, err := config.Load(os.LookupEnv)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+	pool := NewClientPool(cfg, WithTestOrigins(srv.URL, srv.URL))
+	defer pool.Close()
+
+	target, err := pool.PrepareUpstreamURL(context.Background(), "https://api.example.com/v1/images/generations", false)
+	if err != nil {
+		t.Fatalf("PrepareUpstreamURL failed: %v", err)
+	}
+	client, err := pool.Get(TimeoutUpstream, "", true)
+	if err != nil {
+		t.Fatalf("pool.Get failed: %v", err)
+	}
+	resp, err := client.Get(target)
+	if err != nil {
+		t.Fatalf("GET %s failed: %v", target, err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200, got %d", resp.StatusCode)
+	}
+
+	// Non-rewritten private IP must still be rejected by validation.
+	if _, err := pool.PrepareUpstreamURL(context.Background(), "https://169.254.169.254/latest", false); err == nil {
+		t.Fatal("expected private IP validation failure")
+	}
+}

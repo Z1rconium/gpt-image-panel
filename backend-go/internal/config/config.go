@@ -204,12 +204,10 @@ type Config struct {
 	EffectiveGOMAXPROCS       int
 	GranianHost               string
 	GranianPort               int
-	GoUpstreamURL             string
 	GoPythonSupervise         bool
 	GoPythonHost              string
 	GoPythonPort              int
 	GoPythonCmd               string
-	GoRoutesDisable           map[string]bool
 	GoDispatchersEnabled      bool
 	GoDispatchersDisabled     map[string]bool
 	GoSSEInProcessBus         bool
@@ -332,7 +330,7 @@ func detectProjectRoot(lookup func(string) (string, bool)) string {
 	return wd
 }
 
-func parseRouteDisableSet(raw string) map[string]bool {
+func parseDisabledSet(raw string) map[string]bool {
 	out := make(map[string]bool)
 	replaced := strings.ReplaceAll(raw, ";", ",")
 	for _, part := range strings.Split(replaced, ",") {
@@ -593,16 +591,14 @@ func LoadWithProcs(lookup func(string) (string, bool), procs int) (*Config, erro
 		EffectiveGOMAXPROCS:       procs,
 		GranianHost:               granianHost,
 		GranianPort:               granianPort,
-		GoUpstreamURL:             strings.TrimSpace(envOrDefault(lookup, "GO_UPSTREAM_URL", "")),
 		GoPythonSupervise:         envFlag(lookup, "GO_PYTHON_SUPERVISE", "false"),
 		GoPythonHost:              goPythonHost,
 		GoPythonPort:              goPythonPort,
 		GoPythonCmd:               strings.TrimSpace(envOrDefault(lookup, "GO_PYTHON_CMD", "")),
-		GoRoutesDisable:           parseRouteDisableSet(envOrDefault(lookup, "GO_ROUTES_DISABLE", "")),
 		ThumbnailMaxSide:          512,
 		ThumbnailCPUConcurrency:   thumbCPU,
 		GoDispatchersEnabled:      envFlag(lookup, "GO_DISPATCHERS_ENABLED", "true"),
-		GoDispatchersDisabled:     parseRouteDisableSet(envOrDefault(lookup, "GO_DISPATCHERS_DISABLED", "")),
+		GoDispatchersDisabled:     parseDisabledSet(envOrDefault(lookup, "GO_DISPATCHERS_DISABLED", "")),
 		GoSSEInProcessBus:         envFlag(lookup, "GO_SSE_INPROCESS_BUS", "true"),
 		GoProgressGroupCommit:     envFlag(lookup, "GO_PROGRESS_GROUP_COMMIT", "true"),
 		GoStaticPrecompressed:     envFlag(lookup, "GO_STATIC_PRECOMPRESSED", "true"),
@@ -663,15 +659,9 @@ func (c *Config) RecomputeDerived(explicit map[string]bool) {
 	c.ImageJobUnitLeaseRenewSeconds = clampLeaseRenew(c.ImageJobUnitLeaseSeconds, c.ImageJobUnitLeaseRenewSeconds)
 }
 
-// Clone returns a shallow copy of Config with cloned GoRoutesDisable and GoDispatchersDisabled maps.
+// Clone returns a shallow copy of Config with a cloned GoDispatchersDisabled map.
 func (c *Config) Clone() *Config {
 	cp := *c
-	if c.GoRoutesDisable != nil {
-		cp.GoRoutesDisable = make(map[string]bool, len(c.GoRoutesDisable))
-		for k, v := range c.GoRoutesDisable {
-			cp.GoRoutesDisable[k] = v
-		}
-	}
 	if c.GoDispatchersDisabled != nil {
 		cp.GoDispatchersDisabled = make(map[string]bool, len(c.GoDispatchersDisabled))
 		for k, v := range c.GoDispatchersDisabled {
@@ -790,14 +780,6 @@ func (c *Config) ActiveSecretValues() []string {
 		}
 	}
 	return out
-}
-
-// RouteEnabled returns true unless the named route is explicitly disabled via GO_ROUTES_DISABLE.
-func (c *Config) RouteEnabled(name string) bool {
-	if c == nil || c.GoRoutesDisable == nil {
-		return true
-	}
-	return !c.GoRoutesDisable[name]
 }
 
 // DispatcherEnabled returns true when Go background dispatchers are globally enabled and name is not disabled via GO_DISPATCHERS_DISABLED.

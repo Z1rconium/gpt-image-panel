@@ -17,6 +17,7 @@ import (
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/config"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/media"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/utils"
+	settingsschema "github.com/Z1rconium/gpt-image-panel/backend-go/internal/schemas/settings"
 )
 
 // SyncEntry represents one filename-unique local gallery record to compare/sync.
@@ -266,7 +267,7 @@ func metadataForEntry(entry SyncEntry, byteSize int64) map[string]string {
 func SyncGalleryToR2(
 	ctx context.Context,
 	cfg *config.Config,
-	rawSettings map[string]any,
+	rawSettings settingsschema.R2BackupSettings,
 	batches <-chan []SyncEntry,
 	opts SyncOptions,
 ) (SyncResult, error) {

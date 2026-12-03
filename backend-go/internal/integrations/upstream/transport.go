@@ -16,7 +16,6 @@ import (
 
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/config"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/apipaths"
-	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/validators"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/integrations/httpx"
 )
 
@@ -361,9 +360,7 @@ func DownloadImageURL(ctx context.Context, pool *httpx.ClientPool, cfg *config.C
 	}
 	current := imageURL
 	for hop := 0; hop <= MaxImageRedirects; hop++ {
-		target, err := httpx.PrepareOutgoingURL(current, func(u string) error {
-			return validators.ValidateImageURL(ctx, u, nil)
-		})
+		target, err := pool.PrepareImageURL(ctx, current)
 		if err != nil {
 			return nil, &UpstreamImageDownloadError{Message: err.Error(), Err: err}
 		}
@@ -536,9 +533,7 @@ func ClassifyProbeStatus(method string, status int) (string, string) {
 // ProbeUpstreamEndpoint probes an upstream URL via OPTIONS/HEAD without sending paid generation requests.
 func ProbeUpstreamEndpoint(ctx context.Context, pool *httpx.ClientPool, cfg *config.Config, apiURL, apiPath, apiKey string) (map[string]any, error) {
 	upstreamURL := apipaths.BuildUpstreamURL(apiURL, apiPath)
-	target, err := httpx.PrepareOutgoingURL(upstreamURL, func(u string) error {
-		return validators.ValidateUpstreamURL(ctx, u, false, nil)
-	})
+	target, err := pool.PrepareUpstreamURL(ctx, upstreamURL, false)
 	if err != nil {
 		return nil, err
 	}

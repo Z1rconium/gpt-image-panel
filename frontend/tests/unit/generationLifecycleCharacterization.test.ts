@@ -33,9 +33,11 @@ class Page extends EventTarget {
 
 let page: Page;
 let streams: Stream[];
-let jobsStore: typeof import('$lib/stores/jobs')['jobsStore'];
-let previewStore: typeof import('$lib/stores/preview')['previewStore'];
+let jobsStore: ReturnType<(typeof import('$lib/stores/jobs'))['createJobsStore']>;
+let previewStore: ReturnType<(typeof import('$lib/stores/preview'))['createPreviewStore']>;
+let createGenerationSession: (typeof import('$lib/features/workspace/generationSession'))['createGenerationSession'];
 let initialPromptFormState: typeof import('$lib/utils/promptFormTypes')['initialPromptFormState'];
+let activeSessions: Array<ReturnType<typeof createGenerationSession>>;
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -76,74 +78,25 @@ function emit(stream: Stream, event: string, data: GenerateJobStatus[] | Generat
   stream.handlers.onEvent({ event, data, lastEventId: 0 });
 }
 
-/**
- * Mirrors Workspace.svelte (lines 586-631 & 99) wiring between previewStore and
- * jobsStore so characterization tests pin both store-level contracts and the
- * Workspace lifecycle glue before extraction.
- */
 function createWorkspaceLifecycleHarness() {
-  const handledTerminalJobIds = new Set<string>();
-  const galleryRefreshes: string[] = [];
-  let galleryRefreshTimer: ReturnType<typeof setTimeout> | null = null;
-
-  function scheduleGalleryRefreshAfterSuccess(jobId: string) {
-    if (galleryRefreshTimer) clearTimeout(galleryRefreshTimer);
-    galleryRefreshTimer = setTimeout(() => {
-      galleryRefreshTimer = null;
-      galleryRefreshes.push(jobId);
-    }, 350);
-  }
-
-  function updatePreviewFromJob(snapshot: GenerateJobStatus) {
-    previewStore.applyJob(snapshot);
-    if (snapshot.status !== 'queued' && snapshot.status !== 'running') {
-      if (handledTerminalJobIds.has(snapshot.job_id)) return;
-      handledTerminalJobIds.add(snapshot.job_id);
-      if (handledTerminalJobIds.size > 200) {
-        const oldestJobId = handledTerminalJobIds.values().next().value;
-        if (oldestJobId) handledTerminalJobIds.delete(oldestJobId);
-      }
-      if (jobsStore.shouldRefreshJobsAfterSubmit()) void jobsStore.loadJobs();
-      jobsStore.markHistoryStale();
-      if (snapshot.status === 'success' || snapshot.status === 'partial_failure') {
-        scheduleGalleryRefreshAfterSuccess(snapshot.job_id);
-      }
-    }
-  }
-
-  function trackJob(jobId: string, meta?: { streaming?: boolean; status?: string }) {
-    jobsStore.trackJob(
-      jobId,
-      (snapshot) => updatePreviewFromJob(snapshot),
-      (message) => previewStore.failJobTracking(jobId, message),
-      previewStore.applyPreviewEvent,
-      meta
-    );
-  }
-
-  const callbacks = {
-    trackJob,
-    releaseJobs: () => jobsStore.closeActiveJobSource(),
-    releaseJob: (jobId: string) => jobsStore.untrackJob(jobId),
-    get loadJobs() {
-      return jobsStore.shouldRefreshJobsAfterSubmit() ? jobsStore.loadJobs : undefined;
-    }
-  };
-
-  function clearAll() {
-    if (galleryRefreshTimer) clearTimeout(galleryRefreshTimer);
-    galleryRefreshTimer = null;
-    jobsStore.closeActiveJobSource();
-    previewStore.clearPreview();
-  }
+  const galleryRefreshes: number[] = [];
+  let refreshCount = 0;
+  const session = createGenerationSession({
+    preview: previewStore,
+    jobs: jobsStore,
+    onGalleryRefresh: () => {
+      refreshCount += 1;
+      galleryRefreshes.push(refreshCount);
+    },
+    onShowNewGalleryToast: () => {},
+    isGalleryFirstPage: () => true
+  });
+  activeSessions.push(session);
 
   return {
-    callbacks,
-    trackJob,
-    updatePreviewFromJob,
-    handledTerminalJobIds,
+    session,
     galleryRefreshes,
-    clearAll
+    clearAll: () => session.clearPreview()
   };
 }
 
@@ -153,6 +106,7 @@ beforeEach(async () => {
   page = new Page();
   vi.stubGlobal('document', page);
   streams = [];
+  activeSessions = [];
   for (const mock of Object.values(api)) mock.mockReset();
   api.apiFetch.mockResolvedValue([]);
   api.openJsonEventSource.mockImplementation((url: string, handlers: Stream['handlers']) => {
@@ -160,44 +114,37 @@ beforeEach(async () => {
     streams.push(stream);
     return stream as unknown as EventSource;
   });
-  ({ jobsStore } = await import('$lib/stores/jobs'));
-  ({ previewStore } = await import('$lib/stores/preview'));
-  ({ initialPromptFormState } = await import('$lib/utils/promptFormTypes'));
+  const [{ createJobsStore }, { createPreviewStore }, sessionMod, formMod] = await Promise.all([
+    import('$lib/stores/jobs'),
+    import('$lib/stores/preview'),
+    import('$lib/features/workspace/generationSession'),
+    import('$lib/utils/promptFormTypes')
+  ]);
+  jobsStore = createJobsStore();
+  previewStore = createPreviewStore();
+  ({ createGenerationSession } = sessionMod);
+  ({ initialPromptFormState } = formMod);
 });
 
 afterEach(() => {
+  activeSessions.forEach((s) => s.dispose());
   jobsStore.cleanup();
   previewStore.cleanup();
   vi.useRealTimers();
   vi.unstubAllGlobals();
 });
 
-describe('generation lifecycle characterization (previewStore + jobsStore)', () => {
+describe('generation lifecycle characterization (previewStore + jobsStore + generationSession)', () => {
   describe('terminal-once and snapshot deduplication', () => {
     it('delivers terminal update once at store level and deduplicates identical preview snapshots', async () => {
+      const harness = createWorkspaceLifecycleHarness();
       jobsStore.startJobsEvents();
       streams[0].onopen?.();
 
-      const onJobCalls: GenerateJobStatus[] = [];
       api.apiFetch.mockResolvedValueOnce(postResponse('job-1'));
-
-      const ok = await previewStore.generateImage(form('streamed', 1, { stream: true }), {
-        trackJob: (jobId, meta) => {
-          jobsStore.trackJob(
-            jobId,
-            (snapshot) => {
-              onJobCalls.push(snapshot);
-              previewStore.applyJob(snapshot);
-            },
-            (message) => previewStore.failJobTracking(jobId, message),
-            previewStore.applyPreviewEvent,
-            meta
-          );
-        }
-      });
+      const ok = await harness.session.submitGenerate(form('streamed', 1, { stream: true }));
       expect(ok).toBe(true);
 
-      // Promote queued -> running via global feed to open per-job SSE stream.
       emit(streams[0], 'job', job('job-1', { status: 'running', streaming: true }));
       await vi.advanceTimersByTimeAsync(0);
       expect(streams).toHaveLength(2);
@@ -211,37 +158,31 @@ describe('generation lifecycle characterization (previewStore + jobsStore)', () 
       emit(streams[1], 'job', terminal);
       await vi.advanceTimersByTimeAsync(0);
 
-      // Tracker released on terminal; repeated terminal SSE/feed events do not re-invoke onJob.
       expect(streams[1].close).toHaveBeenCalledTimes(1);
       emit(streams[1], 'job', terminal);
       emit(streams[0], 'job', terminal);
       emit(streams[0], 'jobs', [terminal]);
       await vi.advanceTimersByTimeAsync(0);
 
-      expect(onJobCalls).toHaveLength(2); // 1 running + 1 terminal
       const viewAfterTerminal = get(previewStore);
       expect(viewAfterTerminal.loading).toBe(false);
       expect(viewAfterTerminal.hasFinalImage).toBe(true);
 
-      // Direct previewStore.applyJob with an identical terminal snapshot is a no-op (sameJobSnapshot).
       previewStore.applyJob({ ...terminal, images: [{ ...terminal.images![0] }] });
       expect(get(previewStore)).toBe(viewAfterTerminal);
-
-      // Store layer alone does not mark history stale without Workspace's updatePreviewFromJob.
-      expect(get(jobsStore).historyNeedsRefresh).toBe(false);
+      expect(get(jobsStore).historyNeedsRefresh).toBe(true);
     });
 
-    it('runs Workspace-style terminal side effects only once per job_id across repeated terminal callbacks', async () => {
+    it('runs terminal side effects only once per job_id across repeated terminal callbacks', async () => {
       const harness = createWorkspaceLifecycleHarness();
       jobsStore.startJobsEvents();
       streams[0].onopen?.();
-      // Load history first so stale marking is observable.
       api.apiFetch.mockResolvedValueOnce([]);
       await jobsStore.loadJobHistory();
       expect(get(jobsStore).historyNeedsRefresh).toBe(false);
 
       api.apiFetch.mockResolvedValueOnce(postResponse('job-dedup'));
-      await previewStore.generateImage(form('dedup'), harness.callbacks);
+      await harness.session.submitGenerate(form('dedup'));
 
       const terminal = job('job-dedup', {
         status: 'success',
@@ -250,30 +191,25 @@ describe('generation lifecycle characterization (previewStore + jobsStore)', () 
       emit(streams[0], 'job', terminal);
       await vi.advanceTimersByTimeAsync(350);
 
-      expect(harness.handledTerminalJobIds.has('job-dedup')).toBe(true);
       expect(get(jobsStore).historyNeedsRefresh).toBe(true);
-      expect(harness.galleryRefreshes).toEqual(['job-dedup']);
+      expect(harness.galleryRefreshes).toEqual([1]);
 
-      // Simulate re-clearing stale flag and receiving a second terminal snapshot
-      // (e.g. reopened or re-invoked updatePreviewFromJob for the same job_id).
       api.apiFetch.mockResolvedValueOnce([]);
       await jobsStore.refreshHistoryIfLoaded();
       expect(get(jobsStore).historyNeedsRefresh).toBe(false);
 
-      harness.updatePreviewFromJob({ ...terminal, updated_at: '2026-10-13T00:00:05' });
+      emit(streams[0], 'job', { ...terminal, updated_at: '2026-10-13T00:00:05' });
       await vi.advanceTimersByTimeAsync(350);
 
       expect(get(jobsStore).historyNeedsRefresh).toBe(false);
-      expect(harness.galleryRefreshes).toEqual(['job-dedup']);
+      expect(harness.galleryRefreshes).toEqual([1]);
     });
   });
 
   describe('loadJobs triggered only when feed is unhealthy', () => {
     it('calls loadJobs on submit and terminal when the global feed is unhealthy', async () => {
       const harness = createWorkspaceLifecycleHarness();
-      // Feed started, not opened yet -> unhealthy.
       jobsStore.startJobsEvents();
-      expect(jobsStore.shouldRefreshJobsAfterSubmit()).toBe(true);
 
       api.apiFetch.mockImplementation(async (url: string) => {
         if (url === '/api/generate') return postResponse('job-unhealthy');
@@ -281,30 +217,30 @@ describe('generation lifecycle characterization (previewStore + jobsStore)', () 
         return job('job-unhealthy', { status: 'running' });
       });
 
-      const ok = await previewStore.generateImage(form('unhealthy'), harness.callbacks);
+      const ok = await harness.session.submitGenerate(form('unhealthy'));
       expect(ok).toBe(true);
 
       const postAndSubmitLoads = api.apiFetch.mock.calls.map(([url]) => url);
       expect(postAndSubmitLoads).toEqual(['/api/generate', '/api/generate/jobs']);
 
       api.apiFetch.mockClear();
-      api.apiFetch.mockResolvedValue([]);
+      api.apiFetch.mockImplementation(async (url: string) => {
+        if (url === '/api/generate/job-unhealthy') return job('job-unhealthy', { status: 'success' });
+        return [];
+      });
 
-      // Terminal arrives while feed is still unhealthy -> loadJobs fires again.
-      harness.updatePreviewFromJob(job('job-unhealthy', { status: 'success' }));
-      await vi.advanceTimersByTimeAsync(0);
-      expect(api.apiFetch.mock.calls.map(([url]) => url)).toEqual(['/api/generate/jobs']);
+      // Terminal arrives via per-job fallback poll while global feed is still unhealthy -> loadJobs fires again.
+      await vi.advanceTimersByTimeAsync(1200);
+      expect(api.apiFetch.mock.calls.map(([url]) => url)).toEqual(['/api/generate/job-unhealthy', '/api/generate/jobs']);
     });
 
     it('skips loadJobs on submit and terminal when the global feed is healthy', async () => {
       const harness = createWorkspaceLifecycleHarness();
       jobsStore.startJobsEvents();
       streams[0].onopen?.();
-      expect(jobsStore.shouldRefreshJobsAfterSubmit()).toBe(false);
-      expect(harness.callbacks.loadJobs).toBeUndefined();
 
       api.apiFetch.mockResolvedValueOnce(postResponse('job-healthy'));
-      const ok = await previewStore.generateImage(form('healthy'), harness.callbacks);
+      const ok = await harness.session.submitGenerate(form('healthy'));
       expect(ok).toBe(true);
       expect(api.apiFetch.mock.calls.map(([url]) => url)).toEqual(['/api/generate']);
 
@@ -322,23 +258,23 @@ describe('generation lifecycle characterization (previewStore + jobsStore)', () 
       const harness = createWorkspaceLifecycleHarness();
       jobsStore.startJobsEvents();
       streams[0].onopen?.();
-      expect(jobsStore.shouldRefreshJobsAfterSubmit()).toBe(false);
 
       api.apiFetch.mockResolvedValueOnce(postResponse('job-drop'));
-      await previewStore.generateImage(form('mid-drop', 1, { stream: true }), harness.callbacks);
+      await harness.session.submitGenerate(form('mid-drop', 1, { stream: true }));
       expect(api.apiFetch.mock.calls.map(([url]) => url)).toEqual(['/api/generate']);
 
-      // Global feed drops -> shouldRefreshJobsAfterSubmit flips to true.
       api.apiFetch.mockClear();
       api.apiFetch.mockResolvedValue([]);
       streams[0].handlers.onNetworkError?.(new Event('error'));
       await vi.advanceTimersByTimeAsync(0);
-      expect(jobsStore.shouldRefreshJobsAfterSubmit()).toBe(true);
 
       api.apiFetch.mockClear();
-      harness.updatePreviewFromJob(job('job-drop', { status: 'success' }));
-      await vi.advanceTimersByTimeAsync(0);
-      expect(api.apiFetch.mock.calls.map(([url]) => url)).toEqual(['/api/generate/jobs']);
+      api.apiFetch.mockImplementation(async (url: string) => {
+        if (url === '/api/generate/job-drop') return job('job-drop', { status: 'success' });
+        return [];
+      });
+      await vi.advanceTimersByTimeAsync(1200);
+      expect(api.apiFetch.mock.calls.map(([url]) => url)).toContain('/api/generate/jobs');
     });
   });
 
@@ -353,7 +289,7 @@ describe('generation lifecycle characterization (previewStore + jobsStore)', () 
       expect(get(jobsStore)).toMatchObject({ historyLoaded: true, historyNeedsRefresh: false });
 
       api.apiFetch.mockResolvedValueOnce(postResponse('job-hist'));
-      await previewStore.generateImage(form('history test'), harness.callbacks);
+      await harness.session.submitGenerate(form('history test'));
 
       emit(streams[0], 'job', job('job-hist', { status: 'running' }));
       await vi.advanceTimersByTimeAsync(0);
@@ -380,7 +316,7 @@ describe('generation lifecycle characterization (previewStore + jobsStore)', () 
       streams[0].onopen?.();
 
       api.apiFetch.mockResolvedValueOnce(postResponse(`job-${terminalStatus}`));
-      await previewStore.generateImage(form('gallery check', 2), harness.callbacks);
+      await harness.session.submitGenerate(form('gallery check', 2));
 
       emit(streams[0], 'job', job(`job-${terminalStatus}`, {
         status: terminalStatus,
@@ -388,11 +324,10 @@ describe('generation lifecycle characterization (previewStore + jobsStore)', () 
         images: [{ image_id: 'g-1', image_url: '/api/image/g-1.png', filename: 'g-1.png', unit_index: 0 }]
       }));
       await vi.advanceTimersByTimeAsync(0);
-      // Debounced 350ms in Workspace.
       expect(harness.galleryRefreshes).toEqual([]);
 
       await vi.advanceTimersByTimeAsync(350);
-      expect(harness.galleryRefreshes).toEqual([`job-${terminalStatus}`]);
+      expect(harness.galleryRefreshes).toEqual([1]);
     });
 
     it.each(['error', 'upstream_error', 'cancelled'] as const)('does not refresh gallery on %s while still marking history stale', async (terminalStatus) => {
@@ -401,7 +336,7 @@ describe('generation lifecycle characterization (previewStore + jobsStore)', () 
       streams[0].onopen?.();
 
       api.apiFetch.mockResolvedValueOnce(postResponse(`job-${terminalStatus}`));
-      await previewStore.generateImage(form('no gallery refresh'), harness.callbacks);
+      await harness.session.submitGenerate(form('no gallery refresh'));
 
       emit(streams[0], 'job', job(`job-${terminalStatus}`, {
         status: terminalStatus,
@@ -429,28 +364,23 @@ describe('generation lifecycle characterization (previewStore + jobsStore)', () 
         .mockReturnValueOnce(firstPost.promise)
         .mockReturnValueOnce(secondPost.promise);
 
-      const submitFirst = previewStore.generateImage(form('first prompt', 2, { stream: true }), harness.callbacks);
-      const submitSecond = previewStore.generateImage(form('second prompt', 1, { stream: true }), harness.callbacks);
+      const submitFirst = harness.session.submitGenerate(form('first prompt', 2, { stream: true }));
+      const submitSecond = harness.session.submitGenerate(form('second prompt', 1, { stream: true }));
 
-      // Slots reserved synchronously before either POST resolves.
       expect(get(previewStore).slots.map((slot) => [slot.prompt, slot.unitIndex, slot.status])).toEqual([
         ['first prompt', 0, 'waiting'],
         ['first prompt', 1, 'waiting'],
         ['second prompt', 0, 'waiting']
       ]);
 
-      // Second POST resolves first.
       secondPost.resolve(postResponse('job-second'));
       expect(await submitSecond).toBe(true);
 
-      // First POST resolves second.
       firstPost.resolve(postResponse('job-first'));
       expect(await submitFirst).toBe(true);
 
-      // Slot order stays in click order, not POST response order.
       expect(get(previewStore).slots.map((slot) => slot.jobId)).toEqual(['job-first', 'job-first', 'job-second']);
 
-      // Promote both queued streaming jobs to running -> each gets its own per-job SSE stream.
       emit(streams[0], 'job', job('job-second', { status: 'running', streaming: true }));
       emit(streams[0], 'job', job('job-first', { status: 'running', n: 2, streaming: true }));
       await vi.advanceTimersByTimeAsync(0);
@@ -460,7 +390,6 @@ describe('generation lifecycle characterization (previewStore + jobsStore)', () 
         '/api/generate/job-first/events'
       ]);
 
-      // job-second finishes first; only its stream closes and its slot becomes the selected image.
       emit(streams[1], 'job', job('job-second', {
         status: 'success',
         prompt: 'second prompt',
@@ -473,7 +402,6 @@ describe('generation lifecycle characterization (previewStore + jobsStore)', () 
       expect(get(previewStore).selectedSlot?.jobId).toBe('job-second');
       expect(get(previewStore).loading).toBe(true);
 
-      // job-first completes later; its images land in slots 0..1 without stealing selection.
       emit(streams[2], 'job', job('job-first', {
         status: 'success',
         n: 2,
@@ -490,8 +418,7 @@ describe('generation lifecycle characterization (previewStore + jobsStore)', () 
       expect(finalView.loading).toBe(false);
       expect(finalView.completedSlots.map((slot) => slot.image?.image_id)).toEqual(['img-1a', 'img-1b', 'img-2']);
       expect(finalView.selectedSlot?.image?.image_id).toBe('img-2');
-      // Both finished within 350ms, so the debounced gallery refresh coalesces.
-      expect(harness.galleryRefreshes).toEqual(['job-first']);
+      expect(harness.galleryRefreshes).toEqual([1]);
     });
   });
 
@@ -501,22 +428,19 @@ describe('generation lifecycle characterization (previewStore + jobsStore)', () 
       jobsStore.startJobsEvents();
       streams[0].onopen?.();
 
-      // One already-accepted streaming job + one in-flight POST.
       api.apiFetch.mockResolvedValueOnce(postResponse('job-active', { status: 'running' }));
-      await previewStore.generateImage(form('active', 1, { stream: true }), harness.callbacks);
+      await harness.session.submitGenerate(form('active', 1, { stream: true }));
       expect(streams).toHaveLength(2);
 
       const slowPost = deferred<GenerateJobResponse>();
       api.apiFetch.mockReturnValueOnce(slowPost.promise);
-      const pendingSubmit = previewStore.generateImage(form('slow'), harness.callbacks);
+      const pendingSubmit = harness.session.submitGenerate(form('slow'));
 
-      // Clear preview and release all tracked jobs before slowPost resolves.
       harness.clearAll();
       expect(streams[1].close).toHaveBeenCalledTimes(1);
       expect(get(previewStore).slots).toEqual([]);
       expect(get(previewStore).loading).toBe(false);
 
-      // Late POST resolves and late SSE arrives for the cleared job.
       slowPost.resolve(postResponse('job-late'));
       expect(await pendingSubmit).toBe(true);
       emit(streams[1], 'job', job('job-active', {
@@ -526,7 +450,6 @@ describe('generation lifecycle characterization (previewStore + jobsStore)', () 
       emit(streams[0], 'job', job('job-active', { status: 'success' }));
       await vi.advanceTimersByTimeAsync(500);
 
-      // Neither job-late nor job-active mutates the cleared group or opens a new stream.
       expect(streams).toHaveLength(2);
       expect(get(previewStore).slots).toEqual([]);
       expect(get(previewStore).loading).toBe(false);
@@ -534,9 +457,8 @@ describe('generation lifecycle characterization (previewStore + jobsStore)', () 
       expect(get(jobsStore).historyNeedsRefresh).toBe(false);
       expect(harness.galleryRefreshes).toEqual([]);
 
-      // A new submission after clear works independently without interference from job-late.
       api.apiFetch.mockResolvedValueOnce(postResponse('job-fresh'));
-      expect(await previewStore.generateImage(form('fresh'), harness.callbacks)).toBe(true);
+      expect(await harness.session.submitGenerate(form('fresh'))).toBe(true);
       expect(get(previewStore).slots.map((slot) => slot.jobId)).toEqual(['job-fresh']);
     });
   });

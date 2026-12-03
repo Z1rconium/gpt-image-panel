@@ -1,5 +1,3 @@
-//go:build testhooks
-
 package agent
 
 import (
@@ -20,16 +18,15 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/integrations/httpx"
 	agentschema "github.com/Z1rconium/gpt-image-panel/backend-go/internal/schemas/agent"
 	settingsstore "github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/settings"
 )
 
 const samplePNGB64 = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAADklEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
 
-func configureMockAgentSettings(t *testing.T, st *settingsstore.Store, upstreamURL string) {
+func configureMockAgentSettings(t *testing.T, st *settingsstore.Store) {
 	t.Helper()
-	t.Setenv("GO_TEST_REWRITE_EXAMPLE_HOSTS", "1")
-	t.Setenv("GO_TEST_UPSTREAM_ORIGIN", upstreamURL)
 
 	ctx := context.Background()
 	_ = st.SavePromptOptimizerSettings(ctx, settingsstore.PromptOptimizerSettings{
@@ -127,8 +124,8 @@ func TestAgentTurnExecutionToolBatchAndSSE(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	_, st, _, _, _, agSvc := seedAgentServiceEnv(t, 4)
-	configureMockAgentSettings(t, st, srv.URL)
+	_, st, _, _, _, agSvc := seedAgentServiceEnvWithPool(t, 4, httpx.WithTestOrigins(srv.URL, srv.URL))
+	configureMockAgentSettings(t, st)
 
 	// Start the imagejobs dispatcher so generate_image_batch executes end-to-end
 	dispCtx, dispCancel := context.WithCancel(context.Background())
@@ -243,8 +240,8 @@ func TestAgentTurnEditFlowAndJPEGAndEmptyPromptValidation(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		_, st, _, _, _, agSvc := seedAgentServiceEnv(t, 4)
-		configureMockAgentSettings(t, st, srv.URL)
+		_, st, _, _, _, agSvc := seedAgentServiceEnvWithPool(t, 4, httpx.WithTestOrigins(srv.URL, srv.URL))
+		configureMockAgentSettings(t, st)
 		dispCtx, dispCancel := context.WithCancel(context.Background())
 		defer dispCancel()
 		go func() { _ = agSvc.imageJobs.RunImageUnitDispatcher(dispCtx, "test-edit-worker") }()
@@ -322,8 +319,8 @@ func TestAgentTurnEditFlowAndJPEGAndEmptyPromptValidation(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		_, st, _, _, ij, agSvc := seedAgentServiceEnv(t, 4)
-		configureMockAgentSettings(t, st, srv.URL)
+		_, st, _, _, ij, agSvc := seedAgentServiceEnvWithPool(t, 4, httpx.WithTestOrigins(srv.URL, srv.URL))
+		configureMockAgentSettings(t, st)
 		dispCtx, dispCancel := context.WithCancel(context.Background())
 		defer dispCancel()
 		go func() { _ = agSvc.imageJobs.RunImageUnitDispatcher(dispCtx, "test-jpeg-worker") }()
@@ -400,8 +397,8 @@ func TestAgentTurnEditFlowAndJPEGAndEmptyPromptValidation(t *testing.T) {
 		}))
 		defer srv.Close()
 
-		_, st, _, _, _, agSvc := seedAgentServiceEnv(t, 4)
-		configureMockAgentSettings(t, st, srv.URL)
+		_, st, _, _, _, agSvc := seedAgentServiceEnvWithPool(t, 4, httpx.WithTestOrigins(srv.URL, srv.URL))
+		configureMockAgentSettings(t, st)
 		dispCtx, dispCancel := context.WithCancel(context.Background())
 		defer dispCancel()
 		go func() { _ = agSvc.imageJobs.RunImageUnitDispatcher(dispCtx, "test-invalid-worker") }()

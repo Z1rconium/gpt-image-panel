@@ -1,15 +1,11 @@
 import { get, writable } from 'svelte/store';
-import { EDITS_ENDPOINT, editFromGalleryUrl, postEditJob, postGenerateJob } from '$lib/api/jobs';
 import { t } from '$lib/i18n';
 import {
   MAX_EDIT_SOURCE_IMAGES,
   editSourceCount,
   editSourceStore,
-  galleryPrimarySource,
-  galleryReferenceSources,
   primaryEditSource,
   submitBlocker,
-  uploadSources,
   type EditSourceState,
   type EditSourceSubmitBlocker
 } from '$lib/stores/editSource';
@@ -53,19 +49,18 @@ export type SubmitOptions = {
   apiPresetId?: string | null;
 };
 
-/** Trackers released when an edit starts its own group. */
-export type PreviewCallbacks = {
-  trackJob: (jobId: string, meta?: { streaming?: boolean; status?: string }) => void;
-  /** Release every tracked job (clear, cleanup, explicit group replacement). */
-  releaseJobs?: () => void;
-  /**
-   * Release one tracked job. An edit starts its own group but must not stop a
-   * generation that is still running, so it releases only the jobs it replaces.
-   */
-  releaseJob?: (jobId: string) => void;
-  loadJobs?: () => Promise<void>;
-  postGenerate?: (body: GenerateRequestBody) => Promise<GenerateJobResponse>;
-  postEdit?: (endpoint: string, formData: FormData) => Promise<GenerateJobResponse>;
+export type StartedGenerateSubmission = {
+  submissionId: string;
+  epoch: number;
+  body: GenerateRequestBody;
+  replacedGroup: boolean;
+};
+
+export type StartedEditSubmission = {
+  submissionId: string;
+  epoch: number;
+  body: GenerateRequestBody;
+  replacedJobIds: string[];
 };
 
 function submissionErrorMessage(key: SubmissionErrorKey): string {
@@ -130,7 +125,7 @@ function queuedJob(response: GenerateJobResponse, body: GenerateRequestBody): Ge
   };
 }
 
-function createPreviewStore() {
+export function createPreviewStore() {
   const { subscribe, set } = writable<PreviewState>({ ...derivePreviewView(createPreviewGroup(''), ''), groupId: '' });
   let group: PreviewGroup = createPreviewGroup('');
   let groupError = '';
@@ -214,53 +209,38 @@ function createPreviewStore() {
     publish();
   }
 
-  function attachJob(submissionId: string, response: GenerateJobResponse, body: GenerateRequestBody) {
-    group = attachSubmissionJob(group, submissionId, response.job_id, queuedJob(response, body));
-    publish();
-  }
-
-  async function submitAndTrack(
+  function completeSubmission(
     submissionId: string,
     epoch: number,
-    body: GenerateRequestBody,
-    callbacks: PreviewCallbacks,
-    send: () => Promise<GenerateJobResponse>
-  ): Promise<boolean> {
-    try {
-      const response = await send();
-      // A late response still describes a real backend job, but it belongs to
-      // a preview group the user already left: never attach it to the new one.
-      if (epoch !== groupEpoch) return true;
-      attachJob(submissionId, response, body);
-      callbacks.trackJob(response.job_id, {
-        streaming: Boolean(body.stream),
-        status: response.status || 'queued'
-      });
-      if (callbacks.loadJobs) await callbacks.loadJobs();
-      return true;
-    } catch (error) {
-      if (epoch !== groupEpoch) return false;
-      const message = error instanceof Error ? error.message : get(t).messages.requestFailed;
-      group = failSubmission(group, submissionId, message);
-      publish();
-      return false;
-    }
+    response: GenerateJobResponse,
+    body: GenerateRequestBody
+  ): boolean {
+    if (epoch !== groupEpoch) return false;
+    group = attachSubmissionJob(group, submissionId, response.job_id, queuedJob(response, body));
+    publish();
+    return true;
   }
 
-  async function generateImage(
+  function failSubmissionById(submissionId: string, epoch: number, message: string): boolean {
+    if (epoch !== groupEpoch) return false;
+    group = failSubmission(group, submissionId, message);
+    publish();
+    return true;
+  }
+
+  function beginGenerateSubmission(
     form: PromptFormState,
-    callbacks: PreviewCallbacks,
     options: SubmitOptions = {}
-  ): Promise<boolean> {
+  ): StartedGenerateSubmission | null {
     const body = buildRequestBody(form);
     const error = submissionError(body);
     if (error) {
       setError(error);
-      return false;
+      return null;
     }
     if (countActiveSubmissions(group) >= MAX_CONCURRENT_SUBMISSIONS) {
       setError(get(t).messages.tooManyActiveSubmissions(MAX_CONCURRENT_SUBMISSIONS));
-      return false;
+      return null;
     }
     if (options.apiPresetId) body.api_preset_id = options.apiPresetId;
     lastRequest = body;
@@ -270,8 +250,8 @@ function createPreviewStore() {
     // Generation appends to the current group, except when that group holds an
     // edit result: edits keep their own single-result preview (compare, mask,
     // paste-back), so the first generation after one starts a fresh group.
-    if (group.submissions.some((entry) => entry.operation === 'edit')) {
-      callbacks.releaseJobs?.();
+    const replacedGroup = group.submissions.some((entry) => entry.operation === 'edit');
+    if (replacedGroup) {
       nextGroup();
     }
     // Reserve the slots synchronously, before the POST: repeated clicks each
@@ -285,9 +265,12 @@ function createPreviewStore() {
     group = appendSubmission(group, submission);
     groupError = '';
     publish();
-    const epoch = groupEpoch;
-    const send = callbacks.postGenerate ?? postGenerateJob;
-    return submitAndTrack(submission.id, epoch, body, callbacks, () => send(body));
+    return {
+      submissionId: submission.id,
+      epoch: groupEpoch,
+      body,
+      replacedGroup
+    };
   }
 
   function editSourceBlockerMessage(blocker: EditSourceSubmitBlocker): string {
@@ -304,25 +287,23 @@ function createPreviewStore() {
     }
   }
 
-  async function editImage(
+  function beginEditSubmission(
     form: PromptFormState,
     editSource: EditSourceState,
-    callbacks: PreviewCallbacks,
     options: SubmitOptions = {}
-  ): Promise<boolean> {
+  ): StartedEditSubmission | null {
     const blocker = submitBlocker(editSource);
     if (blocker) {
       setError(editSourceBlockerMessage(blocker));
-      return false;
+      return null;
     }
-    const sourceCount = editSourceCount(editSource);
 
     const body = buildRequestBody(form);
     if (body.background === 'chroma_green' || body.background === 'chroma_magenta') body.background = 'auto';
     const error = submissionError(body, true, Boolean(editSource.mask));
     if (error) {
       setError(error);
-      return false;
+      return null;
     }
     if (options.apiPresetId) body.api_preset_id = options.apiPresetId;
     lastRequest = body;
@@ -330,56 +311,27 @@ function createPreviewStore() {
     lastApiPresetId = options.apiPresetId || null;
     lastPasteBack = form.pasteBack;
 
-    // Editing keeps its single-result interaction: it starts a fresh group.
-    // Only the jobs this group replaces are released; a generation submitted
-    // moments earlier keeps streaming (and stays in the running list).
-    if (callbacks.releaseJob) {
-      group.submissions.forEach((entry) => {
-        if (entry.jobId) callbacks.releaseJob?.(entry.jobId);
-      });
-    } else {
-      callbacks.releaseJobs?.();
-    }
+    // Editing keeps its single-result interaction: it starts a fresh group and
+    // releases only the jobs this group replaces so active generations keep streaming.
+    const replacedJobIds = group.submissions
+      .map((entry) => entry.jobId)
+      .filter((jobId): jobId is string => Boolean(jobId));
     nextGroup();
     const submission = createSubmission({
       id: nextSubmissionId(),
       operation: 'edit',
       prompt: body.prompt,
-      // The backend accepts n>1 for edits too, so reserve the requested units:
-      // hardcoding 1 drops every extra streamed frame and ends the loading
-      // state as soon as the first image lands.
       expectedUnits: body.n ?? 1,
       compareSource: comparisonSourceForEdit(editSource)
     });
     group = appendSubmission(group, submission);
     publish();
-    const epoch = groupEpoch;
-
-    const formData = new FormData();
-    Object.entries(body).forEach(([key, value]) => {
-      if (key === 'api_path') return;
-      if (value !== null && value !== undefined && value !== '') {
-        formData.append(key, String(value));
-      }
-    });
-
-    const galleryPrimary = galleryPrimarySource(editSource);
-    const endpoint = galleryPrimary ? editFromGalleryUrl(galleryPrimary.imageId) : EDITS_ENDPOINT;
-    const uploadFieldName = sourceCount > 1 ? 'image[]' : 'image';
-    uploadSources(editSource).forEach((source) => {
-      formData.append(uploadFieldName, source.file, source.file.name);
-    });
-    galleryReferenceSources(editSource).forEach((ref) => {
-      formData.append('reference_image_id', ref.imageId);
-    });
-    if (editSource.markup) formData.append('markup', editSource.markup.blob, 'markup.png');
-    if (editSource.mask) {
-      formData.append('mask', editSource.mask.blob, 'mask.png');
-      formData.append('paste_back', String(form.pasteBack));
-    }
-
-    const send = callbacks.postEdit ?? postEditJob;
-    return submitAndTrack(submission.id, epoch, body, callbacks, () => send(endpoint, formData));
+    return {
+      submissionId: submission.id,
+      epoch: groupEpoch,
+      body,
+      replacedJobIds
+    };
   }
 
   function regenerate(
@@ -427,8 +379,10 @@ function createPreviewStore() {
     applyJob,
     applyPreviewEvent,
     failJobTracking,
-    generateImage,
-    editImage,
+    beginGenerateSubmission,
+    beginEditSubmission,
+    completeSubmission,
+    failSubmissionById,
     regenerate,
     cleanup
   };

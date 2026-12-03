@@ -107,7 +107,7 @@ func TestFilesGallerySnippetsMetricsAndAccessHandlers(t *testing.T) {
 	coordStore := coordination.NewStore(d)
 	galStore := gallerystore.NewStore(d)
 	snipStore := snippetsstore.NewStore(d)
-	rmSvc := runtimemetrics.New(cfgStore, cfgStore.Load(), d, coordStore, metrics, slog.Default())
+	rmSvc := runtimemetrics.New(cfgStore, db.NewOverallConfigReloader(d, cfgStore.Load(), cfgStore), d, coordStore, metrics, slog.Default())
 	_ = rmSvc.RefreshOnce(ctx)
 
 	accessH := NewAccessHandler(cfgStore, accesssvc.NewService(cfgStore, coordStore, nil))

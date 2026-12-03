@@ -1,5 +1,4 @@
-import type { GalleryFilters } from '$lib/stores/gallery';
-import { readGalleryUrlState, writeGalleryUrlState } from '$lib/stores/galleryUrlState';
+import { readGalleryUrlState, writeGalleryUrlState, type GalleryFilters } from '$lib/features/gallery/query';
 import type { WorkspaceMode } from '$lib/stores/workspaceMode';
 
 export type JobsTab = 'running' | 'history';

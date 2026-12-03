@@ -438,6 +438,201 @@ func (r *GenerateRequest) NormalizeModelOptions(apiPath string) error {
 	return nil
 }
 
+// NormalizeGenerateRequest validates and applies defaults to a typed GenerateRequest without map round-trips.
+func NormalizeGenerateRequest(req *GenerateRequest, apiPath string) (*GenerateRequest, error) {
+	if req == nil {
+		return nil, fmt.Errorf("generate request is required")
+	}
+	out := req.Clone()
+	if out.FieldsSet == nil {
+		out.FieldsSet = make(map[string]bool)
+		if strings.TrimSpace(out.Prompt) != "" {
+			out.FieldsSet["prompt"] = true
+		}
+		if strings.TrimSpace(out.Size) != "" {
+			out.FieldsSet["size"] = true
+		}
+		if strings.TrimSpace(out.Model) != "" {
+			out.FieldsSet["model"] = true
+		}
+		if out.N != 0 {
+			out.FieldsSet["n"] = true
+		}
+		if strings.TrimSpace(out.Quality) != "" {
+			out.FieldsSet["quality"] = true
+		}
+		if strings.TrimSpace(out.OutputFormat) != "" {
+			out.FieldsSet["output_format"] = true
+		}
+		if out.Complexity != nil {
+			out.FieldsSet["complexity"] = true
+		}
+		if out.FrameCount != nil {
+			out.FieldsSet["frame_count"] = true
+		}
+		if out.FrameDurationMs != nil {
+			out.FieldsSet["frame_duration_ms"] = true
+		}
+		if out.OutputCompression != nil {
+			out.FieldsSet["output_compression"] = true
+		}
+		if strings.TrimSpace(out.Background) != "" {
+			out.FieldsSet["background"] = true
+		}
+		if out.ResponseFormat != nil {
+			out.FieldsSet["response_format"] = true
+		}
+		if out.WebhookURL != nil {
+			out.FieldsSet["webhook_url"] = true
+		}
+		if out.APIPath != nil {
+			out.FieldsSet["api_path"] = true
+		}
+		if out.APIPresetID != nil {
+			out.FieldsSet["api_preset_id"] = true
+		}
+		if out.Stream {
+			out.FieldsSet["stream"] = true
+		}
+		if out.PartialImages != 0 {
+			out.FieldsSet["partial_images"] = true
+		}
+		if out.SafetyIdentifier != nil {
+			out.FieldsSet["safety_identifier"] = true
+		}
+	}
+
+	errs := &validate.ValidationErrors{}
+	if !validate.CheckStringBounds(out.Prompt, 1, imagemodels.MaxPromptChars, nil, []string{"prompt"}, errs) {
+		// bound error recorded
+	} else if strings.TrimSpace(out.Prompt) == "" {
+		errs.Add("prompt must not be empty", "prompt")
+	}
+
+	if out.Size == "" {
+		out.Size = "auto"
+	} else {
+		validate.CheckStringBounds(out.Size, 0, 40, nil, []string{"size"}, errs)
+	}
+	if out.Model == "" {
+		out.Model = apipaths.DefaultImageModel
+	} else {
+		validate.CheckStringBounds(out.Model, 0, 200, nil, []string{"model"}, errs)
+	}
+	if out.N == 0 {
+		out.N = 1
+	} else {
+		validate.CheckIntBounds(int64(out.N), 1, 10, true, true, []string{"n"}, errs)
+	}
+	if out.Quality == "" {
+		out.Quality = "auto"
+	} else {
+		validate.CheckLiteral(out.Quality, AllowedQualities, []string{"quality"}, errs)
+	}
+	if out.OutputFormat == "" {
+		out.OutputFormat = "png"
+	} else {
+		validate.CheckLiteral(out.OutputFormat, AllowedOutputFormats, []string{"output_format"}, errs)
+	}
+	if out.Complexity != nil {
+		validate.CheckLiteral(*out.Complexity, AllowedComplexities, []string{"complexity"}, errs)
+	}
+	if out.FrameCount != nil {
+		validate.CheckIntBounds(int64(*out.FrameCount), 2, 64, true, true, []string{"frame_count"}, errs)
+	}
+	if out.FrameDurationMs != nil {
+		validate.CheckIntBounds(int64(*out.FrameDurationMs), 20, 2000, true, true, []string{"frame_duration_ms"}, errs)
+	}
+	if out.OutputCompression != nil {
+		validate.CheckIntBounds(int64(*out.OutputCompression), 0, 100, true, true, []string{"output_compression"}, errs)
+	}
+	if out.Background == "" {
+		out.Background = "auto"
+	} else {
+		validate.CheckLiteral(out.Background, AllowedBackgrounds, []string{"background"}, errs)
+	}
+	if out.ResponseFormat != nil {
+		validate.CheckLiteral(*out.ResponseFormat, AllowedResponseFmts, []string{"response_format"}, errs)
+	}
+	if out.WebhookURL != nil {
+		if validate.CheckStringBounds(*out.WebhookURL, 0, 2048, nil, []string{"webhook_url"}, errs) {
+			norm, err := validators.NormalizeWebhookURL(*out.WebhookURL)
+			if err != nil {
+				errs.Add(err.Error(), "webhook_url")
+			} else if norm != "" {
+				out.WebhookURL = &norm
+			} else {
+				out.WebhookURL = nil
+			}
+		}
+	}
+	if out.APIPath != nil {
+		validate.CheckLiteral(*out.APIPath, AllowedAPIPaths, []string{"api_path"}, errs)
+	}
+	if out.APIPresetID != nil {
+		validate.CheckStringBounds(*out.APIPresetID, 0, 128, nil, []string{"api_preset_id"}, errs)
+	}
+	if out.PartialImages == 0 {
+		out.PartialImages = 2
+	} else {
+		validate.CheckIntBounds(int64(out.PartialImages), 1, 3, true, true, []string{"partial_images"}, errs)
+	}
+	if out.SafetyIdentifier != nil {
+		if validate.CheckStringBounds(*out.SafetyIdentifier, 0, 128, nil, []string{"safety_identifier"}, errs) {
+			trimmed := strings.TrimSpace(*out.SafetyIdentifier)
+			if trimmed != "" {
+				out.SafetyIdentifier = &trimmed
+			} else {
+				out.SafetyIdentifier = nil
+			}
+		}
+	}
+
+	if !errs.HasErrors() {
+		if err := out.validateOutputOptions(); err != nil {
+			errs.Add(err.Error())
+		} else if strings.TrimSpace(apiPath) != "" {
+			if err := out.NormalizeModelOptions(apiPath); err != nil {
+				errs.Add(err.Error())
+			}
+		}
+	}
+	if errs.HasErrors() {
+		return nil, errs
+	}
+	return out, nil
+}
+
+// NormalizeEditRequest validates and applies defaults to a typed EditRequest without map round-trips.
+func NormalizeEditRequest(req *EditRequest, apiPath string) (*EditRequest, error) {
+	if req == nil {
+		return nil, fmt.Errorf("edit request is required")
+	}
+	base, err := NormalizeGenerateRequest(&req.GenerateRequest, "")
+	if err != nil {
+		return nil, err
+	}
+	var pb *bool
+	if req.PasteBack != nil {
+		v := *req.PasteBack
+		pb = &v
+	}
+	out := &EditRequest{GenerateRequest: *base, PasteBack: pb}
+	if err := out.ValidateEditBackground(); err != nil {
+		errs := &validate.ValidationErrors{}
+		errs.Add(err.Error())
+		return nil, errs
+	}
+	if strings.TrimSpace(apiPath) != "" {
+		if err := out.NormalizeModelOptions(apiPath); err != nil {
+			errs := &validate.ValidationErrors{}
+			errs.Add(err.Error())
+			return nil, errs
+		}
+	}
+	return out, nil
+}
+
 // GenerateJobResponse mirrors backend/app/schemas/generation.py:GenerateJobResponse.
 type GenerateJobResponse struct {
 	JobID     string  `json:"job_id"`

@@ -12,7 +12,7 @@ import { createTrackedJobsController, type TrackJobOptions } from './trackedJobs
 
 export type { JobsState } from './jobsState';
 
-function createJobsStore() {
+export function createJobsStore() {
   const { subscribe, update } = writable<JobsState>(initialJobsState);
   let state = initialJobsState;
   const trackedJobs = createTrackedJobsController();
@@ -138,8 +138,8 @@ function createJobsStore() {
     update((current) => ({ ...current, historyNeedsRefresh: true }));
   }
 
-  function shouldRefreshJobsAfterSubmit() {
-    return !jobsFeed.healthy;
+  async function refreshIfFeedUnhealthy() {
+    if (!jobsFeed.healthy) await loadJobs();
   }
 
   async function clearJobHistory() {
@@ -236,7 +236,7 @@ function createJobsStore() {
     refreshHistoryIfLoaded,
     setHistoryFailedOnly,
     markHistoryStale,
-    shouldRefreshJobsAfterSubmit,
+    refreshIfFeedUnhealthy,
     clearJobHistory,
     startJobsEvents,
     toggleSelection,

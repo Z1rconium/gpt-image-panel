@@ -95,3 +95,36 @@ func TestGenerateAndEditNormalization(t *testing.T) {
 		t.Fatalf("expected 2.6 complexity error, got %v", err)
 	}
 }
+
+func TestTypedNormalizeGenerateAndEditRequests(t *testing.T) {
+	gen, err := NormalizeGenerateRequest(&GenerateRequest{
+		Prompt:       "  mountain dawn  ",
+		Background:   "chroma_magenta",
+		OutputFormat: "jpeg",
+	}, "/v1/images/generations")
+	if err != nil {
+		t.Fatalf("NormalizeGenerateRequest: %v", err)
+	}
+	if gen.Size != "auto" || gen.Quality != "auto" || gen.OutputFormat != "png" || gen.N != 1 || gen.FieldsSet["model"] {
+		t.Fatalf("unexpected normalized generate request: %+v fs=%v", gen, gen.FieldsSet)
+	}
+
+	if _, err := NormalizeGenerateRequest(&GenerateRequest{Prompt: "   "}, ""); err == nil {
+		t.Fatal("expected error for whitespace prompt")
+	}
+
+	ed, err := NormalizeEditRequest(&EditRequest{
+		GenerateRequest: GenerateRequest{Prompt: "remove shadow", Quality: "high", OutputFormat: "webp"},
+	}, "/v1/images/edits")
+	if err != nil {
+		t.Fatalf("NormalizeEditRequest: %v", err)
+	}
+	if ed.OutputCompression == nil || *ed.OutputCompression != 100 || ed.Size != "auto" {
+		t.Fatalf("unexpected normalized edit request: %+v", ed)
+	}
+	if _, err := NormalizeEditRequest(&EditRequest{
+		GenerateRequest: GenerateRequest{Prompt: "bad", Background: "chroma_green"},
+	}, ""); err == nil {
+		t.Fatal("expected chroma error on edit request")
+	}
+}

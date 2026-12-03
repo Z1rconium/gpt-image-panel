@@ -14,6 +14,7 @@ import (
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/imaging"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/observability"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/utils"
+	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/integrations/httpx"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/schemas/generation"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/services/ssefeed"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/coordination"
@@ -39,6 +40,10 @@ type imageAdmissionGolden struct {
 }
 
 func newTestImageJobsService(t *testing.T, extraEnv map[string]string) (*Service, *db.DB, *config.Store, string) {
+	return newTestImageJobsServiceWithPool(t, extraEnv)
+}
+
+func newTestImageJobsServiceWithPool(t *testing.T, extraEnv map[string]string, poolOpts ...httpx.PoolOption) (*Service, *db.DB, *config.Store, string) {
 	t.Helper()
 	_ = imaging.InitVips()
 	dir := t.TempDir()
@@ -94,6 +99,11 @@ func newTestImageJobsService(t *testing.T, extraEnv map[string]string) (*Service
 	if err != nil {
 		t.Fatalf("config.Load: %v", err)
 	}
+	if raw, ok := extraEnv["IMAGE_JOB_UNIT_POLL_INTERVAL_SECONDS"]; ok && raw == "0.05" {
+		cfg.ImageJobUnitPollIntervalSeconds = 0.05
+	}
+	pool := httpx.NewClientPool(cfg, poolOpts...)
+	t.Cleanup(pool.Close)
 	cfgStore := config.NewStore(cfg)
 	metrics := observability.NewMetricsStore(256)
 	database, err := db.Open(cfgStore, metrics, nil)
@@ -111,13 +121,14 @@ func newTestImageJobsService(t *testing.T, extraEnv map[string]string) (*Service
 	}
 	store := ijstore.NewStore(database, metrics)
 	svc := NewService(Dependencies{
-		CfgStore: cfgStore,
-		DB:       database,
-		Store:    store,
-		Gallery:  gal,
-		Settings: setStore,
-		Coord:    coord,
-		Metrics:  metrics,
+		CfgStore:   cfgStore,
+		DB:         database,
+		Store:      store,
+		Gallery:    gal,
+		Settings:   setStore,
+		Coord:      coord,
+		ClientPool: pool,
+		Metrics:    metrics,
 	})
 	return svc, database, cfgStore, dir
 }

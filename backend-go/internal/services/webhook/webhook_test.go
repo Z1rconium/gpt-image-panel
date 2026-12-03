@@ -60,9 +60,6 @@ func TestWebhookPayloadSignatureAndValidation(t *testing.T) {
 }
 
 func TestWebhookDeliveryRetriesWithTestHooks(t *testing.T) {
-	if !httpx.TestHooksEnabled() {
-		return
-	}
 	var calls atomic.Int32
 	var gotSig string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -77,15 +74,12 @@ func TestWebhookDeliveryRetriesWithTestHooks(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	t.Setenv("GO_TEST_REWRITE_EXAMPLE_HOSTS", "1")
-	t.Setenv("GO_TEST_WEBHOOK_ORIGIN", srv.URL)
-
 	cfg := &config.Config{
 		WebhookSigningSecret:  strings.Repeat("a", 32),
 		WebhookTimeoutSeconds: 5,
 		WebhookMaxAttempts:    2,
 	}
-	pool := httpx.NewClientPool(cfg)
+	pool := httpx.NewClientPool(cfg, httpx.WithTestOrigins(srv.URL, srv.URL))
 	defer pool.Close()
 	svc := NewService(config.NewStore(cfg), pool, nil)
 	svc.Deliver(t.Context(), "https://hooks.example.com/wh", generation.GenerateJobStatus{

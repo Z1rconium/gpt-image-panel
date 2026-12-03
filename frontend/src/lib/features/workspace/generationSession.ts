@@ -1,8 +1,20 @@
-import { fetchGenerateJob, postEditJob, postGenerateJob } from '$lib/api/jobs';
+import { get } from 'svelte/store';
+import { EDITS_ENDPOINT, editFromGalleryUrl, fetchGenerateJob, postEditJob, postGenerateJob } from '$lib/api/jobs';
 import type { GenerateRequestBody } from '$lib/api/types/generation';
 import type { GenerateJobResponse, GenerateJobStatus, GeneratePreviewEvent } from '$lib/api/types/jobs';
-import type { EditSourceState } from '$lib/stores/editSource';
-import type { PreviewCallbacks, SubmitOptions } from '$lib/stores/preview';
+import { t } from '$lib/i18n';
+import {
+  editSourceCount,
+  galleryPrimarySource,
+  galleryReferenceSources,
+  uploadSources,
+  type EditSourceState
+} from '$lib/stores/editSource';
+import type {
+  StartedEditSubmission,
+  StartedGenerateSubmission,
+  SubmitOptions
+} from '$lib/stores/preview';
 import { isActiveJobStatus } from '$lib/utils/jobs';
 import type { PromptFormState } from '$lib/utils/promptFormTypes';
 
@@ -26,17 +38,19 @@ export type GenerationSessionPreview = {
   applyJob: (job: GenerateJobStatus) => void;
   applyPreviewEvent: (event: GeneratePreviewEvent) => void;
   failJobTracking: (jobId: string, message: string) => void;
-  generateImage: (
-    form: PromptFormState,
-    callbacks: PreviewCallbacks,
-    options?: SubmitOptions
-  ) => Promise<boolean>;
-  editImage: (
+  beginGenerateSubmission: (form: PromptFormState, options?: SubmitOptions) => StartedGenerateSubmission | null;
+  beginEditSubmission: (
     form: PromptFormState,
     editSource: EditSourceState,
-    callbacks: PreviewCallbacks,
     options?: SubmitOptions
-  ) => Promise<boolean>;
+  ) => StartedEditSubmission | null;
+  completeSubmission: (
+    submissionId: string,
+    epoch: number,
+    response: GenerateJobResponse,
+    body: GenerateRequestBody
+  ) => boolean;
+  failSubmissionById: (submissionId: string, epoch: number, message: string) => boolean;
   clearPreview: () => void;
 };
 
@@ -50,9 +64,8 @@ export type GenerationSessionJobs = {
   ) => void;
   untrackJob: (jobId: string) => void;
   closeActiveJobSource: () => void;
-  loadJobs: () => Promise<void>;
+  refreshIfFeedUnhealthy: () => Promise<void>;
   markHistoryStale: () => void;
-  shouldRefreshJobsAfterSubmit: () => boolean;
 };
 
 export type CreateGenerationSessionOptions = {
@@ -118,7 +131,7 @@ export function createGenerationSession({
     preview.applyJob(job);
     if (!isActiveJobStatus(job.status)) {
       if (!recordTerminalJob(job.job_id)) return;
-      if (jobs.shouldRefreshJobsAfterSubmit()) void jobs.loadJobs();
+      void jobs.refreshIfFeedUnhealthy();
       jobs.markHistoryStale();
       if (job.status === 'success' || job.status === 'partial_failure') {
         scheduleGalleryRefresh();
@@ -137,29 +150,78 @@ export function createGenerationSession({
     );
   }
 
-  const previewCallbacks: PreviewCallbacks = {
-    trackJob,
-    releaseJobs: () => jobs.closeActiveJobSource(),
-    releaseJob: (jobId: string) => jobs.untrackJob(jobId),
-    get loadJobs() {
-      return jobs.shouldRefreshJobsAfterSubmit() ? jobs.loadJobs : undefined;
-    },
-    postGenerate: (body) => resolvedTransport.postGenerate(body),
-    postEdit: (endpoint, formData) => resolvedTransport.postEdit(endpoint, formData)
-  };
-
-  function submitGenerate(form: PromptFormState, options?: SubmitOptions): Promise<boolean> {
-    if (disposed) return Promise.resolve(false);
-    return preview.generateImage(form, previewCallbacks, options);
+  async function submitAndTrack(
+    submissionId: string,
+    epoch: number,
+    body: GenerateRequestBody,
+    send: () => Promise<GenerateJobResponse>
+  ): Promise<boolean> {
+    try {
+      const response = await send();
+      if (disposed || !preview.completeSubmission(submissionId, epoch, response, body)) {
+        return true;
+      }
+      trackJob(response.job_id, {
+        streaming: Boolean(body.stream),
+        status: response.status || 'queued'
+      });
+      await jobs.refreshIfFeedUnhealthy();
+      return true;
+    } catch (error) {
+      if (disposed) return false;
+      const message = error instanceof Error ? error.message : get(t).messages.requestFailed;
+      preview.failSubmissionById(submissionId, epoch, message);
+      return false;
+    }
   }
 
-  function submitEdit(
+  async function submitGenerate(form: PromptFormState, options?: SubmitOptions): Promise<boolean> {
+    if (disposed) return false;
+    const started = preview.beginGenerateSubmission(form, options);
+    if (!started) return false;
+    if (started.replacedGroup) jobs.closeActiveJobSource();
+    return submitAndTrack(started.submissionId, started.epoch, started.body, () =>
+      resolvedTransport.postGenerate(started.body)
+    );
+  }
+
+  async function submitEdit(
     form: PromptFormState,
     editSource: EditSourceState,
     options?: SubmitOptions
   ): Promise<boolean> {
-    if (disposed) return Promise.resolve(false);
-    return preview.editImage(form, editSource, previewCallbacks, options);
+    if (disposed) return false;
+    const started = preview.beginEditSubmission(form, editSource, options);
+    if (!started) return false;
+    started.replacedJobIds.forEach((jobId) => jobs.untrackJob(jobId));
+
+    const formData = new FormData();
+    Object.entries(started.body).forEach(([key, value]) => {
+      if (key === 'api_path') return;
+      if (value !== null && value !== undefined && value !== '') {
+        formData.append(key, String(value));
+      }
+    });
+
+    const sourceCount = editSourceCount(editSource);
+    const galleryPrimary = galleryPrimarySource(editSource);
+    const endpoint = galleryPrimary ? editFromGalleryUrl(galleryPrimary.imageId) : EDITS_ENDPOINT;
+    const uploadFieldName = sourceCount > 1 ? 'image[]' : 'image';
+    uploadSources(editSource).forEach((source) => {
+      formData.append(uploadFieldName, source.file, source.file.name);
+    });
+    galleryReferenceSources(editSource).forEach((ref) => {
+      formData.append('reference_image_id', ref.imageId);
+    });
+    if (editSource.markup) formData.append('markup', editSource.markup.blob, 'markup.png');
+    if (editSource.mask) {
+      formData.append('mask', editSource.mask.blob, 'mask.png');
+      formData.append('paste_back', String(form.pasteBack));
+    }
+
+    return submitAndTrack(started.submissionId, started.epoch, started.body, () =>
+      resolvedTransport.postEdit(endpoint, formData)
+    );
   }
 
   function resumeJob(job: GenerateJobStatus) {

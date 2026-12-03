@@ -14,6 +14,7 @@ import {
   type EditMarkup,
   type EditSourceDiscardNotice
 } from '$lib/stores/editSource';
+import { createGenerationSession } from '$lib/features/workspace/generationSession';
 import { previewStore } from '$lib/stores/preview';
 import { initialPromptFormState } from '$lib/utils/promptFormTypes';
 
@@ -172,10 +173,22 @@ describe('edit-source session characterization (C3)', () => {
 
   it('validates edit-source submit blockers with exact localized messages', async () => {
     const messages = get(t);
-    const submitWithCurrent = () =>
-      previewStore.editImage({ ...initialPromptFormState, prompt: 'edit me' }, get(editSourceStore), {
-        trackJob: () => {}
+    const submitWithCurrent = () => {
+      const session = createGenerationSession({
+        preview: previewStore,
+        jobs: {
+          trackJob: () => {},
+          untrackJob: () => {},
+          closeActiveJobSource: () => {},
+          refreshIfFeedUnhealthy: async () => {},
+          markHistoryStale: () => {}
+        },
+        onGalleryRefresh: () => {},
+        onShowNewGalleryToast: () => {},
+        isGalleryFirstPage: () => true
       });
+      return session.submitEdit({ ...initialPromptFormState, prompt: 'edit me' }, get(editSourceStore));
+    };
 
     // Empty sources
     expect(await submitWithCurrent()).toBe(false);

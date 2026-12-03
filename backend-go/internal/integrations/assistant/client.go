@@ -2,14 +2,11 @@
 package assistant
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"net/http"
-	"os"
 	"regexp"
 	"strings"
 	"time"
@@ -20,6 +17,7 @@ import (
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/utils"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/validators"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/integrations/httpx"
+	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/integrations/llmclient"
 )
 
 var (
@@ -28,45 +26,10 @@ var (
 )
 
 // Error represents a non-timeout upstream or response-shape failure from the AI Assistant endpoint.
-type Error struct {
-	Status  int
-	Message string
-	Err     error
-}
-
-func (e *Error) Error() string {
-	if e == nil {
-		return ""
-	}
-	return e.Message
-}
-
-func (e *Error) Unwrap() error {
-	if e == nil {
-		return nil
-	}
-	return e.Err
-}
+type Error = llmclient.Error
 
 // TimeoutError represents an upstream timeout from the AI Assistant endpoint.
-type TimeoutError struct {
-	Message string
-	Err     error
-}
-
-func (e *TimeoutError) Error() string {
-	if e == nil {
-		return ""
-	}
-	return e.Message
-}
-
-func (e *TimeoutError) Unwrap() error {
-	if e == nil {
-		return nil
-	}
-	return e.Err
-}
+type TimeoutError = llmclient.TimeoutError
 
 // ImageInput describes an image data URL and optional prompt label sent to vision-capable models.
 type ImageInput struct {
@@ -102,6 +65,7 @@ type ProbeResult struct {
 type Client struct {
 	cfgStore *config.Store
 	pool     *httpx.ClientPool
+	llm      *llmclient.Client
 }
 
 // NewClient constructs an assistant Client.
@@ -112,6 +76,7 @@ func NewClient(cfgStore *config.Store, pool *httpx.ClientPool) *Client {
 	return &Client{
 		cfgStore: cfgStore,
 		pool:     pool,
+		llm:      llmclient.NewClient(cfgStore, pool),
 	}
 }
 
@@ -120,8 +85,8 @@ func NormalizeAPIPath(raw string) string {
 	return apipaths.NormalizeAssistantAPIPath(raw, apipaths.ChatCompletionsAPIPath)
 }
 
-// ValidateEndpoint normalizes and SSRF-validates the configured assistant endpoint.
-func ValidateEndpoint(ctx context.Context, apiURL, apiPath string) (string, error) {
+// ValidateEndpointWithPool normalizes and SSRF-validates the configured assistant endpoint via pool.
+func ValidateEndpointWithPool(ctx context.Context, pool *httpx.ClientPool, apiURL, apiPath string) (string, error) {
 	trimmed := strings.TrimSpace(apiURL)
 	if trimmed == "" {
 		return "", errors.New("AI Assistant endpoint URL is not configured")
@@ -132,12 +97,12 @@ func ValidateEndpoint(ctx context.Context, apiURL, apiPath string) (string, erro
 	}
 	normPath := NormalizeAPIPath(apiPath)
 	endpoint := apipaths.BuildUpstreamURL(normBase, normPath)
-	if _, err := httpx.PrepareOutgoingURL(endpoint, func(u string) error {
-		return validators.ValidateUpstreamURL(ctx, u, false, nil)
-	}); err != nil {
-		return "", err
-	}
-	return endpoint, nil
+	return pool.PrepareUpstreamURL(ctx, endpoint, false)
+}
+
+// ValidateEndpoint normalizes and SSRF-validates the configured assistant endpoint.
+func ValidateEndpoint(ctx context.Context, apiURL, apiPath string) (string, error) {
+	return ValidateEndpointWithPool(ctx, nil, apiURL, apiPath)
 }
 
 func buildSystemInstruction(sysPrompt string, schema map[string]any) string {
@@ -306,21 +271,6 @@ func isTruncatedResponse(decoded map[string]any) bool {
 	return false
 }
 
-func upstreamErrorMessage(raw []byte, statusCode int, secret string) string {
-	var decoded map[string]any
-	if json.Unmarshal(raw, &decoded) == nil {
-		if errObj, ok := decoded["error"].(map[string]any); ok {
-			if msg, ok := errObj["message"].(string); ok && strings.TrimSpace(msg) != "" {
-				return fmt.Sprintf("AI Assistant upstream returned HTTP %d: %s", statusCode, redaction.RedactSensitiveText(strings.TrimSpace(msg), secret))
-			}
-		}
-		if msg, ok := decoded["message"].(string); ok && strings.TrimSpace(msg) != "" {
-			return fmt.Sprintf("AI Assistant upstream returned HTTP %d: %s", statusCode, redaction.RedactSensitiveText(strings.TrimSpace(msg), secret))
-		}
-	}
-	return fmt.Sprintf("AI Assistant upstream returned HTTP %d", statusCode)
-}
-
 // RequestAssistantJSON posts a single non-streaming JSON-object request to the configured Assistant endpoint.
 func (c *Client) RequestAssistantJSON(ctx context.Context, params RequestParams) (map[string]any, string, int, error) {
 	cfg := (*config.Config)(nil)
@@ -340,13 +290,7 @@ func (c *Client) RequestAssistantJSON(ctx context.Context, params RequestParams)
 	}
 
 	normPath := NormalizeAPIPath(params.APIPath)
-	endpointURL, err := ValidateEndpoint(ctx, params.APIURL, normPath)
-	if err != nil {
-		return nil, "", 0, err
-	}
-	targetURL, err := httpx.PrepareOutgoingURL(endpointURL, func(u string) error {
-		return validators.ValidateUpstreamURL(ctx, u, false, nil)
-	})
+	targetURL, err := ValidateEndpointWithPool(ctx, c.pool, params.APIURL, normPath)
 	if err != nil {
 		return nil, "", 0, err
 	}
@@ -357,73 +301,20 @@ func (c *Client) RequestAssistantJSON(ctx context.Context, params RequestParams)
 		return nil, "", 0, err
 	}
 
-	if c.pool == nil {
+	if c.llm == nil {
 		return nil, "", 0, errors.New("assistant HTTP client pool is not configured")
 	}
-	httpClient, err := c.pool.Get(httpx.TimeoutUpstream, "", true)
+	decoded, durationMs, err := c.llm.PostJSON(ctx, llmclient.JSONRequestParams{
+		TargetURL:        targetURL,
+		APIKey:           params.APIKey,
+		Body:             bodyBytes,
+		TimeoutKind:      httpx.TimeoutUpstream,
+		TimeoutSeconds:   timeoutSec,
+		MaxResponseBytes: maxRespBytes,
+		Label:            "AI Assistant",
+	})
 	if err != nil {
 		return nil, "", 0, err
-	}
-
-	reqCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
-	defer cancel()
-
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, targetURL, bytes.NewReader(bodyBytes))
-	if err != nil {
-		return nil, "", 0, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if params.APIKey != "" {
-		req.Header.Set("Authorization", "Bearer "+params.APIKey)
-	}
-
-	started := time.Now()
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		if reqCtx.Err() == context.DeadlineExceeded || os.IsTimeout(err) {
-			return nil, "", 0, &TimeoutError{Message: "AI Assistant request timed out", Err: err}
-		}
-		return nil, "", 0, &Error{
-			Status:  http.StatusBadGateway,
-			Message: "AI Assistant connection error: " + redaction.RedactSensitiveText(err.Error(), params.APIKey),
-			Err:     err,
-		}
-	}
-	defer resp.Body.Close()
-	durationMs := int(time.Since(started).Milliseconds())
-
-	rawResp, rerr := io.ReadAll(io.LimitReader(resp.Body, maxRespBytes+1))
-	if rerr != nil {
-		if reqCtx.Err() == context.DeadlineExceeded || os.IsTimeout(rerr) {
-			return nil, "", 0, &TimeoutError{Message: "AI Assistant request timed out", Err: rerr}
-		}
-		return nil, "", 0, &Error{
-			Status:  http.StatusBadGateway,
-			Message: "AI Assistant connection error: " + redaction.RedactSensitiveText(rerr.Error(), params.APIKey),
-			Err:     rerr,
-		}
-	}
-	if int64(len(rawResp)) > maxRespBytes {
-		return nil, "", 0, &Error{
-			Status:  http.StatusBadGateway,
-			Message: fmt.Sprintf("AI Assistant response exceeded %d bytes", maxRespBytes),
-		}
-	}
-
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, "", 0, &Error{
-			Status:  resp.StatusCode,
-			Message: upstreamErrorMessage(rawResp, resp.StatusCode, params.APIKey),
-		}
-	}
-
-	var decoded map[string]any
-	if err := json.Unmarshal(rawResp, &decoded); err != nil {
-		return nil, "", 0, &Error{
-			Status:  http.StatusBadGateway,
-			Message: "AI Assistant returned non-JSON response",
-			Err:     err,
-		}
 	}
 
 	if isTruncatedResponse(decoded) {

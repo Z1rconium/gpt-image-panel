@@ -209,8 +209,8 @@ func (s *Service) UpdateOverallConfig(ctx context.Context, req *settingsschema.O
 	if err != nil {
 		return settingsschema.OverallConfigResponse{}, err
 	}
-	if s.reloadOverallConfig != nil {
-		if err := s.reloadOverallConfig(ctx, false); err != nil {
+	if s.reloader != nil {
+		if err := s.reloader.Reload(ctx, false); err != nil {
 			return settingsschema.OverallConfigResponse{}, err
 		}
 	}

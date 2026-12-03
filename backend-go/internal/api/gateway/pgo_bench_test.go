@@ -17,6 +17,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/app"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/config"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/imaging"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/observability"
@@ -132,7 +133,12 @@ func BenchmarkPGOWorkload(b *testing.B) {
 		tokens[i] = tok
 	}
 
-	gw := New(cfgStore, nil, nil, WithDB(database), WithMetrics(metrics))
+	container, cerr := app.New(ctx, cfgStore, nil, app.WithDB(database), app.WithMetrics(metrics))
+	if cerr != nil {
+		b.Fatalf("app.New: %v", cerr)
+	}
+	defer container.Shutdown(ctx)
+	gw := New(container)
 	handler := gw.Handler()
 
 	primaryPNG := makeBenchPNG(96, 96, color.NRGBA{R: 120, G: 140, B: 180, A: 255})

@@ -61,9 +61,10 @@ function createFakeJobsHarness(options: { feedHealthy?: boolean } = {}) {
     }),
     untrackJob,
     closeActiveJobSource,
-    loadJobs,
-    markHistoryStale,
-    shouldRefreshJobsAfterSubmit: () => !feedHealthy
+    refreshIfFeedUnhealthy: async () => {
+      if (!feedHealthy) await loadJobs();
+    },
+    markHistoryStale
   };
 
   return {

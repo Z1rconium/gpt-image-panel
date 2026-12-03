@@ -1,6 +1,7 @@
 import { get } from 'svelte/store';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { apiFetch } from '$lib/api/client';
+import { createGenerationSession } from '$lib/features/workspace/generationSession';
 import { previewStore } from '$lib/stores/preview';
 import {
   MAX_CONCURRENT_SUBMISSIONS,
@@ -9,8 +10,8 @@ import {
   createSubmission,
   sameJobSnapshot
 } from '$lib/stores/previewGroup';
-import { editSourceStore } from '$lib/stores/editSource';
-import { initialPromptFormState } from '$lib/utils/promptFormTypes';
+import { editSourceStore, type EditSourceState } from '$lib/stores/editSource';
+import { initialPromptFormState, type PromptFormState } from '$lib/utils/promptFormTypes';
 import type { GenerateJobStatus } from '$lib/api/types/jobs';
 
 vi.mock('$lib/api/client', async (importOriginal) => ({
@@ -21,6 +22,38 @@ vi.mock('$lib/api/client', async (importOriginal) => ({
 const apiFetchMock = vi.mocked(apiFetch);
 
 const form = (prompt: string, quantity = 1) => ({ ...initialPromptFormState, prompt, quantity });
+
+type TrackCallbacks = {
+  trackJob?: (jobId: string, meta?: { streaming?: boolean; status?: string }) => void;
+};
+
+function makePreviewSession(cb?: TrackCallbacks) {
+  return createGenerationSession({
+    preview: previewStore,
+    jobs: {
+      trackJob: (jobId, _onJob, _onErr, _onPreview, meta) => cb?.trackJob?.(jobId, meta),
+      untrackJob: () => {},
+      closeActiveJobSource: () => {},
+      refreshIfFeedUnhealthy: async () => {},
+      markHistoryStale: () => {}
+    },
+    onGalleryRefresh: () => {},
+    onShowNewGalleryToast: () => {},
+    isGalleryFirstPage: () => true
+  });
+}
+
+function submitPreviewGenerate(f: PromptFormState, cb?: TrackCallbacks) {
+  return makePreviewSession(cb).submitGenerate(f);
+}
+
+function submitPreviewEdit(
+  f: PromptFormState,
+  editSource: EditSourceState,
+  cb?: TrackCallbacks
+) {
+  return makePreviewSession(cb).submitEdit(f, editSource);
+}
 
 function deferred<T>() {
   let resolve!: (value: T) => void;
@@ -46,7 +79,7 @@ beforeEach(() => {
 describe('continuous generation submissions', () => {
   it.each(['running', 'success'] as const)('ignores a late %s snapshot and frames after tracking fails', async (status) => {
     apiFetchMock.mockResolvedValueOnce(response('job-a') as never);
-    await previewStore.generateImage(form('first', 2), { trackJob: () => {} });
+    await submitPreviewGenerate(form('first', 2), { trackJob: () => {} });
     const running = job('job-a', {
       n: 2,
       images: [{ image_id: 'a-1', image_url: '/api/image/a-1.png', filename: 'a-1.png', unit_index: 0 }]
@@ -78,13 +111,13 @@ describe('continuous generation submissions', () => {
 
   it('marks an unselected partially failed job as a warning and keeps its result reachable', async () => {
     apiFetchMock.mockResolvedValueOnce(response('job-ok') as never);
-    await previewStore.generateImage(form('ok'), { trackJob: () => {} });
+    await submitPreviewGenerate(form('ok'), { trackJob: () => {} });
     previewStore.applyJob(job('job-ok', {
       status: 'success',
       images: [{ image_id: 'ok', image_url: '/api/image/ok.png', filename: 'ok.png', unit_index: 0 }]
     }));
     apiFetchMock.mockResolvedValueOnce(response('job-partial') as never);
-    await previewStore.generateImage(form('partial', 2), { trackJob: () => {} });
+    await submitPreviewGenerate(form('partial', 2), { trackJob: () => {} });
     previewStore.applyJob(job('job-partial', {
       n: 2, status: 'partial_failure', error: 'one unit failed',
       images: [{ image_id: 'partial', image_url: '/api/image/partial.png', filename: 'partial.png', unit_index: 0 }]
@@ -112,9 +145,9 @@ describe('continuous generation submissions', () => {
       .mockReturnValueOnce(third.promise as never);
 
     const trackJob = vi.fn();
-    const firstSubmit = previewStore.generateImage(form('first', 2), { trackJob });
-    const secondSubmit = previewStore.generateImage(form('second', 2), { trackJob });
-    const thirdSubmit = previewStore.generateImage(form('third', 2), { trackJob });
+    const firstSubmit = submitPreviewGenerate(form('first', 2), { trackJob });
+    const secondSubmit = submitPreviewGenerate(form('second', 2), { trackJob });
+    const thirdSubmit = submitPreviewGenerate(form('third', 2), { trackJob });
 
     // Three independent POSTs, each with its own snapshot.
     expect(apiFetchMock).toHaveBeenCalledTimes(3);
@@ -137,7 +170,7 @@ describe('continuous generation submissions', () => {
 
   it('keeps an existing final image selected while a new submission is pending', async () => {
     apiFetchMock.mockResolvedValueOnce(response('job-a') as never);
-    await previewStore.generateImage(form('first'), { trackJob: () => {} });
+    await submitPreviewGenerate(form('first'), { trackJob: () => {} });
     previewStore.applyJob(job('job-a', {
       status: 'success',
       images: [{ image_id: 'a-1', image_url: '/api/image/a-1.png', filename: 'a-1.png', unit_index: 0 }]
@@ -146,7 +179,7 @@ describe('continuous generation submissions', () => {
     expect(selectedBefore).toBeTruthy();
 
     apiFetchMock.mockReturnValueOnce(new Promise(() => {}) as never);
-    void previewStore.generateImage(form('second'), { trackJob: () => {} });
+    void submitPreviewGenerate(form('second'), { trackJob: () => {} });
 
     const view = get(previewStore);
     expect(view.hasFinalImage).toBe(true);
@@ -159,11 +192,11 @@ describe('continuous generation submissions', () => {
 
   it('isolates a failed submission from another job that keeps streaming', async () => {
     apiFetchMock.mockResolvedValueOnce(response('job-a') as never);
-    await previewStore.generateImage(form('first', 2), { trackJob: () => {} });
+    await submitPreviewGenerate(form('first', 2), { trackJob: () => {} });
     previewStore.applyJob(job('job-a', { n: 2 }));
 
     apiFetchMock.mockRejectedValueOnce(new Error('rejected by upstream') as never);
-    const failed = await previewStore.generateImage(form('second'), { trackJob: () => {} });
+    const failed = await submitPreviewGenerate(form('second'), { trackJob: () => {} });
     expect(failed).toBe(false);
 
     previewStore.applyJob(job('job-a', {
@@ -184,7 +217,7 @@ describe('continuous generation submissions', () => {
     const slow = deferred<ReturnType<typeof response>>();
     apiFetchMock.mockReturnValueOnce(slow.promise as never);
     const trackJob = vi.fn();
-    const submit = previewStore.generateImage(form('stale'), { trackJob });
+    const submit = submitPreviewGenerate(form('stale'), { trackJob });
     previewStore.clearPreview();
     slow.resolve(response('job-late'));
     expect(await submit).toBe(true);
@@ -195,7 +228,7 @@ describe('continuous generation submissions', () => {
 
   it('turns terminal jobs into explicit slot states instead of spinning forever', async () => {
     apiFetchMock.mockResolvedValueOnce(response('job-a') as never);
-    await previewStore.generateImage(form('first', 3), { trackJob: () => {} });
+    await submitPreviewGenerate(form('first', 3), { trackJob: () => {} });
     previewStore.applyJob(job('job-a', {
       status: 'partial_failure',
       n: 3,
@@ -208,7 +241,7 @@ describe('continuous generation submissions', () => {
 
   it('stops a failed unit while the parent job is still running', async () => {
     apiFetchMock.mockResolvedValueOnce(response('job-a') as never);
-    await previewStore.generateImage(form('first', 3), { trackJob: () => {} });
+    await submitPreviewGenerate(form('first', 3), { trackJob: () => {} });
     // n=3: success, failure, still generating. The failed unit must not keep
     // spinning just because the parent job is running.
     previewStore.applyJob(job('job-a', {
@@ -235,7 +268,7 @@ describe('continuous generation submissions', () => {
 
   it('keeps results the backend produced beyond the reserved count reachable', async () => {
     apiFetchMock.mockResolvedValueOnce(response('job-a') as never);
-    await previewStore.generateImage(form('first', 1), { trackJob: () => {} });
+    await submitPreviewGenerate(form('first', 1), { trackJob: () => {} });
     previewStore.applyJob(job('job-a', {
       status: 'success',
       n: 1,
@@ -249,7 +282,7 @@ describe('continuous generation submissions', () => {
 
   it('keeps selection stable when a later image arrives', async () => {
     apiFetchMock.mockResolvedValueOnce(response('job-a') as never);
-    await previewStore.generateImage(form('first', 2), { trackJob: () => {} });
+    await submitPreviewGenerate(form('first', 2), { trackJob: () => {} });
     previewStore.applyJob(job('job-a', {
       n: 2,
       images: [{ image_id: 'a-1', image_url: '/api/image/a-1.png', filename: 'a-1.png', unit_index: 0 }]
@@ -269,7 +302,7 @@ describe('continuous generation submissions', () => {
 
   it('keeps each n=2 result in its own unit slot when the second unit finishes first', async () => {
     apiFetchMock.mockResolvedValueOnce(response('job-a') as never);
-    await previewStore.generateImage(form('pair', 2), { trackJob: () => {} });
+    await submitPreviewGenerate(form('pair', 2), { trackJob: () => {} });
 
     // Unit 1 completes first: it must occupy slot 2, not the first free slot.
     previewStore.applyJob(job('job-a', {
@@ -302,7 +335,7 @@ describe('continuous generation submissions', () => {
 
   it('identifies result slots by result_index, not response array position', async () => {
     apiFetchMock.mockResolvedValueOnce(response('job-a') as never);
-    await previewStore.generateImage(form('pair', 2), { trackJob: () => {} });
+    await submitPreviewGenerate(form('pair', 2), { trackJob: () => {} });
     previewStore.applyJob(job('job-a', {
       n: 2,
       status: 'success',
@@ -321,9 +354,9 @@ describe('continuous generation submissions', () => {
 
   it('keeps the first automatic selection when an earlier submission finishes later', async () => {
     apiFetchMock.mockResolvedValueOnce(response('job-a') as never);
-    await previewStore.generateImage(form('first'), { trackJob: () => {} });
+    await submitPreviewGenerate(form('first'), { trackJob: () => {} });
     apiFetchMock.mockResolvedValueOnce(response('job-b') as never);
-    await previewStore.generateImage(form('second'), { trackJob: () => {} });
+    await submitPreviewGenerate(form('second'), { trackJob: () => {} });
 
     // B finishes first and becomes the main image.
     previewStore.applyJob(job('job-b', {
@@ -347,7 +380,7 @@ describe('continuous generation submissions', () => {
 
   it('falls back to the first completed slot when the selected slot disappears', async () => {
     apiFetchMock.mockResolvedValueOnce(response('job-a') as never);
-    await previewStore.generateImage(form('first'), { trackJob: () => {} });
+    await submitPreviewGenerate(form('first'), { trackJob: () => {} });
     previewStore.applyJob(job('job-a', {
       status: 'success',
       images: [{ image_id: 'a-1', image_url: '/api/image/a-1.png', filename: 'a-1.png', unit_index: 0 }]
@@ -361,9 +394,9 @@ describe('continuous generation submissions', () => {
 
   it('reports metadata from the selected image\'s own job', async () => {
     apiFetchMock.mockResolvedValueOnce(response('job-a') as never);
-    await previewStore.generateImage(form('first'), { trackJob: () => {} });
+    await submitPreviewGenerate(form('first'), { trackJob: () => {} });
     apiFetchMock.mockResolvedValueOnce(response('job-b') as never);
-    await previewStore.generateImage(form('second'), { trackJob: () => {} });
+    await submitPreviewGenerate(form('second'), { trackJob: () => {} });
     previewStore.applyJob(job('job-a', {
       status: 'success',
       model: 'gpt-image-2',
@@ -379,13 +412,13 @@ describe('continuous generation submissions', () => {
 
   it('rejects an invalid form without touching the current group', async () => {
     apiFetchMock.mockResolvedValueOnce(response('job-a') as never);
-    await previewStore.generateImage(form('first'), { trackJob: () => {} });
+    await submitPreviewGenerate(form('first'), { trackJob: () => {} });
     previewStore.applyJob(job('job-a', {
       status: 'success',
       images: [{ image_id: 'a-1', image_url: '/api/image/a-1.png', filename: 'a-1.png', unit_index: 0 }]
     }));
     apiFetchMock.mockClear();
-    const ok = await previewStore.generateImage(form('   '), { trackJob: () => {} });
+    const ok = await submitPreviewGenerate(form('   '), { trackJob: () => {} });
     expect(ok).toBe(false);
     expect(apiFetchMock).not.toHaveBeenCalled();
     expect(get(previewStore).error).toBeTruthy();
@@ -395,7 +428,7 @@ describe('continuous generation submissions', () => {
   it('starts a fresh group when generating after an edit result', async () => {
     editSourceStore.addFiles([new File([new Uint8Array([1])], 'source.png', { type: 'image/png' })], () => {});
     apiFetchMock.mockResolvedValueOnce({ ...response('job-edit'), operation: 'edit' } as never);
-    await previewStore.editImage(
+    await submitPreviewEdit(
       form('edit prompt'),
       get(editSourceStore),
       { trackJob: () => {} }
@@ -408,7 +441,7 @@ describe('continuous generation submissions', () => {
     expect(get(previewStore).completedSlots).toHaveLength(1);
 
     apiFetchMock.mockResolvedValueOnce(response('job-gen') as never);
-    await previewStore.generateImage(form('generation prompt'), { trackJob: () => {} });
+    await submitPreviewGenerate(form('generation prompt'), { trackJob: () => {} });
     const view = get(previewStore);
     expect(view.slots).toHaveLength(1);
     expect(view.slots[0].jobId).toBe('job-gen');
@@ -417,7 +450,7 @@ describe('continuous generation submissions', () => {
 
   it('opens a history job as its own group', async () => {
     apiFetchMock.mockResolvedValueOnce(response('job-a') as never);
-    await previewStore.generateImage(form('first'), { trackJob: () => {} });
+    await submitPreviewGenerate(form('first'), { trackJob: () => {} });
     previewStore.openJob(job('job-history', {
       status: 'success',
       prompt: 'history prompt',
@@ -431,9 +464,9 @@ describe('continuous generation submissions', () => {
 
   it('surfaces backend job failures on sibling submissions when another submission is selected', async () => {
     apiFetchMock.mockResolvedValueOnce(response('job-ok') as never);
-    await previewStore.generateImage(form('ok prompt'), { trackJob: () => {} });
+    await submitPreviewGenerate(form('ok prompt'), { trackJob: () => {} });
     apiFetchMock.mockResolvedValueOnce(response('job-bad') as never);
-    await previewStore.generateImage(form('bad prompt'), { trackJob: () => {} });
+    await submitPreviewGenerate(form('bad prompt'), { trackJob: () => {} });
 
     previewStore.applyJob(job('job-ok', {
       status: 'success',
@@ -454,7 +487,7 @@ describe('continuous generation submissions', () => {
 
   it('does not duplicate a single failed backend job into submissionErrors', async () => {
     apiFetchMock.mockResolvedValueOnce(response('job-only-bad') as never);
-    await previewStore.generateImage(form('only bad'), { trackJob: () => {} });
+    await submitPreviewGenerate(form('only bad'), { trackJob: () => {} });
     previewStore.applyJob(job('job-only-bad', {
       status: 'error',
       error: 'single failure'
@@ -467,7 +500,7 @@ describe('continuous generation submissions', () => {
 
   it('preserves complexity, frame options and safetyIdentifier on regenerate()', async () => {
     apiFetchMock.mockResolvedValue(response('job-regen') as never);
-    const ok = await previewStore.generateImage(
+    const ok = await submitPreviewGenerate(
       {
         ...initialPromptFormState,
         model: 'gpt-image-2.6-flare',
@@ -520,7 +553,7 @@ describe('continuous generation submissions', () => {
       origin: 'painted'
     });
     apiFetchMock.mockResolvedValueOnce({ ...response('job-ref-edit'), operation: 'edit' } as never);
-    const ok = await previewStore.editImage(form('masked ref edit'), get(editSourceStore), { trackJob: () => {} });
+    const ok = await submitPreviewEdit(form('masked ref edit'), get(editSourceStore), { trackJob: () => {} });
     expect(ok).toBe(true);
     expect(get(previewStore).compareSource).toEqual({
       kind: 'gallery',
@@ -532,7 +565,7 @@ describe('continuous generation submissions', () => {
 
   it('uses static thumb_url for GIF slots and reuses cached slots across unrelated updates', async () => {
     apiFetchMock.mockResolvedValueOnce(response('job-gif-1') as never);
-    await previewStore.generateImage(form('gif anim'), { trackJob: () => {} });
+    await submitPreviewGenerate(form('gif anim'), { trackJob: () => {} });
     const firstJob = job('job-gif-1', {
       status: 'success',
       images: [{ image_id: 'g1', image_url: '/api/image/g1.gif', filename: 'g1.gif', unit_index: 0 }]
@@ -549,7 +582,7 @@ describe('continuous generation submissions', () => {
 
     // Second submission appends without rebuilding the unchanged first submission's slot object.
     apiFetchMock.mockResolvedValueOnce(response('job-gif-2') as never);
-    await previewStore.generateImage(form('second'), { trackJob: () => {} });
+    await submitPreviewGenerate(form('second'), { trackJob: () => {} });
     expect(get(previewStore).slots[0]).toBe(firstSlots[0]);
   });
 
@@ -557,10 +590,10 @@ describe('continuous generation submissions', () => {
     const trackJob = vi.fn();
     for (let i = 0; i < MAX_CONCURRENT_SUBMISSIONS; i += 1) {
       apiFetchMock.mockResolvedValueOnce(response(`job-cap-${i}`) as never);
-      expect(await previewStore.generateImage(form(`prompt-${i}`), { trackJob })).toBe(true);
+      expect(await submitPreviewGenerate(form(`prompt-${i}`), { trackJob })).toBe(true);
     }
     expect(get(previewStore).activeSubmissionCount).toBe(MAX_CONCURRENT_SUBMISSIONS);
-    expect(await previewStore.generateImage(form('overflow'), { trackJob })).toBe(false);
+    expect(await submitPreviewGenerate(form('overflow'), { trackJob })).toBe(false);
     expect(get(previewStore).error).not.toBe('');
   });
 

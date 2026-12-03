@@ -1,7 +1,7 @@
 import { get } from 'svelte/store';
 import type { AssistantGalleryBatchJobStatus } from '$lib/api/types/assistant';
 import { t } from '$lib/i18n';
-import { waitForGalleryJob } from '$lib/stores/galleryJobEvents';
+import { waitForGalleryJob } from '$lib/api/galleryJobs';
 
 export async function waitForGalleryAnalysis(
   initialJob: AssistantGalleryBatchJobStatus,

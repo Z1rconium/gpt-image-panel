@@ -83,16 +83,10 @@ func setupSettingsTestService(t *testing.T, extraEnv map[string]string) (*Servic
 		t.Fatal(err)
 	}
 	st := settingsstore.NewStore(database, cfgStore)
+	reloader := db.NewOverallConfigReloader(database, cfg, cfgStore).WithLookupEnv(func(k string) string { return extraEnv[k] })
 	svc := NewService(cfgStore, database, st, WithLookupIPs(func(context.Context, string) ([]string, error) {
 		return []string{"93.184.216.34"}, nil
-	}), WithReloadOverallConfig(func(ctx context.Context, inc bool) error {
-		rows, rerr := database.ListOverallConfigValues(ctx)
-		if rerr != nil {
-			return rerr
-		}
-		cfgStore.Swap(config.ApplyOverallConfigRows(cfg, rows, inc, false, func(k string) string { return extraEnv[k] }))
-		return nil
-	}))
+	}), WithConfigReloader(reloader))
 	return svc, cfgStore, database
 }
 

@@ -1,5 +1,3 @@
-//go:build testhooks
-
 package upstream
 
 import (
@@ -29,14 +27,12 @@ func newTestService(t *testing.T, handler http.HandlerFunc) (*Service, *httptest
 	t.Helper()
 	srv := httptest.NewServer(handler)
 	t.Cleanup(srv.Close)
-	t.Setenv("GO_TEST_REWRITE_EXAMPLE_HOSTS", "1")
-	t.Setenv("GO_TEST_UPSTREAM_ORIGIN", srv.URL)
 
 	cfg, err := config.Load(os.LookupEnv)
 	if err != nil {
 		t.Fatalf("load config: %v", err)
 	}
-	pool := httpx.NewClientPool(cfg)
+	pool := httpx.NewClientPool(cfg, httpx.WithTestOrigins(srv.URL, srv.URL))
 	t.Cleanup(pool.Close)
 	return NewService(cfg, pool, nil), srv
 }
@@ -89,40 +85,28 @@ func TestOpenAIGenerationsResponsesEditsAndChatHTTP(t *testing.T) {
 	req, _ := generation.DecodeGenerateRequest([]byte(`{"prompt":"cat"}`))
 	sink := observability.NewUsageSink()
 	timer := observability.NewJobStageTimer()
-	var savedFilenames []string
 	entries, err := svc.CallImageGenerationAPI(
 		context.Background(), "https://api.example.com/v2", "sk-test", "/v1/images/generations",
 		req, nil, "", false, 2, false, nil, ExecutionHooks{
 			UsageSink:  sink,
 			StageTimer: timer,
-			PersistGallery: func(_ context.Context, p PersistGalleryParams) (*GalleryEntry, error) {
-				savedFilenames = append(savedFilenames, p.Filename)
-				return &GalleryEntry{ID: p.ImageID, Filename: p.Filename, ImageURL: "/api/image/" + p.Filename}, nil
-			},
 		},
 	)
 	if err != nil {
 		t.Fatalf("non-v1 generation failed: %v", err)
 	}
-	if len(entries) != 1 || sink.Usage()["total_tokens"] != float64(30) {
-		t.Fatalf("unexpected entries or usage: entries=%+v usage=%+v", entries, sink.Usage())
+	if len(entries) != 1 || entries[0].RevisedPrompt != "cat refined" || sink.Usage()["total_tokens"] != float64(30) {
+		t.Fatalf("unexpected artifacts or usage: entries=%+v usage=%+v", entries, sink.Usage())
 	}
 
 	// 2. GPT Image 2.6 SVG generation
 	svgReq, _ := generation.DecodeGenerateRequest([]byte(`{"prompt":"logo","model":"gpt-image-2.6-flare","output_format":"svg"}`))
 	entriesSVG, err := svc.CallImageGenerationAPI(
 		context.Background(), "https://api.example.com/v2", "sk-test", "/v1/images/generations",
-		svgReq, nil, "", false, 2, false, nil, ExecutionHooks{
-			PersistGallery: func(_ context.Context, p PersistGalleryParams) (*GalleryEntry, error) {
-				if !strings.HasSuffix(p.Filename, ".svg") {
-					t.Fatalf("expected .svg filename, got %s", p.Filename)
-				}
-				return &GalleryEntry{ID: p.ImageID, Filename: p.Filename, ImageURL: "/api/image/" + p.Filename}, nil
-			},
-		},
+		svgReq, nil, "", false, 2, false, nil, ExecutionHooks{},
 	)
-	if err != nil || len(entriesSVG) != 1 {
-		t.Fatalf("svg generation failed: %v", err)
+	if err != nil || len(entriesSVG) != 1 || entriesSVG[0].FormatExtension != "svg" {
+		t.Fatalf("svg generation failed: err=%v entries=%+v", err, entriesSVG)
 	}
 
 	// 3. /v1/responses streaming with partial preview callback
@@ -137,9 +121,6 @@ func TestOpenAIGenerationsResponsesEditsAndChatHTTP(t *testing.T) {
 				if len(data) > 0 && mime == "image/png" && idx == 0 {
 					partials++
 				}
-			},
-			PersistGallery: func(_ context.Context, p PersistGalleryParams) (*GalleryEntry, error) {
-				return &GalleryEntry{ID: p.ImageID, Filename: p.Filename}, nil
 			},
 		},
 	)
@@ -160,11 +141,7 @@ func TestOpenAIGenerationsResponsesEditsAndChatHTTP(t *testing.T) {
 		nil, "", false, 2,
 		&ImageEditSource{TempPath: maskPath, Filename: "mask.png", ContentType: "image/png", Width: 1, Height: 1},
 		nil, nil, false,
-		ExecutionHooks{
-			PersistGallery: func(_ context.Context, p PersistGalleryParams) (*GalleryEntry, error) {
-				return &GalleryEntry{ID: p.ImageID, Filename: p.Filename}, nil
-			},
-		},
+		ExecutionHooks{},
 	)
 	if err != nil {
 		t.Fatalf("multipart edit failed: %v", err)
@@ -389,15 +366,9 @@ func TestDataURLInURLFieldAndRedirectRejection(t *testing.T) {
 				stages = append(stages, stage)
 				mu.Unlock()
 			},
-			PersistGallery: func(_ context.Context, p PersistGalleryParams) (*GalleryEntry, error) {
-				if !strings.HasSuffix(p.Filename, ".png") {
-					t.Fatalf("expected .png filename, got %s", p.Filename)
-				}
-				return &GalleryEntry{ID: p.ImageID, Filename: p.Filename, ImageURL: "/api/image/" + p.Filename}, nil
-			},
 		},
 	)
-	if err != nil || len(entries) != 1 {
+	if err != nil || len(entries) != 1 || entries[0].FormatExtension != "png" {
 		t.Fatalf("png data URL generation failed: err=%v entries=%+v", err, entries)
 	}
 	foundStage := false
@@ -415,12 +386,7 @@ func TestDataURLInURLFieldAndRedirectRejection(t *testing.T) {
 	mode.Store("unsafe_svg_data_url")
 	_, err = svc.CallImageGenerationAPI(
 		context.Background(), "https://api.example.com", "sk-test", "/v1/images/generations",
-		req, nil, "", false, 2, false, nil, ExecutionHooks{
-			PersistGallery: func(_ context.Context, p PersistGalleryParams) (*GalleryEntry, error) {
-				t.Fatalf("unsafe SVG must not be persisted")
-				return nil, nil
-			},
-		},
+		req, nil, "", false, 2, false, nil, ExecutionHooks{},
 	)
 	if err == nil {
 		t.Fatal("expected unsafe SVG data URL to be rejected")
@@ -430,12 +396,7 @@ func TestDataURLInURLFieldAndRedirectRejection(t *testing.T) {
 	mode.Store("redirect_to_data_url")
 	_, err = svc.CallImageGenerationAPI(
 		context.Background(), "https://api.example.com", "sk-test", "/v1/images/generations",
-		req, nil, "", false, 2, false, nil, ExecutionHooks{
-			PersistGallery: func(_ context.Context, p PersistGalleryParams) (*GalleryEntry, error) {
-				t.Fatalf("redirect to data URL must not be persisted")
-				return nil, nil
-			},
-		},
+		req, nil, "", false, 2, false, nil, ExecutionHooks{},
 	)
 	if err == nil || !strings.Contains(err.Error(), "Only HTTPS URLs are allowed for image URLs") {
 		t.Fatalf("expected HTTPS URL error for 302 to data URL, got %v", err)
@@ -445,12 +406,7 @@ func TestDataURLInURLFieldAndRedirectRejection(t *testing.T) {
 	mode.Store("http_url")
 	_, err = svc.CallImageGenerationAPI(
 		context.Background(), "https://api.example.com", "sk-test", "/v1/images/generations",
-		req, nil, "", false, 2, false, nil, ExecutionHooks{
-			PersistGallery: func(_ context.Context, p PersistGalleryParams) (*GalleryEntry, error) {
-				t.Fatalf("http URL must not be persisted")
-				return nil, nil
-			},
-		},
+		req, nil, "", false, 2, false, nil, ExecutionHooks{},
 	)
 	if err == nil || !strings.Contains(err.Error(), "Only HTTPS URLs are allowed for image URLs") {
 		t.Fatalf("expected HTTPS URL error for http URL, got %v", err)

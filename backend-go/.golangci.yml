@@ -30,6 +30,8 @@ linters-settings:
             desc: "config layer must not depend on services"
           - pkg: "github.com/Z1rconium/gpt-image-panel/backend-go/internal/api"
             desc: "config layer must not depend on api"
+          - pkg: "github.com/Z1rconium/gpt-image-panel/backend-go/internal/app"
+            desc: "config layer must not depend on app"
       core-layer:
         files:
           - "**/internal/core/*.go"
@@ -48,6 +50,8 @@ linters-settings:
             desc: "core layer must not depend on services"
           - pkg: "github.com/Z1rconium/gpt-image-panel/backend-go/internal/api"
             desc: "core layer must not depend on api"
+          - pkg: "github.com/Z1rconium/gpt-image-panel/backend-go/internal/app"
+            desc: "core layer must not depend on app"
       schemas-layer:
         files:
           - "**/internal/schemas/*.go"
@@ -64,6 +68,8 @@ linters-settings:
             desc: "schemas layer must not depend on services"
           - pkg: "github.com/Z1rconium/gpt-image-panel/backend-go/internal/api"
             desc: "schemas layer must not depend on api"
+          - pkg: "github.com/Z1rconium/gpt-image-panel/backend-go/internal/app"
+            desc: "schemas layer must not depend on app"
       runtime-layer:
         files:
           - "**/internal/runtime/*.go"
@@ -80,6 +86,8 @@ linters-settings:
             desc: "runtime layer must not depend on services"
           - pkg: "github.com/Z1rconium/gpt-image-panel/backend-go/internal/api"
             desc: "runtime layer must not depend on api"
+          - pkg: "github.com/Z1rconium/gpt-image-panel/backend-go/internal/app"
+            desc: "runtime layer must not depend on app"
       store-layer:
         files:
           - "**/internal/store/*.go"
@@ -92,6 +100,8 @@ linters-settings:
             desc: "store layer must not depend on services"
           - pkg: "github.com/Z1rconium/gpt-image-panel/backend-go/internal/api"
             desc: "store layer must not depend on api"
+          - pkg: "github.com/Z1rconium/gpt-image-panel/backend-go/internal/app"
+            desc: "store layer must not depend on app"
       integrations-layer:
         files:
           - "**/internal/integrations/*.go"
@@ -104,6 +114,8 @@ linters-settings:
             desc: "integrations layer must not depend on services"
           - pkg: "github.com/Z1rconium/gpt-image-panel/backend-go/internal/api"
             desc: "integrations layer must not depend on api"
+          - pkg: "github.com/Z1rconium/gpt-image-panel/backend-go/internal/app"
+            desc: "integrations layer must not depend on app"
       services-layer:
         files:
           - "**/internal/services/*.go"
@@ -112,3 +124,5 @@ linters-settings:
         deny:
           - pkg: "github.com/Z1rconium/gpt-image-panel/backend-go/internal/api"
             desc: "services layer must not depend on api"
+          - pkg: "github.com/Z1rconium/gpt-image-panel/backend-go/internal/app"
+            desc: "services layer must not depend on app"

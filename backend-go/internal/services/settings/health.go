@@ -15,7 +15,6 @@ import (
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/redaction"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/secrets"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/validators"
-	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/integrations/httpx"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/integrations/r2"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/integrations/upstream"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/schemas/provider"
@@ -60,16 +59,14 @@ func getEffectivePresetAPIKey(cfg *config.Config, preset settingsstore.PresetRec
 	if secretID == "" {
 		return "", &coreerrors.DomainError{Status: http.StatusUnprocessableEntity, Detail: "API credential is not configured"}
 	}
-	reg, err := secrets.NewRegistry(cfg, nil)
-	if err != nil {
-		return "", &coreerrors.DomainError{Status: http.StatusUnprocessableEntity, Detail: err.Error(), Err: err}
-	}
 	envVar, isEnv := secrets.GetEnvVarRefName(secretID)
-	resolved, err := reg.ResolveSecretReference(secretID, secrets.PurposeUpstreamAPI, preset.APIURL, "API Key")
+	resolved, err := settingsstore.ResolveExecutablePreset(cfg, preset, "", settingsstore.PresetResolveOptions{
+		APIKeyLabel: "API Key",
+	})
 	if err != nil {
 		return "", &coreerrors.DomainError{Status: http.StatusUnprocessableEntity, Detail: err.Error(), Err: err}
 	}
-	if resolved == "" {
+	if resolved.APIKey == "" {
 		if isEnv && envVar != "" {
 			return "", &coreerrors.DomainError{
 				Status: http.StatusUnprocessableEntity,
@@ -78,7 +75,7 @@ func getEffectivePresetAPIKey(cfg *config.Config, preset settingsstore.PresetRec
 		}
 		return "", &coreerrors.DomainError{Status: http.StatusUnprocessableEntity, Detail: "API credential is not configured"}
 	}
-	return resolved, nil
+	return resolved.APIKey, nil
 }
 
 // CheckPresetHealth validates preset config, SSRF safety, optional credentials, and probes upstream.
@@ -180,7 +177,7 @@ func (s *Service) CheckPresetHealth(ctx context.Context, presetID string, req *s
 			})
 		} else {
 			fullUpstream := apipaths.BuildUpstreamURL(normURL, apiPath)
-			_, verr := httpx.PrepareOutgoingURL(fullUpstream, func(u string) error {
+			_, verr := s.pool.PrepareOutgoingURL(fullUpstream, func(u string) error {
 				return validators.ValidateUpstreamURL(ctx, u, false, s.lookupIPs)
 			})
 			if verr != nil {
@@ -269,8 +266,8 @@ func (s *Service) CheckR2Health(ctx context.Context, req *settingsschema.R2Backu
 		return settingsschema.PresetHealthResponse{}, err
 	}
 	draft := applyR2Updates(current, req)
-	if ep, _ := draft["endpoint_url"].(string); ep != "" {
-		if err := validators.ValidateR2EndpointURL(ctx, ep, true, s.lookupIPs); err != nil {
+	if draft.EndpointURL != "" {
+		if err := validators.ValidateR2EndpointURL(ctx, draft.EndpointURL, true, s.lookupIPs); err != nil {
 			return settingsschema.PresetHealthResponse{}, &coreerrors.DomainError{
 				Status: http.StatusUnprocessableEntity,
 				Detail: err.Error(),

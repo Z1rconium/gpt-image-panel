@@ -1,5 +1,12 @@
 # Changelog
 
+## v3.0.0-beta.5
+
+- Consolidate Go backend wiring into a single `internal/app` composition root (`Container`), retire legacy Strangler proxy switches (`GO_UPSTREAM_URL` / `GO_ROUTES_DISABLE`), and simplify `api/gateway` and `cmd/gpt-image-panel`.
+- Deepen `integrations/httpx` shared transport/client pooling and unlock `testhooks` test suites; un-invert the `integrations/upstream` ↔ `services/imagejobs` dependency boundary; type `R2Backup`/`NodeImage` settings with `OverallConfigReloader`.
+- Unify OpenAI-compatible LLM clients under `integrations/llmclient`, migrate Prompt Optimizer orchestration to `services/assistant`, unify `ResolveExecutablePreset` and `schemas/generation` normalization, extract `services/gallery_jobs` and `PrepareEditInputs`, and thin HTTP routers.
+- Refactor frontend gallery/collections/jobs/preview/settings stores around isolated factories and explicit ports, move generation/edit submission ownership into `generationSession`, extract stateless API helpers (`api/settings.ts`, `api/galleryJobs.ts`), and collapse URL parameter consumption into atomic `urlBootstrap.ts`.
+
 ## v3.0.0-beta.4
 
 - Fix Agent image generation and edit tasks failing with `partial_images - Input should be greater than or equal to 1` (#16) by routing `runImage` through `generation.ParseGenerateObject` / `generation.ParseEditObject` (restoring `partial_images` defaults, `output_compression` normalization for JPEG/WebP, and pre-enqueue validation), with strengthened end-to-end Agent image tests.

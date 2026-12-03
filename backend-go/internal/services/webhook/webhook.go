@@ -167,9 +167,7 @@ func (s *Service) DeliverAsync(webhookURL string, job generation.GenerateJobStat
 // Deliver synchronously sends one signed webhook payload with bounded retries and SSRF checks.
 func (s *Service) Deliver(ctx context.Context, webhookURL string, job generation.GenerateJobStatus) {
 	cfg := s.cfgStore.Load()
-	targetURL, err := httpx.PrepareOutgoingURL(webhookURL, func(u string) error {
-		return validators.ValidateWebhookURL(ctx, u, nil)
-	})
+	targetURL, err := s.pool.PrepareWebhookURL(ctx, webhookURL)
 	if err != nil {
 		if s.logger != nil {
 			s.logger.Warn("Webhook URL rejected before delivery", slog.String("job_id", job.JobID), slog.String("error", err.Error()))

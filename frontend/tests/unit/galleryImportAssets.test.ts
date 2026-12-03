@@ -4,7 +4,7 @@ import type { GalleryActionDeps } from '$lib/stores/galleryDeferredActions';
 
 const mocks = vi.hoisted(() => ({ apiFetch: vi.fn(), wait: vi.fn(), loadCollections: vi.fn() }));
 vi.mock('$lib/api/client', () => ({ apiFetch: mocks.apiFetch, apiFetchRaw: vi.fn() }));
-vi.mock('$lib/stores/galleryJobEvents', () => ({ waitForGalleryJob: mocks.wait, abortError: () => new Error('aborted') }));
+vi.mock('$lib/api/galleryJobs', () => ({ waitForGalleryJob: mocks.wait, abortError: () => new Error('aborted') }));
 vi.mock('$lib/stores/galleryCollections', () => ({ galleryCollectionsStore: { load: mocks.loadCollections } }));
 import { createDeferredGalleryActions } from '$lib/stores/galleryDeferredActions';
 

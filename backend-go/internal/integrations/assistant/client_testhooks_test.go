@@ -1,5 +1,3 @@
-//go:build testhooks
-
 package assistant
 
 import (
@@ -53,11 +51,10 @@ func TestRequestAssistantJSONRoundtripAndErrors(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	t.Setenv("GO_TEST_REWRITE_EXAMPLE_HOSTS", "1")
-	t.Setenv("GO_TEST_UPSTREAM_ORIGIN", srv.URL)
-
 	cfgStore := testConfigStore(1)
-	cli := NewClient(cfgStore, httpx.NewClientPool(cfgStore.Load()))
+	pool := httpx.NewClientPool(cfgStore.Load(), httpx.WithTestOrigins(srv.URL, srv.URL))
+	defer pool.Close()
+	cli := NewClient(cfgStore, pool)
 
 	res, model, _, err := cli.RequestAssistantJSON(context.Background(), RequestParams{
 		APIURL:  "https://api.example.com",

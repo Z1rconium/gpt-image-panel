@@ -6,7 +6,6 @@ import (
 	"log/slog"
 	"maps"
 	"os"
-	"reflect"
 	"sync"
 	"syscall"
 	"time"
@@ -23,7 +22,7 @@ import (
 type Service struct {
 	workerID string
 	cfgStore *config.Store
-	baseCfg  *config.Config
+	reloader *db.OverallConfigReloader
 	db       *db.DB
 	coord    *coordination.Store
 	metrics  *observability.MetricsStore
@@ -54,7 +53,7 @@ func (s *Service) SetTopologyRefresh(fn func(context.Context) bool) {
 // New constructs a runtime_metrics Service with workerID "go-<host>-<pid>".
 func New(
 	cfgStore *config.Store,
-	baseCfg *config.Config,
+	reloader *db.OverallConfigReloader,
 	database *db.DB,
 	coord *coordination.Store,
 	metrics *observability.MetricsStore,
@@ -68,7 +67,7 @@ func New(
 	return &Service{
 		workerID:       workerID,
 		cfgStore:       cfgStore,
-		baseCfg:        baseCfg.Clone(),
+		reloader:       reloader,
 		db:             database,
 		coord:          coord,
 		metrics:        metrics,
@@ -121,20 +120,6 @@ func buildQueueGauges(cfg *config.Config, qm coordination.ImageQueueRuntimeMetri
 		"image_jobs.edit.queued.current":        0,
 		"image_jobs.edit.running.current":       0,
 	}
-}
-
-// ReloadOverallConfig reads overall_config_values from SQLite and updates cfgStore if changed.
-func (s *Service) ReloadOverallConfig(ctx context.Context, includeRestartRequired bool) error {
-	rows, err := s.db.ListOverallConfigValues(ctx)
-	if err != nil {
-		return err
-	}
-	updated := config.ApplyOverallConfigRows(s.baseCfg, rows, includeRestartRequired, false, os.Getenv)
-	cur := s.cfgStore.Load()
-	if !reflect.DeepEqual(cur, updated) {
-		s.cfgStore.Swap(updated)
-	}
-	return nil
 }
 
 // RefreshOnce performs one metrics snapshot publication, overall_config reload, and PRAGMA optimize check.
@@ -193,8 +178,10 @@ func (s *Service) RefreshOnce(ctx context.Context) error {
 	s.resourceGauges = resGauges
 	s.mu.Unlock()
 
-	if err := s.ReloadOverallConfig(ctx, false); err != nil && s.logger != nil {
-		s.logger.Warn("Overall config hot-reload failed", slog.String("error", err.Error()))
+	if s.reloader != nil {
+		if err := s.reloader.Reload(ctx, false); err != nil && s.logger != nil {
+			s.logger.Warn("Overall config hot-reload failed", slog.String("error", err.Error()))
+		}
 	}
 
 	ranOpt, err := s.db.OptimizeIfDue(ctx)

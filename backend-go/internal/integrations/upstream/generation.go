@@ -19,8 +19,6 @@ import (
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/config"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/apipaths"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/imaging"
-	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/media"
-	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/validators"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/integrations/httpx"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/schemas/generation"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/schemas/provider"
@@ -99,9 +97,7 @@ func (s *Service) UpstreamTaskMemoryWeight(responseFormat *string) int64 {
 func (s *Service) prepareUpstreamRequest(ctx context.Context, apiURL, apiKey, apiPath, socks5Proxy string, jsonCT bool) (targetURL string, client *http.Client, headers http.Header, err error) {
 	upstreamURL := apipaths.BuildUpstreamURL(apiURL, apiPath)
 	CheckSOCKS5LocalResolution(ctx, upstreamURL, socks5Proxy)
-	target, err := httpx.PrepareOutgoingURL(upstreamURL, func(u string) error {
-		return validators.ValidateUpstreamURL(ctx, u, false, nil)
-	})
+	target, err := s.pool.PrepareUpstreamURL(ctx, upstreamURL, false)
 	if err != nil {
 		return "", nil, nil, err
 	}
@@ -118,18 +114,15 @@ func (s *Service) prepareUpstreamRequest(ctx context.Context, apiURL, apiKey, ap
 	return target, client, hdr, nil
 }
 
-func (s *Service) SaveGalleryEntriesFromUpstreamData(
+// ExtractArtifactsFromUpstreamData downloads/decodes and validates raw upstream image payloads.
+func (s *Service) ExtractArtifactsFromUpstreamData(
 	ctx context.Context,
 	data []map[string]any,
 	responsePreview string,
-	payload *generation.GenerateRequest,
 	formatExtension string,
 	galleryMetadata map[string]any,
-	saveMessage string,
 	hooks ExecutionHooks,
-	chromaMode string,
-	promptGuard bool,
-) ([]*GalleryEntry, error) {
+) ([]RawImageArtifact, error) {
 	validated, err := ValidateUpstreamImageData(data)
 	if err != nil {
 		return nil, err
@@ -138,7 +131,7 @@ func (s *Service) SaveGalleryEntriesFromUpstreamData(
 	maxTaskBytes := s.maxTaskImageBytes()
 	maxPixels := s.maxPixels()
 	total := len(validated)
-	entries := make([]*GalleryEntry, total)
+	artifacts := make([]RawImageArtifact, total)
 	var decodedTaskBytes atomic.Int64
 
 	processOne := func(idx int, imgData map[string]any) error {
@@ -166,12 +159,6 @@ func (s *Service) SaveGalleryEntriesFromUpstreamData(
 			return &UpstreamImageDownloadError{Message: fmt.Sprintf("Decoded images exceed per-task byte budget: %d bytes (max %d)", cur, maxTaskBytes)}
 		}
 
-		imageID := media.GenerateImageID()
-		if hooks.StableImageID != nil {
-			if sid := hooks.StableImageID(idx); sid != "" {
-				imageID = sid
-			}
-		}
 		hdrFmt, err := imaging.ValidateGeneratedImageHeaderBytes(imgBytes, "", "", int(maxBytes), maxPixels)
 		if err != nil {
 			hooks.StageTimer.ObserveSince("validate", valStart)
@@ -181,8 +168,7 @@ func (s *Service) SaveGalleryEntriesFromUpstreamData(
 		if ext == "" {
 			ext = formatExtension
 		}
-		filename := imageID + "." + ext
-		detectedFormat, w, h, err := imaging.ImageDimensionMetadata(imgBytes, filename, int(maxBytes), maxPixels)
+		detectedFormat, w, h, err := imaging.ImageDimensionMetadata(imgBytes, "artifact."+ext, int(maxBytes), maxPixels)
 		hooks.StageTimer.ObserveSince("validate", valStart)
 		if err != nil {
 			return &UpstreamImageDownloadError{Message: err.Error(), Err: err}
@@ -196,89 +182,31 @@ func (s *Service) SaveGalleryEntriesFromUpstreamData(
 			entryMeta[k] = v
 		}
 		for _, k := range []string{"revised_prompt", "reported_size", "reported_quality"} {
-			if s, ok := imgData[k].(string); ok && s != "" {
-				entryMeta[k] = s
+			if sv, ok := imgData[k].(string); ok && sv != "" {
+				entryMeta[k] = sv
 			}
-		}
-		var actualSize *[2]int
-		if w > 0 && h > 0 {
-			actualSize = &[2]int{w, h}
 		}
 		revPrompt, _ := entryMeta["revised_prompt"].(string)
 		repSize, _ := entryMeta["reported_size"].(string)
 		repQual, _ := entryMeta["reported_quality"].(string)
 		apiPathStr, _ := entryMeta["api_path"].(string)
 		sentPromptStr, _ := entryMeta["sent_prompt"].(string)
-		if sentPromptStr == "" {
-			sentPromptStr = payload.Prompt
-		}
-		entryMeta["diagnostics"] = ImageDiagnostics(payload, apiPathStr, promptGuard, sentPromptStr, revPrompt, repSize, repQual, actualSize)
+		upDurMs, _ := entryMeta["upstream_duration_ms"].(int)
 
-		if chromaMode != "" && hooks.Chroma != nil {
-			if hooks.Progress != nil {
-				hooks.Progress("chroma_removal", fmt.Sprintf("Removing solid background (%d/%d)", idx+1, total))
-			}
-			cStart := time.Now()
-			outBytes, cStatus, cerr := hooks.Chroma(imgBytes, chromaMode)
-			hooks.StageTimer.ObserveSince("chroma_removal", cStart)
-			if cerr != nil {
-				return &UpstreamImageDownloadError{Message: cerr.Error(), Err: cerr}
-			}
-			imgBytes = outBytes
-			entryMeta["chroma_status"] = cStatus
-			if cStatus == "applied" {
-				detectedFormat = "png"
-				filename = imageID + ".png"
-			}
+		artifacts[idx] = RawImageArtifact{
+			Bytes:              imgBytes,
+			DetectedFormat:     detectedFormat,
+			FormatExtension:    ext,
+			Width:              w,
+			Height:             h,
+			RevisedPrompt:      revPrompt,
+			ReportedSize:       repSize,
+			ReportedQuality:    repQual,
+			SentPrompt:         sentPromptStr,
+			APIPath:            apiPathStr,
+			UpstreamDurationMs: upDurMs,
+			Metadata:           entryMeta,
 		}
-
-		if hooks.PasteBack != nil {
-			if hooks.Progress != nil {
-				hooks.Progress("paste_back", fmt.Sprintf("Pasting masked edit (%d/%d)", idx+1, total))
-			}
-			pStart := time.Now()
-			outBytes, _, pMeta, perr := hooks.PasteBack(imgBytes)
-			hooks.StageTimer.ObserveSince("paste_back", pStart)
-			if perr != nil {
-				return &UpstreamImageDownloadError{Message: perr.Error(), Err: perr}
-			}
-			imgBytes = outBytes
-			for k, v := range pMeta {
-				entryMeta[k] = v
-			}
-			if df := imaging.DetectImageFormat(imgBytes); df != "" {
-				detectedFormat = df
-				if de := DetectedFormatExtensions[df]; de != "" {
-					filename = imageID + "." + de
-				}
-			}
-		}
-
-		if int64(len(imgBytes)) > maxBytes {
-			return &UpstreamImageDownloadError{Message: fmt.Sprintf("Processed image too large: %d bytes (max %d)", len(imgBytes), maxBytes)}
-		}
-		if detectedFormat != "" {
-			entryMeta["output_format"] = detectedFormat
-		}
-
-		if hooks.Progress != nil {
-			hooks.Progress("saving_images", fmt.Sprintf("%s (%d/%d)", saveMessage, idx+1, total))
-		}
-		if hooks.PersistGallery == nil {
-			return fmt.Errorf("PersistGallery hook is required")
-		}
-		entry, err := hooks.PersistGallery(ctx, PersistGalleryParams{
-			ImageBytes: imgBytes,
-			ImageID:    imageID,
-			Prompt:     payload.Prompt,
-			Size:       payload.Size,
-			Filename:   filename,
-			Metadata:   entryMeta,
-		})
-		if err != nil {
-			return err
-		}
-		entries[idx] = entry
 		return nil
 	}
 
@@ -295,14 +223,13 @@ func (s *Service) SaveGalleryEntriesFromUpstreamData(
 				return nil, err
 			}
 		}
-		return entries, nil
+		return artifacts, nil
 	}
 
 	eg, gctx := errgroup.WithContext(ctx)
 	eg.SetLimit(DownloadConcurrency)
 	for i, item := range validated {
 		eg.Go(func() error {
-			// Check parent cancellation promptly
 			if gctx.Err() != nil {
 				return gctx.Err()
 			}
@@ -312,7 +239,7 @@ func (s *Service) SaveGalleryEntriesFromUpstreamData(
 	if err := eg.Wait(); err != nil {
 		return nil, err
 	}
-	return entries, nil
+	return artifacts, nil
 }
 
 func (s *Service) ConsumeStreamingImageResponse(
@@ -522,7 +449,7 @@ func (s *Service) CallImageGenerationAPI(
 	promptGuard bool,
 	providerConfigRaw any,
 	hooks ExecutionHooks,
-) ([]*GalleryEntry, error) {
+) ([]RawImageArtifact, error) {
 	if providerConfigRaw != nil {
 		if stream {
 			return nil, &UpstreamAPIError{Message: "Streaming preview is not available for async providers"}
@@ -677,82 +604,7 @@ func (s *Service) CallImageGenerationAPI(
 	if len(data) == 0 {
 		return nil, &UpstreamAPIError{Message: fmt.Sprintf("No image data in upstream response: %s", responsePreview)}
 	}
-	chromaMode := ""
-	if strings.HasPrefix(payload.Background, "chroma_") {
-		chromaMode = payload.Background
-	}
-	return s.SaveGalleryEntriesFromUpstreamData(
-		ctx, data, responsePreview, payload, formatInfo.Extension, galleryMeta,
-		"Saving generated images", hooks, chromaMode, promptGuard,
-	)
-}
-
-// CallImageGenerationPreviewAPI generates and validates one image without creating gallery or job records.
-func (s *Service) CallImageGenerationPreviewAPI(ctx context.Context, apiURL, apiKey string, payload *generation.GenerateRequest, socks5Proxy string) ([]byte, error) {
-	apiPath := apipaths.DefaultAPIPath
-	if err := payload.NormalizeModelOptions(apiPath); err != nil {
-		return nil, &UpstreamAPIError{Message: err.Error(), Err: err}
-	}
-	targetURL, client, headers, err := s.prepareUpstreamRequest(ctx, apiURL, apiKey, apiPath, socks5Proxy, true)
-	if err != nil {
-		return nil, err
-	}
-	bodyMap, err := BuildImageParams(payload, false)
-	if err != nil {
-		return nil, &UpstreamAPIError{Message: err.Error(), Err: err}
-	}
-	jsonBytes, err := json.Marshal(bodyMap)
-	if err != nil {
-		return nil, err
-	}
-	release, err := s.budget.Reserve(ctx, s.UpstreamTaskMemoryWeight(payload.ResponseFormat))
-	if err != nil {
-		return nil, &UpstreamAPIError{Message: err.Error(), Err: err}
-	}
-	defer release()
-
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, targetURL, bytes.NewReader(jsonBytes))
-	if err != nil {
-		return nil, err
-	}
-	req.Header = headers
-	resp, err := client.Do(req)
-	if err != nil {
-		return nil, &UpstreamAPIError{Message: SanitizeUpstreamErrorText(err.Error(), apiKey, socks5Proxy), Err: err}
-	}
-	defer resp.Body.Close()
-
-	res, preview, err := ParseUpstreamJSONResponseBounded(resp, s.maxJSONBytes(), apiPath, nil, apiKey, socks5Proxy)
-	if err != nil {
-		return nil, err
-	}
-	data, err := ValidateUpstreamImageData(res["data"])
-	if err != nil {
-		return nil, err
-	}
-	if len(data) == 0 {
-		return nil, &UpstreamAPIError{Message: fmt.Sprintf("No image data in upstream response: %s", preview)}
-	}
-	maxBytes := s.maxFileBytes()
-	imgBytes, err := ExtractImageBytes(ctx, s.pool, s.cfg, data[0], preview, maxBytes)
-	if err != nil {
-		return nil, err
-	}
-	if int64(len(imgBytes)) > maxBytes {
-		return nil, &UpstreamImageDownloadError{Message: fmt.Sprintf("Image too large: %d bytes (max %d)", len(imgBytes), maxBytes)}
-	}
-	det := imaging.DetectImageFormat(imgBytes)
-	if det == "" {
-		det = payload.OutputFormat
-	}
-	ext := DetectedFormatExtensions[det]
-	if ext == "" {
-		ext = "png"
-	}
-	if _, _, _, verr := imaging.ValidateGeneratedImageBytes(imgBytes, "assistant-preview."+ext, "", int(maxBytes), s.maxPixels()); verr != nil {
-		return nil, &UpstreamImageDownloadError{Message: verr.Error(), Err: verr}
-	}
-	return imgBytes, nil
+	return s.ExtractArtifactsFromUpstreamData(ctx, data, responsePreview, formatInfo.Extension, galleryMeta, hooks)
 }
 
 // CallImageEditAPI runs a multipart edit against OpenAI-compatible /v1/images/edits.
@@ -770,7 +622,7 @@ func (s *Service) CallImageEditAPI(
 	maskCoverage *float64,
 	promptGuard bool,
 	hooks ExecutionHooks,
-) ([]*GalleryEntry, error) {
+) ([]RawImageArtifact, error) {
 	if len(imageSources) == 0 {
 		return nil, &UpstreamAPIError{Message: "At least one edit source image is required"}
 	}
@@ -837,7 +689,7 @@ func (s *Service) CallImageEditAPI(
 	}
 
 	var pasteBackWeight int64
-	if hooks.PasteBack != nil {
+	if maskSource != nil && (payload.PasteBack == nil || *payload.PasteBack) {
 		pasteBackWeight = int64(max(0, imageSources[0].Width)) * int64(max(0, imageSources[0].Height)) * 12
 	}
 	release, err := s.budget.Reserve(ctx, s.UpstreamTaskMemoryWeight(payload.ResponseFormat)+pasteBackWeight)
@@ -912,10 +764,7 @@ func (s *Service) CallImageEditAPI(
 	if len(data) == 0 {
 		return nil, &UpstreamAPIError{Message: fmt.Sprintf("No image data in upstream response: %s", responsePreview)}
 	}
-	return s.SaveGalleryEntriesFromUpstreamData(
-		ctx, data, responsePreview, &payload.GenerateRequest, formatInfo.Extension,
-		galleryMeta, "Saving edited images", hooks, "", promptGuard,
-	)
+	return s.ExtractArtifactsFromUpstreamData(ctx, data, responsePreview, formatInfo.Extension, galleryMeta, hooks)
 }
 
 func (s *Service) callAsyncProviderGenerationAPI(
@@ -927,7 +776,7 @@ func (s *Service) callAsyncProviderGenerationAPI(
 	promptGuard bool,
 	providerConfigRaw any,
 	hooks ExecutionHooks,
-) ([]*GalleryEntry, error) {
+) ([]RawImageArtifact, error) {
 	normPath := apipaths.NormalizeAPIPath(apiPath, s.cfg)
 	if err := payload.NormalizeModelOptions(normPath); err != nil {
 		return nil, &UpstreamAPIError{Message: err.Error(), Err: err}
@@ -949,14 +798,7 @@ func (s *Service) callAsyncProviderGenerationAPI(
 		return nil, err
 	}
 	galleryMeta["upstream_duration_ms"] = int(time.Since(upStart).Milliseconds())
-	chromaMode := ""
-	if strings.HasPrefix(payload.Background, "chroma_") {
-		chromaMode = payload.Background
-	}
-	return s.SaveGalleryEntriesFromUpstreamData(
-		ctx, data, responsePreview, payload, formatInfo.Extension, galleryMeta,
-		"Saving generated images", hooks, chromaMode, promptGuard,
-	)
+	return s.ExtractArtifactsFromUpstreamData(ctx, data, responsePreview, formatInfo.Extension, galleryMeta, hooks)
 }
 
 // CallImageProviderEditAPI runs one edit task through a declaratively mapped async_json provider.
@@ -973,7 +815,7 @@ func (s *Service) CallImageProviderEditAPI(
 	maskCoverage *float64,
 	promptGuard bool,
 	hooks ExecutionHooks,
-) ([]*GalleryEntry, error) {
+) ([]RawImageArtifact, error) {
 	if len(imageSources) == 0 {
 		return nil, &UpstreamAPIError{Message: "At least one edit source image is required"}
 	}
@@ -1004,7 +846,7 @@ func (s *Service) CallImageProviderEditAPI(
 	}
 
 	var pasteBackWeight int64
-	if hooks.PasteBack != nil {
+	if maskSource != nil && (payload.PasteBack == nil || *payload.PasteBack) {
 		pasteBackWeight = int64(max(0, imageSources[0].Width)) * int64(max(0, imageSources[0].Height)) * 12
 	}
 	release, err := s.budget.Reserve(ctx, s.UpstreamTaskMemoryWeight(nil)+pasteBackWeight)
@@ -1020,10 +862,7 @@ func (s *Service) CallImageProviderEditAPI(
 		return nil, err
 	}
 	galleryMeta["upstream_duration_ms"] = int(time.Since(upStart).Milliseconds())
-	return s.SaveGalleryEntriesFromUpstreamData(
-		ctx, data, responsePreview, &payload.GenerateRequest, formatInfo.Extension,
-		galleryMeta, "Saving edited images", hooks, "", promptGuard,
-	)
+	return s.ExtractArtifactsFromUpstreamData(ctx, data, responsePreview, formatInfo.Extension, galleryMeta, hooks)
 }
 
 func buildProviderEditUploads(editSubmit *provider.ResolvedEditSubmit, imageSources []ImageEditSource, maskSource, markupSource *ImageEditSource) (*EditUploads, error) {

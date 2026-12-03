@@ -1,5 +1,3 @@
-//go:build testhooks
-
 package assistant
 
 import (
@@ -12,6 +10,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/integrations/httpx"
 	assistantschema "github.com/Z1rconium/gpt-image-panel/backend-go/internal/schemas/assistant"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/services/gallery_jobs"
 	ijstore "github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/imagejobs"
@@ -20,10 +19,8 @@ import (
 
 const samplePNGBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAIAAAD91JpzAAAADklEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg=="
 
-func configureMockAssistantRuntime(t *testing.T, st *settingsstore.Store, upstreamURL string) {
+func configureMockAssistantRuntime(t *testing.T, st *settingsstore.Store) {
 	t.Helper()
-	t.Setenv("GO_TEST_REWRITE_EXAMPLE_HOSTS", "1")
-	t.Setenv("GO_TEST_UPSTREAM_ORIGIN", upstreamURL)
 
 	ctx := context.Background()
 	if err := st.SavePromptOptimizerSettings(ctx, settingsstore.PromptOptimizerSettings{
@@ -129,8 +126,8 @@ func TestAssistantEndToEndTextVisionOptimizeAndBatch(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	_, _, st, gal, coord, ij, gj, svc := seedAssistantTestEnv(t, 2)
-	configureMockAssistantRuntime(t, st, srv.URL)
+	_, _, st, gal, coord, ij, gj, svc := seedAssistantTestEnvWithPool(t, 2, httpx.WithTestOrigins(srv.URL, srv.URL))
+	configureMockAssistantRuntime(t, st)
 	ctx := context.Background()
 
 	health := svc.AssistantHealth(ctx, nil)

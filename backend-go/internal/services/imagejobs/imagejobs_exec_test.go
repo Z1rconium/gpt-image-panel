@@ -1,5 +1,3 @@
-//go:build testhooks
-
 package imagejobs
 
 import (
@@ -24,6 +22,7 @@ import (
 	"time"
 
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/utils"
+	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/integrations/httpx"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/schemas/generation"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/services/ssefeed"
 	ijstore "github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/imagejobs"
@@ -131,14 +130,10 @@ func TestDispatcherEndToEndSyncStreamAsyncAndWebhook(t *testing.T) {
 	}))
 	defer fakeSrv.Close()
 
-	t.Setenv("GO_TEST_REWRITE_EXAMPLE_HOSTS", "1")
-	t.Setenv("GO_TEST_UPSTREAM_ORIGIN", fakeSrv.URL)
-	t.Setenv("GO_TEST_WEBHOOK_ORIGIN", fakeSrv.URL)
-
-	svc, database, cfgStore, _ := newTestImageJobsService(t, map[string]string{
+	svc, database, cfgStore, _ := newTestImageJobsServiceWithPool(t, map[string]string{
 		"WEBHOOK_SIGNING_SECRET":               webhookSecret,
 		"IMAGE_JOB_UNIT_POLL_INTERVAL_SECONDS": "0.05",
-	})
+	}, httpx.WithTestOrigins(fakeSrv.URL, fakeSrv.URL))
 	ctx := context.Background()
 	now := utils.UTCNow(time.Now().UTC())
 

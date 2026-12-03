@@ -1,5 +1,3 @@
-//go:build testhooks
-
 package agentclient
 
 import (
@@ -37,12 +35,11 @@ func TestStreamAgentResponseSSERoundtripAndErrors(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	t.Setenv("GO_TEST_REWRITE_EXAMPLE_HOSTS", "1")
-	t.Setenv("GO_TEST_UPSTREAM_ORIGIN", srv.URL)
-
 	cfg, _ := config.Load(func(string) (string, bool) { return "", false })
 	cfgStore := config.NewStore(cfg)
-	cli := NewClient(cfgStore, httpx.NewClientPool(cfg))
+	pool := httpx.NewClientPool(cfg, httpx.WithTestOrigins(srv.URL, srv.URL))
+	defer pool.Close()
+	cli := NewClient(cfgStore, pool)
 
 	mode = "responses-sse"
 	var evs []AgentStreamEvent

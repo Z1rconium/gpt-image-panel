@@ -17,8 +17,6 @@ import (
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/apipaths"
 	domainerr "github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/errors"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/media"
-	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/secrets"
-	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/validators"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/schemas/generation"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/services/webhook"
 	ijstore "github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/imagejobs"
@@ -186,30 +184,21 @@ func (s *Service) Enqueue(
 	if presetName == "" {
 		presetName = "Untitled preset"
 	}
-	apiURL := strings.TrimRight(strings.TrimSpace(preset.APIURL), "/")
-	if apiURL == "" {
-		return generation.GenerateJobResponse{}, &domainerr.DomainError{
-			Status: http.StatusBadRequest,
-			Detail: "API URL not configured. Please set it in Settings.",
-		}
-	}
-	normURL, err := validators.NormalizeUpstreamBaseURL(apiURL)
+	resolved, err := settings.ResolveExecutablePreset(cfg, preset, st.UpstreamSocks5Proxy, settings.PresetResolveOptions{
+		APIKeyLabel:    "API key",
+		APIURLRequired: true,
+		IncludeProxy:   true,
+	})
 	if err != nil {
+		if errors.Is(err, settings.ErrPresetAPIURLMissing) {
+			return generation.GenerateJobResponse{}, &domainerr.DomainError{
+				Status: http.StatusBadRequest,
+				Detail: "API URL not configured. Please set it in Settings.",
+			}
+		}
 		return generation.GenerateJobResponse{}, &domainerr.DomainError{Status: http.StatusBadRequest, Detail: err.Error(), Err: err}
 	}
-
-	reg, err := secrets.NewRegistry(cfg, nil)
-	if err != nil {
-		return generation.GenerateJobResponse{}, err
-	}
-	if _, err := reg.ResolveSecretReference(preset.APIKey, secrets.PurposeUpstreamAPI, normURL, "API key"); err != nil {
-		return generation.GenerateJobResponse{}, &domainerr.DomainError{Status: http.StatusBadRequest, Detail: err.Error(), Err: err}
-	}
-	if strings.TrimSpace(st.UpstreamSocks5Proxy) != "" {
-		if _, err := reg.ResolveSecretReference(st.UpstreamSocks5Proxy, secrets.PurposeUpstreamProxy, "", "SOCKS5 proxy"); err != nil {
-			return generation.GenerateJobResponse{}, &domainerr.DomainError{Status: http.StatusBadRequest, Detail: err.Error(), Err: err}
-		}
-	}
+	_ = resolved
 
 	rawWH := st.WebhookURL
 	if req.WebhookURL != nil && strings.TrimSpace(*req.WebhookURL) != "" {

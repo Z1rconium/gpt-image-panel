@@ -13,18 +13,12 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/api/middleware"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/config"
-	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/utils"
-	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/integrations/r2"
 	galleryschema "github.com/Z1rconium/gpt-image-panel/backend-go/internal/schemas/gallery"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/services/gallery_archive"
 	galleryjobs "github.com/Z1rconium/gpt-image-panel/backend-go/internal/services/gallery_jobs"
-	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/coordination"
-	gallerystore "github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/gallery"
-	settingsstore "github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/settings"
 )
 
 const exportFileStreamChunkSize = 1024 * 1024
@@ -32,29 +26,12 @@ const exportFileStreamChunkSize = 1024 * 1024
 // GalleryTasksHandler serves the 18 P3 gallery task, download-all, import, and SSE endpoints.
 type GalleryTasksHandler struct {
 	cfgStore *config.Store
-	coord    *coordination.Store
-	gallery  *gallerystore.Store
-	settings *settingsstore.Store
 	jobs     *galleryjobs.Service
-	nowFn    func() time.Time
 }
 
 // NewGalleryTasksHandler constructs a GalleryTasksHandler.
-func NewGalleryTasksHandler(
-	cfgStore *config.Store,
-	coord *coordination.Store,
-	gallery *gallerystore.Store,
-	settings *settingsstore.Store,
-	jobs *galleryjobs.Service,
-) *GalleryTasksHandler {
-	return &GalleryTasksHandler{
-		cfgStore: cfgStore,
-		coord:    coord,
-		gallery:  gallery,
-		settings: settings,
-		jobs:     jobs,
-		nowFn:    func() time.Time { return time.Now().UTC() },
-	}
+func NewGalleryTasksHandler(cfgStore *config.Store, jobs *galleryjobs.Service) *GalleryTasksHandler {
+	return &GalleryTasksHandler{cfgStore: cfgStore, jobs: jobs}
 }
 
 func (h *GalleryTasksHandler) streamJobEvents(w http.ResponseWriter, r *http.Request, kind string) {
@@ -67,26 +44,7 @@ func (h *GalleryTasksHandler) streamJobEvents(w http.ResponseWriter, r *http.Req
 
 // CreateDirectExportJob handles POST /api/gallery/direct-export-jobs.
 func (h *GalleryTasksHandler) CreateDirectExportJob(w http.ResponseWriter, r *http.Request) {
-	count, err := h.gallery.GetGalleryCount(r.Context(), nil)
-	if err != nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusInternalServerError, "internal_error", "Internal Server Error", nil)
-		return
-	}
-	if count == 0 {
-		hasAssets, aErr := h.gallery.HasAssetCollections(r.Context())
-		if aErr != nil {
-			writeRouteError(w, r, h.cfgStore, http.StatusInternalServerError, "internal_error", "Internal Server Error", nil)
-			return
-		}
-		if !hasAssets {
-			writeRouteError(w, r, h.cfgStore, http.StatusNotFound, "", "No images in gallery", nil)
-			return
-		}
-	}
-	job, err := h.jobs.ReserveDirectExportSlot(r.Context(), "gpt-images", count, "queued", "Waiting for direct gallery ZIP download", map[string]any{
-		"ids":             nil,
-		"filename_prefix": "gpt-images",
-	})
+	job, err := h.jobs.StartDirectExport(r.Context())
 	if err != nil {
 		writeServiceError(w, r, h.cfgStore, err)
 		return
@@ -125,110 +83,11 @@ func (h *GalleryTasksHandler) CreateExportJob(w http.ResponseWriter, r *http.Req
 		req = decoded
 	}
 
-	var filenamePrefix string
-	var requestedCount int
-	var payload map[string]any
-
-	switch {
-	case req.CollectionID != nil && *req.CollectionID != "":
-		colID := *req.CollectionID
-		col, err := h.gallery.GetGalleryCollection(r.Context(), colID)
-		if err != nil {
-			writeRouteError(w, r, h.cfgStore, http.StatusInternalServerError, "internal_error", "Internal Server Error", nil)
-			return
-		}
-		if col == nil {
-			writeRouteError(w, r, h.cfgStore, http.StatusNotFound, "", "Collection not found", nil)
-			return
-		}
-		filters := &gallerystore.Filters{CollectionID: colID}
-		cnt, err := h.gallery.GetGalleryCount(r.Context(), filters)
-		if err != nil {
-			writeRouteError(w, r, h.cfgStore, http.StatusInternalServerError, "internal_error", "Internal Server Error", nil)
-			return
-		}
-		if cnt <= 0 && (col.AssetAlias == nil || *col.AssetAlias == "") {
-			writeRouteError(w, r, h.cfgStore, http.StatusNotFound, "", "Collection is empty", nil)
-			return
-		}
-		requestedCount = cnt
-		filenamePrefix = "gpt-images-" + galleryjobs.CollectionFilenameSlug(col.Name)
-		payload = map[string]any{
-			"ids":             nil,
-			"filters":         map[string]any{"collection_id": colID},
-			"filename_prefix": filenamePrefix,
-			"collection":      map[string]any{"id": col.ID, "name": col.Name},
-		}
-	case req.SelectionToken != nil && *req.SelectionToken != "":
-		filters, rawFilters, err := h.jobs.ResolveSelectionToken(r.Context(), *req.SelectionToken)
-		if err != nil {
-			writeServiceError(w, r, h.cfgStore, err)
-			return
-		}
-		cnt, err := h.gallery.GetGalleryCount(r.Context(), filters)
-		if err != nil {
-			writeRouteError(w, r, h.cfgStore, http.StatusInternalServerError, "internal_error", "Internal Server Error", nil)
-			return
-		}
-		if cnt <= 0 {
-			writeRouteError(w, r, h.cfgStore, http.StatusNotFound, "", "Gallery entries not found", nil)
-			return
-		}
-		requestedCount = cnt
-		filenamePrefix = "gpt-images-selected"
-		payload = map[string]any{
-			"ids":             nil,
-			"selection_token": *req.SelectionToken,
-			"filters":         rawFilters,
-			"filename_prefix": filenamePrefix,
-		}
-	case len(req.IDs) > 0:
-		entries, err := h.gallery.GetGalleryEntriesByIDs(r.Context(), req.IDs)
-		if err != nil {
-			writeRouteError(w, r, h.cfgStore, http.StatusInternalServerError, "internal_error", "Internal Server Error", nil)
-			return
-		}
-		if len(entries) == 0 {
-			writeRouteError(w, r, h.cfgStore, http.StatusNotFound, "", "Gallery entries not found", nil)
-			return
-		}
-		requestedCount = len(req.IDs)
-		filenamePrefix = "gpt-images-selected"
-		payload = map[string]any{
-			"ids":             req.IDs,
-			"filename_prefix": filenamePrefix,
-		}
-	default:
-		cnt, err := h.gallery.GetGalleryCount(r.Context(), nil)
-		if err != nil {
-			writeRouteError(w, r, h.cfgStore, http.StatusInternalServerError, "internal_error", "Internal Server Error", nil)
-			return
-		}
-		if cnt == 0 {
-			hasAssets, aErr := h.gallery.HasAssetCollections(r.Context())
-			if aErr != nil {
-				writeRouteError(w, r, h.cfgStore, http.StatusInternalServerError, "internal_error", "Internal Server Error", nil)
-				return
-			}
-			if !hasAssets {
-				writeRouteError(w, r, h.cfgStore, http.StatusNotFound, "", "No images in gallery", nil)
-				return
-			}
-		}
-		requestedCount = cnt
-		filenamePrefix = "gpt-images"
-		payload = map[string]any{
-			"ids":             nil,
-			"filename_prefix": filenamePrefix,
-		}
-	}
-
-	job, err := h.jobs.ReserveExportJob(r.Context(), filenamePrefix, requestedCount, payload)
+	job, err := h.jobs.StartExport(r.Context(), req)
 	if err != nil {
 		writeServiceError(w, r, h.cfgStore, err)
 		return
 	}
-	h.jobs.Kick(galleryjobs.KindExport)
 	middleware.WriteJSON(w, http.StatusAccepted, galleryjobs.BuildExportPayload(job))
 }
 
@@ -305,16 +164,6 @@ func (h *GalleryTasksHandler) DownloadExportJob(w http.ResponseWriter, r *http.R
 
 // CreateSyncJob handles POST /api/gallery/sync-jobs (optional JSON body).
 func (h *GalleryTasksHandler) CreateSyncJob(w http.ResponseWriter, r *http.Request) {
-	count, err := h.gallery.GetGalleryCount(r.Context(), nil)
-	if err != nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusInternalServerError, "internal_error", "Internal Server Error", nil)
-		return
-	}
-	if count == 0 {
-		writeRouteError(w, r, h.cfgStore, http.StatusNotFound, "", "No images in gallery", nil)
-		return
-	}
-
 	raw, ok := readJSONBody(w, r, h.cfgStore)
 	if !ok {
 		return
@@ -329,37 +178,11 @@ func (h *GalleryTasksHandler) CreateSyncJob(w http.ResponseWriter, r *http.Reque
 		req = decoded
 	}
 
-	rawSettings, err := h.settings.LoadR2BackupSettings(r.Context())
-	if err != nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusInternalServerError, "internal_error", "Internal Server Error", nil)
-		return
-	}
-	cfg := h.cfgStore.Load()
-	eff, err := r2.ResolveBackupSettings(r.Context(), cfg, rawSettings, true, true, nil)
-	if err != nil {
-		var cfgErr *r2.ConfigurationError
-		if errors.As(err, &cfgErr) {
-			writeRouteError(w, r, h.cfgStore, http.StatusBadRequest, "", cfgErr.Message, nil)
-			return
-		}
-		writeRouteError(w, r, h.cfgStore, http.StatusBadRequest, "", err.Error(), nil)
-		return
-	}
-
-	totalCount, err := h.gallery.CountGalleryR2SyncRows(r.Context(), eff.KeyPrefix, req.FullReconcile, "")
-	if err != nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusInternalServerError, "internal_error", "Internal Server Error", nil)
-		return
-	}
-	job, err := h.jobs.ReserveSyncJob(r.Context(), totalCount, map[string]any{
-		"full_reconcile": req.FullReconcile,
-		"dry_run":        req.DryRun,
-	})
+	job, err := h.jobs.StartSync(r.Context(), req)
 	if err != nil {
 		writeServiceError(w, r, h.cfgStore, err)
 		return
 	}
-	h.jobs.Kick(galleryjobs.KindSync)
 	middleware.WriteJSON(w, http.StatusAccepted, galleryjobs.BuildSyncPayload(job))
 }
 
@@ -426,70 +249,11 @@ func (h *GalleryTasksHandler) DownloadAll(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	galleryCount, err := h.gallery.GetGalleryCount(r.Context(), nil)
-	if err != nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusInternalServerError, "internal_error", "Internal Server Error", nil)
-		return
-	}
-	directJob, err := h.jobs.GetJob(r.Context(), galleryjobs.KindExportDirect, exportJobID)
+	rows, galleryCount, directJob, err := h.jobs.PrepareDirectDownload(r.Context(), exportJobID)
 	if err != nil {
 		writeServiceError(w, r, h.cfgStore, err)
 		return
 	}
-	if directJob.Status != "running" || directJob.Stage == nil || *directJob.Stage != "queued" {
-		writeRouteError(w, r, h.cfgStore, http.StatusConflict, "", "Direct gallery export job is already active or finished", nil)
-		return
-	}
-
-	if galleryCount == 0 {
-		hasAssets, aErr := h.gallery.HasAssetCollections(r.Context())
-		if aErr != nil {
-			writeRouteError(w, r, h.cfgStore, http.StatusInternalServerError, "internal_error", "Internal Server Error", nil)
-			return
-		}
-		if !hasAssets {
-			errMsg := "No images in gallery"
-			upd, _ := h.coord.UpdateGalleryJob(r.Context(), exportJobID, h.jobs.TerminalUpdate("error", "error", errMsg, &errMsg, nil), "", h.nowFn().UTC(), "fail_direct_export_empty")
-			if upd != nil {
-				h.jobs.PublishJobSSE(upd)
-			}
-			writeRouteError(w, r, h.cfgStore, http.StatusNotFound, "", "No images in gallery", nil)
-			return
-		}
-	}
-
-	now := h.nowFn().UTC()
-	nowStr := utils.UTCNow(now)
-	expStr := utils.UTCNow(now.Add(time.Duration(galleryjobs.DirectExportSlotLeaseSeconds) * time.Second))
-	updatedJob, err := h.coord.UpdateGalleryJob(r.Context(), exportJobID, map[string]any{
-		"status":           "running",
-		"stage":            "preparing",
-		"message":          "Preparing gallery ZIP entries",
-		"progress":         0,
-		"requested_count":  galleryCount,
-		"started_at":       nowStr,
-		"lease_expires_at": expStr,
-		"error":            nil,
-	}, "", now, "prepare_direct_export_job")
-	if err == nil && updatedJob != nil {
-		directJob = updatedJob
-		h.jobs.PublishJobSSE(directJob)
-	}
-
-	var rows []gallerystore.ExportRow
-	if err := h.gallery.IterGalleryExportRows(r.Context(), nil, func(row gallerystore.ExportRow) error {
-		rows = append(rows, row)
-		return nil
-	}); err != nil {
-		errMsg := err.Error()
-		upd, _ := h.coord.UpdateGalleryJob(context.Background(), exportJobID, h.jobs.TerminalUpdate("error", "error", "Failed to build ZIP archive", &errMsg, nil), "", h.nowFn().UTC(), "fail_direct_export_iter")
-		if upd != nil {
-			h.jobs.PublishJobSSE(upd)
-		}
-		writeRouteError(w, r, h.cfgStore, http.StatusInternalServerError, "internal_error", "Internal Server Error", nil)
-		return
-	}
-
 	h.jobs.StreamDirectExportZip(r.Context(), w, rows, "gpt-images", galleryarchive.ExportOptions{
 		RequestedCount:          int64(galleryCount),
 		IncludeEmptyCollections: true,
@@ -504,12 +268,6 @@ func (h *GalleryTasksHandler) ImportArchive(w http.ResponseWriter, r *http.Reque
 		writeRouteError(w, r, h.cfgStore, http.StatusUnprocessableEntity, "validation_error", "archive file is required", nil)
 		return
 	}
-
-	cfg := h.cfgStore.Load()
-	reservationBytes := int64(max(0, cfg.ImportArchiveMaxMB)) * 1024 * 1024
-	maxTotalBytes := int64(max(1, cfg.ImportTempReservationMaxMB)) * 1024 * 1024
-	perIPLimit := max(1, cfg.ImportUploadsPerIPPerMinute)
-	ttlSec := max(30, cfg.ImportUploadReservationTTLSeconds)
 
 	mr := multipart.NewReader(r.Body, params["boundary"])
 	var archivePart *multipart.Part
@@ -536,79 +294,10 @@ func (h *GalleryTasksHandler) ImportArchive(w http.ResponseWriter, r *http.Reque
 	}
 	defer func() { _ = archivePart.Close() }()
 
-	reservationID := utils.NewCorrelationID()
-	now := h.nowFn().UTC()
-	exp := now.Add(time.Duration(ttlSec) * time.Second)
-	clientIP := middleware.ClientIPFromContext(r.Context())
-	reserved, reason, err := h.coord.ReserveImportUploadCapacity(
-		r.Context(), reservationID, clientIP, reservationBytes, maxTotalBytes, perIPLimit, exp, now,
-	)
-	if err != nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusInternalServerError, "internal_error", "Internal Server Error", nil)
-		return
-	}
-	if !reserved {
-		if reason == "ip_rate" {
-			writeRouteError(w, r, h.cfgStore, http.StatusTooManyRequests, "", "Too many import uploads from this IP", nil)
-			return
-		}
-		writeRouteError(w, r, h.cfgStore, http.StatusTooManyRequests, "", "Import temporary storage is full", nil)
-		return
-	}
-
-	importDir := galleryjobs.TrustedJobDir(cfg, galleryjobs.KindImport)
-	var tempPath string
-	committed := false
-	defer func() {
-		if !committed {
-			_, _ = h.coord.ReleaseImportUploadReservation(context.Background(), reservationID, h.nowFn().UTC())
-			if tempPath != "" {
-				_ = os.Remove(tempPath)
-			}
-		}
-	}()
-
-	var uploadedSize int64
-	tempPath, uploadedSize, err = galleryarchive.StreamUploadToTempfile(archivePart, reservationBytes, importDir)
+	job, err := h.jobs.StageImportArchive(r.Context(), archivePart, uploadFilename, middleware.ClientIPFromContext(r.Context()))
 	if err != nil {
 		writeServiceError(w, r, h.cfgStore, err)
 		return
 	}
-	_, _ = h.coord.ResizeImportUploadReservation(r.Context(), reservationID, uploadedSize, h.nowFn().UTC())
-
-	totalCount, err := galleryarchive.CountImportGalleryEntries(tempPath, cfg)
-	if err != nil {
-		writeServiceError(w, r, h.cfgStore, err)
-		return
-	}
-	if totalCount <= 0 {
-		cols, cErr := galleryarchive.ReadArchiveCollections(tempPath, cfg)
-		if cErr != nil {
-			writeServiceError(w, r, h.cfgStore, cErr)
-			return
-		}
-		hasItems := false
-		for _, c := range cols {
-			if len(c.ImageIDs) > 0 {
-				hasItems = true
-				break
-			}
-		}
-		if len(cols) == 0 || hasItems {
-			writeRouteError(w, r, h.cfgStore, http.StatusBadRequest, "", "No importable images found", nil)
-			return
-		}
-	}
-
-	job, err := h.jobs.ReserveImportJob(r.Context(), tempPath, totalCount, map[string]any{
-		"filename":       uploadFilename,
-		"reservation_id": reservationID,
-	})
-	if err != nil {
-		writeServiceError(w, r, h.cfgStore, err)
-		return
-	}
-	committed = true
-	h.jobs.Kick(galleryjobs.KindImport)
 	middleware.WriteJSON(w, http.StatusAccepted, galleryjobs.BuildImportPayload(job))
 }

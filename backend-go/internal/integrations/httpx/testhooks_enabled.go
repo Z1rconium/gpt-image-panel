@@ -20,32 +20,7 @@ func RewriteTestURL(rawURL string) string {
 	if os.Getenv("GO_TEST_REWRITE_EXAMPLE_HOSTS") == "" {
 		return rawURL
 	}
-	u, err := url.Parse(rawURL)
-	if err != nil {
-		return rawURL
-	}
-	host := strings.ToLower(u.Hostname())
-	var targetEnv string
-	switch host {
-	case "api.example.com", "cdn.example.com":
-		targetEnv = strings.TrimSpace(os.Getenv("GO_TEST_UPSTREAM_ORIGIN"))
-	case "hooks.example.com":
-		targetEnv = strings.TrimSpace(os.Getenv("GO_TEST_WEBHOOK_ORIGIN"))
-	}
-	if targetEnv == "" {
-		return rawURL
-	}
-	target, err := url.Parse(targetEnv)
-	if err != nil {
-		return rawURL
-	}
-	u.Scheme = target.Scheme
-	u.Host = target.Host
-	basePath := strings.TrimRight(target.Path, "/")
-	if basePath != "" {
-		u.Path = basePath + u.Path
-	}
-	return u.String()
+	return RewriteExampleHostURL(rawURL, os.Getenv("GO_TEST_UPSTREAM_ORIGIN"), os.Getenv("GO_TEST_WEBHOOK_ORIGIN"))
 }
 
 // IsTestLoopbackAllowed reports whether addr matches one of the explicit test origins

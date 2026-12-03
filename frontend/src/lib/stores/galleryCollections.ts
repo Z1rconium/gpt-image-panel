@@ -30,7 +30,7 @@ function jsonRequest(method: string, body?: unknown): RequestInit {
   };
 }
 
-function createGalleryCollectionsStore() {
+export function createGalleryCollectionsStore(gallery = galleryStore) {
   const { subscribe, update } = writable<GalleryCollectionsState>(initialState);
   let loadPromise: Promise<void> | null = null;
 
@@ -112,7 +112,7 @@ function createGalleryCollectionsStore() {
   async function remove(id: string) {
     await apiFetch(`/api/gallery/collections/${encodeURIComponent(id)}`, { method: 'DELETE' }, 'deleting collection');
     update((current) => ({ ...current, collections: current.collections.filter((item) => item.id !== id) }));
-    if (get(galleryStore).filters.collectionId === id) galleryStore.updateFilter('collectionId', '');
+    if (get(gallery).filters.collectionId === id) gallery.updateFilter('collectionId', '');
   }
 
   /** Optimistic reorder; rolls back to the server order if the save fails. */
@@ -146,9 +146,9 @@ function createGalleryCollectionsStore() {
       add ? 'adding images to collection' : 'removing images from collection'
     );
     replaceCollection(result.collection);
-    const galleryState = get(galleryStore);
+    const galleryState = get(gallery);
     if (result.changed_count && galleryState.filters.collectionId === id) {
-      await galleryStore.loadGallery(galleryState.page);
+      await gallery.loadGallery(galleryState.page);
     }
     return result;
   }

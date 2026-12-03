@@ -3,13 +3,77 @@ package db
 import (
 	"context"
 	"database/sql"
+	"os"
+	"reflect"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/config"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/secrets"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/utils"
 )
+
+// OverallConfigReloader owns baseCfg projection, SQLite overall_config_values reloads, and hot-reload listeners.
+type OverallConfigReloader struct {
+	db        *DB
+	baseCfg   *config.Config
+	cfgStore  *config.Store
+	lookupEnv func(string) string
+	mu        sync.Mutex
+	onChange  []func(*config.Config)
+}
+
+// NewOverallConfigReloader constructs an OverallConfigReloader bound to database, baseCfg, and cfgStore.
+func NewOverallConfigReloader(database *DB, baseCfg *config.Config, cfgStore *config.Store) *OverallConfigReloader {
+	return &OverallConfigReloader{
+		db:        database,
+		baseCfg:   baseCfg.Clone(),
+		cfgStore:  cfgStore,
+		lookupEnv: os.Getenv,
+	}
+}
+
+// WithLookupEnv overrides the environment lookup used during config row projection (for tests).
+func (r *OverallConfigReloader) WithLookupEnv(fn func(string) string) *OverallConfigReloader {
+	if fn != nil {
+		r.lookupEnv = fn
+	}
+	return r
+}
+
+// OnChange registers a callback invoked after cfgStore swaps in an updated config.
+func (r *OverallConfigReloader) OnChange(fn func(*config.Config)) {
+	if fn == nil {
+		return
+	}
+	r.mu.Lock()
+	r.onChange = append(r.onChange, fn)
+	r.mu.Unlock()
+}
+
+// Reload reads overall_config_values from SQLite, swaps cfgStore if changed, and notifies listeners.
+func (r *OverallConfigReloader) Reload(ctx context.Context, includeRestartRequired bool) error {
+	if r == nil || r.db == nil || r.cfgStore == nil {
+		return nil
+	}
+	rows, err := r.db.ListOverallConfigValues(ctx)
+	if err != nil {
+		return err
+	}
+	updated := config.ApplyOverallConfigRows(r.baseCfg, rows, includeRestartRequired, false, r.lookupEnv)
+	cur := r.cfgStore.Load()
+	if !reflect.DeepEqual(cur, updated) {
+		r.cfgStore.Swap(updated)
+		r.mu.Lock()
+		cbs := append([]func(*config.Config){}, r.onChange...)
+		r.mu.Unlock()
+		for _, fn := range cbs {
+			fn(updated)
+		}
+	}
+	return nil
+}
 
 // ListOverallConfigValues reads all rows from overall_config_values.
 func (d *DB) ListOverallConfigValues(ctx context.Context) (map[string]config.OverallConfigRow, error) {

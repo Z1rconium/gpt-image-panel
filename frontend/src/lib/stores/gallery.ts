@@ -2,7 +2,7 @@ import { get, writable } from 'svelte/store';
 import { apiFetch } from '$lib/api/client';
 import { t } from '$lib/i18n';
 import { confirmStore } from '$lib/stores/confirm';
-import { createGalleryActions } from '$lib/stores/galleryActions';
+import type { DeferredGalleryActions } from '$lib/stores/galleryDeferredActions';
 import {
   buildGalleryParams,
   defaultGalleryFilters,
@@ -719,15 +719,22 @@ function createGalleryStore() {
     setOperationStatus(null);
   }
 
-  const galleryActions = createGalleryActions({
-    getState: () => state,
-    loadGallery,
-    patchGalleryEntries,
-    clearSelection,
-    setOperationStatus,
-    clearPendingSingleDeletes,
-    registerAbortController
-  });
+  let deferredActions: Promise<DeferredGalleryActions> | null = null;
+
+  function loadDeferredActions() {
+    deferredActions ??= import('$lib/stores/galleryDeferredActions').then(({ createDeferredGalleryActions }) =>
+      createDeferredGalleryActions({
+        getState: () => state,
+        loadGallery,
+        patchGalleryEntries,
+        clearSelection,
+        setOperationStatus,
+        clearPendingSingleDeletes,
+        registerAbortController
+      })
+    );
+    return deferredActions;
+  }
 
   return {
     subscribe,
@@ -743,7 +750,36 @@ function createGalleryStore() {
     selectFiltered,
     clearSelection,
     selectedBatchRequestBody,
-    ...galleryActions,
+    async uploadToNodeImage(...args: Parameters<DeferredGalleryActions['uploadToNodeImage']>) {
+      return (await loadDeferredActions()).uploadToNodeImage(...args);
+    },
+    async batchUploadToNodeImage(...args: Parameters<DeferredGalleryActions['batchUploadToNodeImage']>) {
+      return (await loadDeferredActions()).batchUploadToNodeImage(...args);
+    },
+    async batchFavorite(...args: Parameters<DeferredGalleryActions['batchFavorite']>) {
+      return (await loadDeferredActions()).batchFavorite(...args);
+    },
+    async batchDelete(...args: Parameters<DeferredGalleryActions['batchDelete']>) {
+      return (await loadDeferredActions()).batchDelete(...args);
+    },
+    async batchDownload(...args: Parameters<DeferredGalleryActions['batchDownload']>) {
+      return (await loadDeferredActions()).batchDownload(...args);
+    },
+    async exportCollection(...args: Parameters<DeferredGalleryActions['exportCollection']>) {
+      return (await loadDeferredActions()).exportCollection(...args);
+    },
+    async exportArchive(...args: Parameters<DeferredGalleryActions['exportArchive']>) {
+      return (await loadDeferredActions()).exportArchive(...args);
+    },
+    async syncGallery(...args: Parameters<DeferredGalleryActions['syncGallery']>) {
+      return (await loadDeferredActions()).syncGallery(...args);
+    },
+    async deleteAll(...args: Parameters<DeferredGalleryActions['deleteAll']>) {
+      return (await loadDeferredActions()).deleteAll(...args);
+    },
+    async importArchive(...args: Parameters<DeferredGalleryActions['importArchive']>) {
+      return (await loadDeferredActions()).importArchive(...args);
+    },
     toggleFavorite,
     deleteImage,
     cancelPendingSingleDelete,
@@ -751,4 +787,5 @@ function createGalleryStore() {
   };
 }
 
+export { createGalleryStore };
 export const galleryStore = createGalleryStore();

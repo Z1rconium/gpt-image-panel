@@ -6,6 +6,7 @@ import {
   initialEditSourceState,
   type EditGalleryReferenceSource
 } from '$lib/stores/editSource';
+import { createGenerationSession } from '$lib/features/workspace/generationSession';
 import { previewStore } from '$lib/stores/preview';
 import { initialPromptFormState } from '$lib/utils/promptFormTypes';
 
@@ -29,11 +30,31 @@ const reference = (id: string): EditGalleryReferenceSource => ({
   height: 10
 });
 
+function makeSession(hooks: {
+  trackJob?: (jobId: string, meta?: { streaming?: boolean; status?: string }) => void;
+  releaseJobs?: () => void;
+  releaseJob?: (jobId: string) => void;
+} = {}) {
+  return createGenerationSession({
+    preview: previewStore,
+    jobs: {
+      trackJob: (jobId, _onJob, _onErr, _onPreview, meta) => hooks.trackJob?.(jobId, meta),
+      closeActiveJobSource: () => hooks.releaseJobs?.(),
+      untrackJob: (jobId) => hooks.releaseJob?.(jobId),
+      refreshIfFeedUnhealthy: async () => {},
+      markHistoryStale: () => {}
+    },
+    onGalleryRefresh: () => {},
+    onShowNewGalleryToast: () => {},
+    isGalleryFirstPage: () => true
+  });
+}
+
 async function submit(form: Partial<typeof initialPromptFormState> = {}) {
-  const ok = await previewStore.editImage(
+  const session = makeSession();
+  const ok = await session.submitEdit(
     { ...initialPromptFormState, prompt: 'make it blue', ...form },
-    get(editSourceStore),
-    { trackJob: () => {} }
+    get(editSourceStore)
   );
   const [endpoint, init] = apiFetchMock.mock.calls[0] ?? [];
   const entries = init?.body instanceof FormData ? [...init.body.entries()] : [];
@@ -161,11 +182,9 @@ describe('edit tracking ownership', () => {
     const trackJob = vi.fn();
     const releaseJobs = vi.fn();
     const releaseJob = vi.fn();
+    const session = makeSession({ trackJob, releaseJobs, releaseJob });
     apiFetchMock.mockResolvedValueOnce({ job_id: 'job-gen', status: 'queued', stage: 'queued', operation: 'generation' } as never);
-    await previewStore.generateImage(
-      { ...initialPromptFormState, prompt: 'generate first' },
-      { trackJob, releaseJobs, releaseJob }
-    );
+    await session.submitGenerate({ ...initialPromptFormState, prompt: 'generate first' });
     expect(trackJob).toHaveBeenCalledWith('job-gen', { streaming: false, status: 'queued' });
     // The previous test left its edit result in the group; the first generation
     // after an edit starts a fresh group and releases every tracked job.
@@ -174,11 +193,7 @@ describe('edit tracking ownership', () => {
 
     editSourceStore.addFiles([makeFile('source.png')], () => {});
     apiFetchMock.mockResolvedValueOnce({ job_id: 'job-edit', status: 'queued', stage: 'queued', operation: 'edit' } as never);
-    await previewStore.editImage(
-      { ...initialPromptFormState, prompt: 'make it blue' },
-      get(editSourceStore),
-      { trackJob, releaseJobs, releaseJob }
-    );
+    await session.submitEdit({ ...initialPromptFormState, prompt: 'make it blue' }, get(editSourceStore));
 
     expect(releaseJob.mock.calls).toEqual([['job-gen']]);
     expect(releaseJobs.mock.calls.length).toBe(0);

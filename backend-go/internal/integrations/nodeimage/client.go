@@ -20,6 +20,7 @@ import (
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/redaction"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/secrets"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/integrations/httpx"
+	settingsschema "github.com/Z1rconium/gpt-image-panel/backend-go/internal/schemas/settings"
 )
 
 const (
@@ -88,17 +89,9 @@ func NewClient(uploadURL string, httpClient *http.Client) *Client {
 }
 
 // ResolveSettings resolves and validates NodeImage settings and API key secret references.
-func ResolveSettings(cfg *config.Config, settings map[string]any, requireEnabled bool) (EffectiveSettings, error) {
-	enabled := false
-	rawKey := ""
-	if settings != nil {
-		if b, ok := settings["enabled"].(bool); ok {
-			enabled = b
-		}
-		if s, ok := settings["api_key"].(string); ok {
-			rawKey = strings.TrimSpace(s)
-		}
-	}
+func ResolveSettings(cfg *config.Config, settings settingsschema.NodeImageSettings, requireEnabled bool) (EffectiveSettings, error) {
+	enabled := settings.Enabled
+	rawKey := strings.TrimSpace(settings.APIKey)
 	if requireEnabled && !enabled {
 		return EffectiveSettings{}, &ConfigurationError{Message: "NodeImage upload is disabled."}
 	}

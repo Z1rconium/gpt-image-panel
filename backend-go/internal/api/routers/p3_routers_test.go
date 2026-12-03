@@ -107,7 +107,7 @@ func seedRouterImage(t *testing.T, database *db.DB, cfg *config.Config, id, prom
 }
 
 func TestP3CollectionsBatchAndTasksHandlers(t *testing.T) {
-	cfgStore, database, coord, gal, setStore, jobs := newP3RouterHarness(t)
+	cfgStore, database, _, gal, setStore, jobs := newP3RouterHarness(t)
 	cfg := cfgStore.Load()
 	seedRouterImage(t, database, cfg, "r1", "one", "r1.png")
 	seedRouterImage(t, database, cfg, "r2", "two", "r2.png")
@@ -127,8 +127,8 @@ func TestP3CollectionsBatchAndTasksHandlers(t *testing.T) {
 
 	galH := NewGalleryHandler(cfgStore, gal, nil, nil, WithGallerySettings(setStore), WithGalleryNodeImageClient(niClient))
 	colH := NewCollectionsHandler(cfgStore, gal, jobs)
-	batchH := NewGalleryBatchHandler(cfgStore, gal, setStore, jobs, nil)
-	taskH := NewGalleryTasksHandler(cfgStore, coord, gal, setStore, jobs)
+	batchH := NewGalleryBatchHandler(cfgStore, jobs, nil)
+	taskH := NewGalleryTasksHandler(cfgStore, jobs)
 
 	// 1. Create collection & add item & update favorite
 	req := httptest.NewRequest(http.MethodPost, "/api/gallery/collections", strings.NewReader(`{"name":"Album A"}`))

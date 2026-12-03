@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	settingsschema "github.com/Z1rconium/gpt-image-panel/backend-go/internal/schemas/settings"
 )
 
 type fakeS3Client struct {
@@ -125,13 +127,13 @@ func TestSyncGalleryToR2Modes(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(dir, "exists_remote.png"), []byte("1234"), 0o600)
 	_ = os.WriteFile(filepath.Join(dir, "new_upload.png"), []byte("123456"), 0o600)
 
-	settings := map[string]any{
-		"enabled":           true,
-		"endpoint_url":      "https://example.invalid",
-		"bucket_name":       "bucket",
-		"access_key_id":     "ak",
-		"secret_access_key": "sk",
-		"key_prefix":        "gal",
+	settings := settingsschema.R2BackupSettings{
+		Enabled:         true,
+		EndpointURL:     "https://example.invalid",
+		BucketName:      "bucket",
+		AccessKeyID:     "ak",
+		SecretAccessKey: "sk",
+		KeyPrefix:       "gal",
 	}
 
 	fake := &fakeS3Client{objects: map[string]string{"gal/exists_remote.png": "etag1"}}

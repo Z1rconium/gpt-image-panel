@@ -2,6 +2,7 @@
   import { dialogIn, dialogOut, overlayIn, overlayOut } from '$lib/motion';
   import { dialog } from '$lib/actions/dialog';
   import { t } from '$lib/i18n';
+  import { previewPresetImport } from '$lib/api/settings';
   import { settingsStore } from '$lib/stores/settings';
   import { uiStore } from '$lib/stores/ui';
   import type {
@@ -47,7 +48,7 @@
     previewing = true;
     errorMessage = '';
     try {
-      const result = await settingsStore.previewPresetImport(packageValue);
+      const result = await previewPresetImport(packageValue);
       preview = result;
       parsedPackage = packageValue;
       actions = {};

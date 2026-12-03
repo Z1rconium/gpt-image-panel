@@ -3,12 +3,15 @@ package httpx
 import (
 	"context"
 	"fmt"
+	"net"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/config"
+	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/validators"
 	"golang.org/x/sync/semaphore"
 )
 
@@ -34,12 +37,51 @@ type TimeoutSpec struct {
 	ResponseHeader time.Duration
 }
 
+// PoolOption configures ClientPool transport and test-adapter behavior.
+type PoolOption func(*ClientPool)
+
+// WithAllowLoopbackTest permits dialing loopback HTTP/HTTPS hosts on transports created by this pool.
+func WithAllowLoopbackTest(allow bool) PoolOption {
+	return func(p *ClientPool) {
+		p.allowLoopbackTest = allow
+	}
+}
+
+// WithLookupIPAddr injects a custom DNS resolver into transports and URL validation on this pool.
+func WithLookupIPAddr(fn func(context.Context, string) ([]net.IPAddr, error)) PoolOption {
+	return func(p *ClientPool) {
+		p.lookupIPAddr = fn
+	}
+}
+
+// WithHostRewrite injects a URL rewrite hook applied before outgoing URL validation.
+func WithHostRewrite(fn func(string) string) PoolOption {
+	return func(p *ClientPool) {
+		p.hostRewrite = fn
+	}
+}
+
+// WithTestOrigins configures explicit local httptest origins for example.com hosts and enables loopback dialing.
+func WithTestOrigins(upstreamOrigin, webhookOrigin string) PoolOption {
+	return func(p *ClientPool) {
+		p.allowLoopbackTest = true
+		p.hostRewrite = func(rawURL string) string {
+			return RewriteExampleHostURL(rawURL, upstreamOrigin, webhookOrigin)
+		}
+		p.testOrigins = []string{strings.TrimSpace(upstreamOrigin), strings.TrimSpace(webhookOrigin)}
+	}
+}
+
 // ClientPool caches SSRF-safe HTTP transports and clients keyed by (kind, socks5Proxy, disableRedirects).
 type ClientPool struct {
-	cfg     *config.Config
-	mu      sync.Mutex
-	clients map[poolKey]*http.Client
-	trKeys  map[transportKey]*http.Transport
+	cfg               *config.Config
+	allowLoopbackTest bool
+	lookupIPAddr      func(context.Context, string) ([]net.IPAddr, error)
+	hostRewrite       func(string) string
+	testOrigins       []string
+	mu                sync.Mutex
+	clients           map[poolKey]*http.Client
+	trKeys            map[transportKey]*http.Transport
 }
 
 type transportKey struct {
@@ -47,13 +89,134 @@ type transportKey struct {
 	socks5Proxy string
 }
 
-// NewClientPool creates a ClientPool configured from cfg.
-func NewClientPool(cfg *config.Config) *ClientPool {
-	return &ClientPool{
+// NewClientPool creates a ClientPool configured from cfg and optional PoolOptions.
+func NewClientPool(cfg *config.Config, opts ...PoolOption) *ClientPool {
+	p := &ClientPool{
 		cfg:     cfg,
 		clients: make(map[poolKey]*http.Client),
 		trKeys:  make(map[transportKey]*http.Transport),
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(p)
+		}
+	}
+	return p
+}
+
+// RewriteExampleHostURL rewrites example.com test hosts onto local upstreamOrigin / webhookOrigin bases.
+func RewriteExampleHostURL(rawURL, upstreamOrigin, webhookOrigin string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return rawURL
+	}
+	var targetEnv string
+	switch strings.ToLower(u.Hostname()) {
+	case "api.example.com", "cdn.example.com":
+		targetEnv = strings.TrimSpace(upstreamOrigin)
+	case "hooks.example.com":
+		targetEnv = strings.TrimSpace(webhookOrigin)
+	}
+	if targetEnv == "" {
+		return rawURL
+	}
+	target, err := url.Parse(targetEnv)
+	if err != nil {
+		return rawURL
+	}
+	u.Scheme = target.Scheme
+	u.Host = target.Host
+	basePath := strings.TrimRight(target.Path, "/")
+	if basePath != "" {
+		u.Path = basePath + u.Path
+	}
+	return u.String()
+}
+
+func isHTTPOrHTTPSLoopback(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	return host == "127.0.0.1" || host == "::1" || host == "localhost"
+}
+
+func (p *ClientPool) isAllowedTestOrigin(rawURL string) bool {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return false
+	}
+	for _, orig := range p.testOrigins {
+		if orig == "" {
+			continue
+		}
+		if tu, terr := url.Parse(orig); terr == nil && tu.Host == u.Host {
+			return true
+		}
+	}
+	return false
+}
+
+func (p *ClientPool) validatorLookupFn() func(context.Context, string) ([]string, error) {
+	if p == nil || p.lookupIPAddr == nil {
+		return nil
+	}
+	return func(ctx context.Context, host string) ([]string, error) {
+		addrs, err := p.lookupIPAddr(ctx, host)
+		if err != nil {
+			return nil, err
+		}
+		ips := make([]string, 0, len(addrs))
+		for _, a := range addrs {
+			ips = append(ips, a.IP.String())
+		}
+		return ips, nil
+	}
+}
+
+// PrepareOutgoingURL applies pool test adapters when configured and otherwise runs validateFn / testhooks.
+func (p *ClientPool) PrepareOutgoingURL(rawURL string, validateFn func(string) error) (string, error) {
+	if p != nil {
+		if p.hostRewrite != nil {
+			rewritten := p.hostRewrite(rawURL)
+			if rewritten != rawURL && (p.allowLoopbackTest || p.isAllowedTestOrigin(rewritten)) {
+				return rewritten, nil
+			}
+		}
+		if p.allowLoopbackTest && isHTTPOrHTTPSLoopback(rawURL) {
+			return rawURL, nil
+		}
+	}
+	return PrepareOutgoingURL(rawURL, validateFn)
+}
+
+// PrepareUpstreamURL validates and prepares an upstream API URL using this pool's policy.
+func (p *ClientPool) PrepareUpstreamURL(ctx context.Context, rawURL string, allowQuery bool) (string, error) {
+	lookup := p.validatorLookupFn()
+	return p.PrepareOutgoingURL(rawURL, func(u string) error {
+		return validators.ValidateUpstreamURL(ctx, u, allowQuery, lookup)
+	})
+}
+
+// PrepareImageURL validates and prepares an external image download URL using this pool's policy.
+func (p *ClientPool) PrepareImageURL(ctx context.Context, rawURL string) (string, error) {
+	lookup := p.validatorLookupFn()
+	return p.PrepareOutgoingURL(rawURL, func(u string) error {
+		return validators.ValidateImageURL(ctx, u, lookup)
+	})
+}
+
+// PrepareWebhookURL validates and prepares a webhook delivery URL using this pool's policy.
+func (p *ClientPool) PrepareWebhookURL(ctx context.Context, rawURL string) (string, error) {
+	lookup := p.validatorLookupFn()
+	return p.PrepareOutgoingURL(rawURL, func(u string) error {
+		return validators.ValidateWebhookURL(ctx, u, lookup)
+	})
 }
 
 func timeoutSpecFor(kind string, cfg *config.Config) TimeoutSpec {
@@ -151,6 +314,8 @@ func (p *ClientPool) Get(timeoutKind, socks5Proxy string, disableRedirects bool)
 			DialTimeout:           spec.Dial,
 			ResponseHeaderTimeout: spec.ResponseHeader,
 			SOCKS5ProxyURL:        proxyKey,
+			AllowLoopbackTest:     p.allowLoopbackTest,
+			LookupIPAddr:          p.lookupIPAddr,
 		})
 		if err != nil {
 			return nil, err

@@ -22,34 +22,22 @@ type CheckpointFunc func(ctx context.Context, state map[string]any) error
 // ShouldCancelRemoteFunc returns true only if the persisted unit status is cancelled.
 type ShouldCancelRemoteFunc func(ctx context.Context) bool
 
-// ChromaFunc performs solid-color backdrop chroma removal (returned image bytes and status).
-type ChromaFunc func(imageBytes []byte, mode string) (outBytes []byte, status string, err error)
-
-// PasteBackFunc composites an edited output image onto the original source using its mask.
-type PasteBackFunc func(imageBytes []byte) (outBytes []byte, status string, metadata map[string]any, err error)
-
-// GalleryEntry represents one persisted image metadata result returned by PersistGalleryFunc.
-type GalleryEntry struct {
-	ID       string         `json:"id"`
-	ImageURL string         `json:"image_url"`
-	Filename string         `json:"filename"`
-	Width    *int           `json:"image_width,omitempty"`
-	Height   *int           `json:"image_height,omitempty"`
-	Metadata map[string]any `json:"metadata,omitempty"`
+// RawImageArtifact holds one validated raw image decoded or downloaded from upstream
+// before local post-processing (chroma/paste-back) or gallery persistence.
+type RawImageArtifact struct {
+	Bytes              []byte
+	DetectedFormat     string
+	FormatExtension    string
+	Width              int
+	Height             int
+	RevisedPrompt      string
+	ReportedSize       string
+	ReportedQuality    string
+	SentPrompt         string
+	APIPath            string
+	UpstreamDurationMs int
+	Metadata           map[string]any
 }
-
-// PersistGalleryParams carries one validated generated/edited image ready for gallery persistence.
-type PersistGalleryParams struct {
-	ImageBytes []byte
-	ImageID    string
-	Prompt     string
-	Size       string
-	Filename   string
-	Metadata   map[string]any
-}
-
-// PersistGalleryFunc persists one image into the gallery store and returns its GalleryEntry.
-type PersistGalleryFunc func(ctx context.Context, p PersistGalleryParams) (*GalleryEntry, error)
 
 // ImageEditSource describes an image, mask, or markup temp file uploaded for an edit operation.
 type ImageEditSource struct {
@@ -77,14 +65,10 @@ type EditUploads struct {
 	InlineVariables map[string]any
 }
 
-// ExecutionHooks carries optional callbacks/sinks attached to one upstream execution.
+// ExecutionHooks carries optional transport and diagnostics sinks attached to one upstream execution.
 type ExecutionHooks struct {
 	Progress           ProgressFunc
 	Preview            PreviewFunc
-	PersistGallery     PersistGalleryFunc
-	Chroma             ChromaFunc
-	PasteBack          PasteBackFunc
-	StableImageID      func(imageIndex int) string
 	StageTimer         *observability.JobStageTimer
 	UsageSink          *observability.UsageSink
 	AsyncRemote        map[string]any

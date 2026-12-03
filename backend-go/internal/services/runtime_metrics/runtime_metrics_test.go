@@ -55,7 +55,8 @@ func TestRuntimeMetricsRefreshAndConfigHotReload(t *testing.T) {
 		t.Fatalf("insert override: %v", err)
 	}
 
-	svc := New(cfgStore, baseCfg, d, coordination.NewStore(d), metrics, slog.Default())
+	reloader := db.NewOverallConfigReloader(d, baseCfg, cfgStore)
+	svc := New(cfgStore, reloader, d, coordination.NewStore(d), metrics, slog.Default())
 	if err := svc.RefreshOnce(ctx); err != nil {
 		t.Fatalf("RefreshOnce: %v", err)
 	}

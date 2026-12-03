@@ -11,6 +11,7 @@ import (
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/config"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/secrets"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/validators"
+	settingsschema "github.com/Z1rconium/gpt-image-panel/backend-go/internal/schemas/settings"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/db"
 )
 
@@ -46,24 +47,10 @@ func normalizeR2KeyPrefix(val any, def string) string {
 	if val != nil {
 		raw = fmt.Sprint(val)
 	}
-	raw = strings.TrimSpace(raw)
-	if raw == "" {
-		return ""
-	}
-	parts := strings.Split(strings.Trim(raw, "/"), "/")
-	var nonEmpty []string
-	for _, p := range parts {
-		if p != "" {
-			nonEmpty = append(nonEmpty, p)
-		}
-	}
-	if len(nonEmpty) == 0 {
-		return ""
-	}
-	return strings.Join(nonEmpty, "/") + "/"
+	return settingsschema.NormalizeR2KeyPrefix(raw)
 }
 
-func defaultR2BackupSettings(cfg *config.Config) map[string]any {
+func defaultR2BackupSettings(cfg *config.Config) settingsschema.R2BackupSettings {
 	endpoint := ""
 	if cfg != nil && cfg.R2EndpointURL != "" {
 		if norm, err := validators.NormalizeR2EndpointURL(cfg.R2EndpointURL); err == nil {
@@ -95,15 +82,15 @@ func defaultR2BackupSettings(cfg *config.Config) map[string]any {
 			skRef = "builtin-r2-secret-access-key"
 		}
 	}
-	return map[string]any{
-		"enabled":             enabled,
-		"endpoint_url":        endpoint,
-		"bucket_name":         bucket,
-		"region":              region,
-		"key_prefix":          prefix,
-		"access_key_id":       akRef,
-		"secret_access_key":   skRef,
-		"sync_interval_hours": intervalHours,
+	return settingsschema.R2BackupSettings{
+		Enabled:           enabled,
+		EndpointURL:       endpoint,
+		BucketName:        bucket,
+		Region:            region,
+		KeyPrefix:         prefix,
+		AccessKeyID:       akRef,
+		SecretAccessKey:   skRef,
+		SyncIntervalHours: intervalHours,
 	}
 }
 
@@ -167,7 +154,7 @@ func strFromMap(m map[string]any, key string) string {
 	return strings.TrimSpace(fmt.Sprint(v))
 }
 
-func normalizeR2BackupSettings(cfg *config.Config, raw map[string]any) map[string]any {
+func normalizeR2BackupSettings(cfg *config.Config, raw map[string]any) settingsschema.R2BackupSettings {
 	def := defaultR2BackupSettings(cfg)
 	if raw == nil {
 		return def
@@ -177,37 +164,74 @@ func normalizeR2BackupSettings(cfg *config.Config, raw map[string]any) map[strin
 		endpoint = norm
 	}
 	if endpoint == "" {
-		endpoint = def["endpoint_url"].(string)
+		endpoint = def.EndpointURL
 	}
 	bucket := strFromMap(raw, "bucket_name")
 	if bucket == "" {
-		bucket = def["bucket_name"].(string)
+		bucket = def.BucketName
 	}
 	region := strFromMap(raw, "region")
 	if region == "" {
-		region = def["region"].(string)
+		region = def.Region
 	}
 	ak := strFromMap(raw, "access_key_id")
 	if ak == "" {
-		ak = def["access_key_id"].(string)
+		ak = def.AccessKeyID
 	}
 	sk := strFromMap(raw, "secret_access_key")
 	if sk == "" {
-		sk = def["secret_access_key"].(string)
+		sk = def.SecretAccessKey
 	}
-	return map[string]any{
-		"enabled":             def["enabled"].(bool) || coerceBool(raw["enabled"], def["enabled"].(bool)),
-		"endpoint_url":        endpoint,
-		"bucket_name":         bucket,
-		"region":              region,
-		"key_prefix":          normalizeR2KeyPrefix(raw["key_prefix"], def["key_prefix"].(string)),
-		"access_key_id":       ak,
-		"secret_access_key":   sk,
-		"sync_interval_hours": coerceNonNegInt(raw["sync_interval_hours"], def["sync_interval_hours"].(int)),
+	return settingsschema.R2BackupSettings{
+		Enabled:           def.Enabled || coerceBool(raw["enabled"], def.Enabled),
+		EndpointURL:       endpoint,
+		BucketName:        bucket,
+		Region:            region,
+		KeyPrefix:         normalizeR2KeyPrefix(raw["key_prefix"], def.KeyPrefix),
+		AccessKeyID:       ak,
+		SecretAccessKey:   sk,
+		SyncIntervalHours: coerceNonNegInt(raw["sync_interval_hours"], def.SyncIntervalHours),
 	}
 }
 
-func defaultNodeImageSettings(cfg *config.Config) map[string]any {
+func normalizeTypedR2BackupSettings(cfg *config.Config, val settingsschema.R2BackupSettings) settingsschema.R2BackupSettings {
+	def := defaultR2BackupSettings(cfg)
+	endpoint := ""
+	if norm, err := validators.NormalizeR2EndpointURL(strings.TrimSpace(val.EndpointURL)); err == nil {
+		endpoint = norm
+	}
+	if endpoint == "" {
+		endpoint = def.EndpointURL
+	}
+	bucket := strings.TrimSpace(val.BucketName)
+	if bucket == "" {
+		bucket = def.BucketName
+	}
+	region := strings.TrimSpace(val.Region)
+	if region == "" {
+		region = def.Region
+	}
+	ak := strings.TrimSpace(val.AccessKeyID)
+	if ak == "" {
+		ak = def.AccessKeyID
+	}
+	sk := strings.TrimSpace(val.SecretAccessKey)
+	if sk == "" {
+		sk = def.SecretAccessKey
+	}
+	return settingsschema.R2BackupSettings{
+		Enabled:           def.Enabled || val.Enabled,
+		EndpointURL:       endpoint,
+		BucketName:        bucket,
+		Region:            region,
+		KeyPrefix:         settingsschema.NormalizeR2KeyPrefix(val.KeyPrefix),
+		AccessKeyID:       ak,
+		SecretAccessKey:   sk,
+		SyncIntervalHours: max(0, val.SyncIntervalHours),
+	}
+}
+
+func defaultNodeImageSettings(cfg *config.Config) settingsschema.NodeImageSettings {
 	apiRef := ""
 	if cfg != nil && cfg.NodeImageAPIKey != "" {
 		if strings.Contains(cfg.NodeImageAPIKey, "${") {
@@ -216,24 +240,36 @@ func defaultNodeImageSettings(cfg *config.Config) map[string]any {
 			apiRef = "builtin-nodeimage-api-key"
 		}
 	}
-	return map[string]any{
-		"enabled": false,
-		"api_key": apiRef,
+	return settingsschema.NodeImageSettings{
+		Enabled: false,
+		APIKey:  apiRef,
 	}
 }
 
-func normalizeNodeImageSettings(cfg *config.Config, raw map[string]any) map[string]any {
+func normalizeNodeImageSettings(cfg *config.Config, raw map[string]any) settingsschema.NodeImageSettings {
 	def := defaultNodeImageSettings(cfg)
 	if raw == nil {
 		return def
 	}
 	apiKey := strFromMap(raw, "api_key")
 	if apiKey == "" {
-		apiKey = def["api_key"].(string)
+		apiKey = def.APIKey
 	}
-	return map[string]any{
-		"enabled": coerceBool(raw["enabled"], def["enabled"].(bool)),
-		"api_key": apiKey,
+	return settingsschema.NodeImageSettings{
+		Enabled: coerceBool(raw["enabled"], def.Enabled),
+		APIKey:  apiKey,
+	}
+}
+
+func normalizeTypedNodeImageSettings(cfg *config.Config, val settingsschema.NodeImageSettings) settingsschema.NodeImageSettings {
+	def := defaultNodeImageSettings(cfg)
+	apiKey := strings.TrimSpace(val.APIKey)
+	if apiKey == "" {
+		apiKey = def.APIKey
+	}
+	return settingsschema.NodeImageSettings{
+		Enabled: val.Enabled,
+		APIKey:  apiKey,
 	}
 }
 
@@ -255,11 +291,11 @@ func (s *Store) readSettingValue(ctx context.Context, key string) (string, bool,
 }
 
 // LoadR2BackupSettings reads and normalizes R2 backup settings from settings_kv + Config defaults.
-func (s *Store) LoadR2BackupSettings(ctx context.Context) (map[string]any, error) {
+func (s *Store) LoadR2BackupSettings(ctx context.Context) (settingsschema.R2BackupSettings, error) {
 	cfg := s.cfgStore.Load()
 	raw, found, err := s.readSettingValue(ctx, r2BackupSettingsKey)
 	if err != nil {
-		return nil, err
+		return settingsschema.R2BackupSettings{}, err
 	}
 	if found && strings.TrimSpace(raw) != "" {
 		var parsed map[string]any
@@ -271,11 +307,11 @@ func (s *Store) LoadR2BackupSettings(ctx context.Context) (map[string]any, error
 }
 
 // LoadNodeImageSettings reads and normalizes NodeImage settings from settings_kv + Config defaults.
-func (s *Store) LoadNodeImageSettings(ctx context.Context) (map[string]any, error) {
+func (s *Store) LoadNodeImageSettings(ctx context.Context) (settingsschema.NodeImageSettings, error) {
 	cfg := s.cfgStore.Load()
 	raw, found, err := s.readSettingValue(ctx, nodeImageSettingsKey)
 	if err != nil {
-		return nil, err
+		return settingsschema.NodeImageSettings{}, err
 	}
 	if found && strings.TrimSpace(raw) != "" {
 		var parsed map[string]any

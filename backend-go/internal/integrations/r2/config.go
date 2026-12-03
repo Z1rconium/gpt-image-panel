@@ -2,12 +2,12 @@ package r2
 
 import (
 	"context"
-	"fmt"
 	"strings"
 
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/config"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/secrets"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/validators"
+	settingsschema "github.com/Z1rconium/gpt-image-panel/backend-go/internal/schemas/settings"
 )
 
 const (
@@ -55,79 +55,21 @@ type SyncResult struct {
 	BytesUploaded        int64 `json:"bytes_uploaded"`
 }
 
-// NormalizeKeyPrefix normalizes an R2 prefix to "" or "<trimmed>/".
-func NormalizeKeyPrefix(raw string) string {
-	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" {
-		return ""
-	}
-	rawParts := strings.Split(strings.Trim(trimmed, "/"), "/")
-	var parts []string
-	for _, p := range rawParts {
-		if p != "" {
-			parts = append(parts, p)
-		}
-	}
-	if len(parts) == 0 {
-		return ""
-	}
-	return strings.Join(parts, "/") + "/"
-}
-
-func mapBoolSetting(m map[string]any, key string) bool {
-	if m == nil {
-		return false
-	}
-	v, ok := m[key]
-	if !ok || v == nil {
-		return false
-	}
-	switch t := v.(type) {
-	case bool:
-		return t
-	case string:
-		s := strings.ToLower(strings.TrimSpace(t))
-		return s == "1" || s == "true" || s == "yes" || s == "on"
-	case int:
-		return t != 0
-	case int64:
-		return t != 0
-	case float64:
-		return t != 0
-	default:
-		return false
-	}
-}
-
-func mapStrSetting(m map[string]any, key string) string {
-	if m == nil {
-		return ""
-	}
-	v, ok := m[key]
-	if !ok || v == nil {
-		return ""
-	}
-	if s, ok := v.(string); ok {
-		return strings.TrimSpace(s)
-	}
-	return strings.TrimSpace(fmt.Sprint(v))
-}
-
 // ResolveBackupSettings resolves and validates R2 backup settings and secrets.
 func ResolveBackupSettings(
 	ctx context.Context,
 	cfg *config.Config,
-	settings map[string]any,
+	settings settingsschema.R2BackupSettings,
 	requireEnabled bool,
 	resolveDNS bool,
 	lookupIPs func(context.Context, string) ([]string, error),
 ) (EffectiveSettings, error) {
-	enabled := mapBoolSetting(settings, "enabled")
+	enabled := settings.Enabled
 	if requireEnabled && !enabled {
 		return EffectiveSettings{}, &ConfigurationError{Message: "R2 backup is disabled."}
 	}
 
-	endpointURL, err := validators.NormalizeR2EndpointURL(mapStrSetting(settings, "endpoint_url"))
+	endpointURL, err := validators.NormalizeR2EndpointURL(strings.TrimSpace(settings.EndpointURL))
 	if err != nil {
 		return EffectiveSettings{}, &ConfigurationError{Message: err.Error()}
 	}
@@ -138,15 +80,15 @@ func ResolveBackupSettings(
 		return EffectiveSettings{}, &ConfigurationError{Message: err.Error()}
 	}
 
-	bucketName := mapStrSetting(settings, "bucket_name")
+	bucketName := strings.TrimSpace(settings.BucketName)
 	if bucketName == "" {
 		return EffectiveSettings{}, &ConfigurationError{Message: "R2 bucket name is not configured."}
 	}
-	region := mapStrSetting(settings, "region")
+	region := strings.TrimSpace(settings.Region)
 	if region == "" {
 		region = "auto"
 	}
-	keyPrefix := NormalizeKeyPrefix(mapStrSetting(settings, "key_prefix"))
+	keyPrefix := settingsschema.NormalizeR2KeyPrefix(settings.KeyPrefix)
 
 	reg, err := secrets.NewRegistry(cfg, nil)
 	if err != nil {
@@ -154,7 +96,7 @@ func ResolveBackupSettings(
 	}
 
 	accessKeyID, err := reg.ResolveSecretReference(
-		mapStrSetting(settings, "access_key_id"),
+		strings.TrimSpace(settings.AccessKeyID),
 		secrets.PurposeR2AccessKeyID,
 		endpointURL,
 		"R2 access key ID",
@@ -163,7 +105,7 @@ func ResolveBackupSettings(
 		return EffectiveSettings{}, &ConfigurationError{Message: err.Error()}
 	}
 	secretAccessKey, err := reg.ResolveSecretReference(
-		mapStrSetting(settings, "secret_access_key"),
+		strings.TrimSpace(settings.SecretAccessKey),
 		secrets.PurposeR2SecretKey,
 		endpointURL,
 		"R2 secret access key",

@@ -12,10 +12,11 @@ import (
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/apipaths"
 	coreerrors "github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/errors"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/imagemodels"
-	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/secrets"
 	assistantclient "github.com/Z1rconium/gpt-image-panel/backend-go/internal/integrations/assistant"
+	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/integrations/upstream"
 	assistantschema "github.com/Z1rconium/gpt-image-panel/backend-go/internal/schemas/assistant"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/schemas/generation"
+	settingsstore "github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/settings"
 )
 
 func generatedImageMimeType(raw []byte) string {
@@ -134,28 +135,30 @@ func (s *Service) OptimizeUploadedImagePrompt(
 	if s.cfgStore != nil {
 		cfg = s.cfgStore.Load()
 	}
-	if strings.TrimSpace(preset.APIURL) == "" {
-		return assistantschema.AssistantImagePromptOptimizeResponse{}, &coreerrors.DomainError{
-			Status: http.StatusBadRequest,
-			Detail: "Active API preset endpoint URL is not configured",
-		}
-	}
-	reg, err := secrets.NewRegistry(cfg, nil)
-	if err != nil {
-		return assistantschema.AssistantImagePromptOptimizeResponse{}, err
-	}
-	presetKey, kerr := reg.ResolveSecretReference(preset.APIKey, secrets.PurposeUpstreamAPI, preset.APIURL, "API key")
+	resolved, kerr := settingsstore.ResolveExecutablePreset(cfg, preset, st.UpstreamSocks5Proxy, settingsstore.PresetResolveOptions{
+		APIKeyLabel:    "API key",
+		APIURLRequired: true,
+		APIKeyRequired: true,
+		IncludeProxy:   true,
+		ProxyLabel:     "SOCKS5 proxy URL",
+	})
 	if kerr != nil {
+		if errors.Is(kerr, settingsstore.ErrPresetAPIURLMissing) {
+			return assistantschema.AssistantImagePromptOptimizeResponse{}, &coreerrors.DomainError{
+				Status: http.StatusBadRequest,
+				Detail: "Active API preset endpoint URL is not configured",
+			}
+		}
+		if errors.Is(kerr, settingsstore.ErrPresetAPIKeyMissing) {
+			return assistantschema.AssistantImagePromptOptimizeResponse{}, &coreerrors.DomainError{
+				Status: http.StatusBadRequest,
+				Detail: "Active API preset key is not configured",
+			}
+		}
 		return assistantschema.AssistantImagePromptOptimizeResponse{}, &coreerrors.DomainError{
 			Status: http.StatusUnprocessableEntity,
 			Detail: kerr.Error(),
 			Err:    kerr,
-		}
-	}
-	if strings.TrimSpace(presetKey) == "" {
-		return assistantschema.AssistantImagePromptOptimizeResponse{}, &coreerrors.DomainError{
-			Status: http.StatusBadRequest,
-			Detail: "Active API preset key is not configured",
 		}
 	}
 
@@ -168,20 +171,7 @@ func (s *Service) OptimizeUploadedImagePrompt(
 		}
 	}
 
-	var socksProxy string
-	if strings.TrimSpace(st.UpstreamSocks5Proxy) != "" {
-		sp, serr := reg.ResolveSecretReference(st.UpstreamSocks5Proxy, secrets.PurposeUpstreamProxy, st.UpstreamSocks5Proxy, "SOCKS5 proxy URL")
-		if serr != nil {
-			return assistantschema.AssistantImagePromptOptimizeResponse{}, &coreerrors.DomainError{
-				Status: http.StatusUnprocessableEntity,
-				Detail: serr.Error(),
-				Err:    serr,
-			}
-		}
-		socksProxy = sp
-	}
-
-	genReq := &generation.GenerateRequest{
+	genReq, gerr := generation.NormalizeGenerateRequest(&generation.GenerateRequest{
 		Prompt:       strings.TrimSpace(prompt),
 		Model:        genModel,
 		APIPath:      &apiPath,
@@ -190,9 +180,19 @@ func (s *Service) OptimizeUploadedImagePrompt(
 		OutputFormat: "png",
 		Background:   "auto",
 		N:            1,
+	}, "")
+	if gerr != nil {
+		return assistantschema.AssistantImagePromptOptimizeResponse{}, &coreerrors.DomainError{
+			Status: http.StatusUnprocessableEntity,
+			Detail: gerr.Error(),
+			Err:    gerr,
+		}
 	}
 	genStarted := time.Now()
-	generatedBytes, gerr := s.upstreamSvc.CallImageGenerationPreviewAPI(ctx, preset.APIURL, presetKey, genReq, socksProxy)
+	artifacts, gerr := s.upstreamSvc.CallImageGenerationAPI(
+		ctx, resolved.APIURL, resolved.APIKey, apipaths.DefaultAPIPath, genReq,
+		nil, resolved.ProxyURL, false, 0, false, nil, upstream.ExecutionHooks{},
+	)
 	if gerr != nil {
 		var domErr *coreerrors.DomainError
 		if errors.As(gerr, &domErr) {
@@ -204,6 +204,13 @@ func (s *Service) OptimizeUploadedImagePrompt(
 			Err:    gerr,
 		}
 	}
+	if len(artifacts) == 0 {
+		return assistantschema.AssistantImagePromptOptimizeResponse{}, &coreerrors.DomainError{
+			Status: http.StatusBadGateway,
+			Detail: "No image data in upstream response",
+		}
+	}
+	generatedBytes := artifacts[0].Bytes
 	genDurationMs := int(time.Since(genStarted).Milliseconds())
 	genMime := generatedImageMimeType(generatedBytes)
 	genPreview, err := s.visionPreviews.PreparePreviewFromBytes(ctx, generatedBytes, "trial.png", genMime)

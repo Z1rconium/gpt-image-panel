@@ -30,17 +30,23 @@
   import { initialPromptFormState, type PromptFormState } from '$lib/utils/promptFormTypes';
   import { preferencesStore } from '$lib/stores/preferences';
   import { promptSnippetsStore } from '$lib/stores/promptSnippets';
+  import {
+    exportPreset as exportPresetApi,
+    loadOverallConfig as loadOverallConfigApi,
+    loadPromptOptimizerSystemPrompt as loadPromptOptimizerSystemPromptApi,
+    saveOverallConfig as saveOverallConfigApi,
+    savePromptOptimizerSystemPrompt as savePromptOptimizerSystemPromptApi
+  } from '$lib/api/settings';
   import { settingsActivityStore, settingsStore } from '$lib/stores/settings';
-  import { settingsPrefillStore } from '$lib/stores/settingsPrefill';
-  import { presetShareStore } from '$lib/stores/presetShare';
   import { toastStore, uiStore, type ToastOptions } from '$lib/stores/ui';
   import { versionStore } from '$lib/stores/version';
   import { workspaceModeStore, type WorkspaceMode } from '$lib/stores/workspaceMode';
   import { extractImageFilesFromClipboard } from '$lib/utils/clipboard';
   import { copyText, imageUrl, isSvgMedia } from '$lib/utils/format';
   import { canPrefetchNonCritical } from '$lib/utils/network';
-  import { readSettingsPrefill, stripSettingsPrefill } from '$lib/utils/settingsPrefill';
-  import { buildPresetShareUrl, readPresetShare, stripPresetShare } from '$lib/utils/presetShare';
+  import { buildPresetShareUrl } from '$lib/utils/presetShare';
+  import type { SettingsPrefill } from '$lib/utils/settingsPrefill';
+  import { consumeUrlBootstrap } from '$lib/utils/urlBootstrap';
   import { requestPromptOptimize } from '$lib/utils/promptOptimizer';
   import {
     agentViewPanel,
@@ -152,6 +158,8 @@
       showToast($t.markupEditor.closedUnavailable, 'status');
     }
   });
+  let pendingSettingsPrefill = $state<SettingsPrefill | null>(null);
+  let pendingPresetShare = $state<Record<string, unknown> | null>(null);
   const maskSupported = $derived($settingsStore.settings?.supports_mask !== false);
   const activeJobsCount = $derived($jobsStore.jobs.length);
   const optimizerSettings = $derived($settingsStore.settings?.prompt_optimizer || null);
@@ -279,7 +287,7 @@
     urlSync.setReady();
     urlSync.flush();
     jobsStore.startJobsEvents();
-    if ($settingsPrefillStore || $presetShareStore) void openUiPanel('settings', 'settingsOpen');
+    if (pendingSettingsPrefill || pendingPresetShare) void openUiPanel('settings', 'settingsOpen');
   }
 
   async function loadAuthenticatedData() {
@@ -452,9 +460,9 @@
   }
 
   function applySettingsPrefill() {
-    const prefill = $settingsPrefillStore;
+    const prefill = pendingSettingsPrefill;
     if (!prefill) return;
-    settingsPrefillStore.set(null);
+    pendingSettingsPrefill = null;
     void settingsStore.createPreset(showToast, {
       ...(prefill.apiUrl ? { api_url: prefill.apiUrl } : {}),
       ...(prefill.apiModel ? { default_model: prefill.apiModel } : {})
@@ -462,7 +470,7 @@
   }
 
   function dismissSettingsPrefill() {
-    settingsPrefillStore.set(null);
+    pendingSettingsPrefill = null;
   }
 
   function downloadPresetPackage(packageValue: unknown) {
@@ -480,7 +488,7 @@
   async function exportPreset(presetId: string) {
     if (!presetId) return;
     try {
-      const packageValue = await settingsStore.exportPreset(presetId);
+      const packageValue = await exportPresetApi(presetId);
       downloadPresetPackage(packageValue);
       showToast($t.messages.presetExported);
     } catch (error) {
@@ -491,7 +499,7 @@
   async function sharePreset(presetId: string) {
     if (!presetId) return;
     try {
-      const packageValue = await settingsStore.exportPreset(presetId);
+      const packageValue = await exportPresetApi(presetId);
       const link = buildPresetShareUrl(packageValue, window.location.href);
       if (!link) {
         showToast($t.messages.presetShareTooLarge, 'error');
@@ -509,7 +517,7 @@
   }
 
   function dismissPresetShare() {
-    presetShareStore.set(null);
+    pendingPresetShare = null;
   }
 
   function activatePreset(presetId: string) {
@@ -541,19 +549,27 @@
   }
 
   function loadPromptOptimizerSystemPrompt() {
-    return settingsStore.loadPromptOptimizerSystemPrompt();
+    return loadPromptOptimizerSystemPromptApi();
   }
 
-  function savePromptOptimizerSystemPrompt(systemPrompt: string) {
-    return settingsStore.savePromptOptimizerSystemPrompt(systemPrompt, showToast);
+  async function savePromptOptimizerSystemPrompt(systemPrompt: string) {
+    const response = await savePromptOptimizerSystemPromptApi(systemPrompt);
+    showToast($t.messages.promptOptimizerSystemPromptSaved);
+    return response;
   }
 
   function loadOverallConfig() {
-    return settingsStore.loadOverallConfig();
+    return loadOverallConfigApi();
   }
 
-  function saveOverallConfig(body: OverallConfigUpdateRequest) {
-    return settingsStore.saveOverallConfig(body, showToast);
+  async function saveOverallConfig(body: OverallConfigUpdateRequest) {
+    const response = await saveOverallConfigApi(body);
+    if (response.restart_required_names.length) {
+      showToast($t.messages.overallConfigRestartRequired(response.restart_required_names.length));
+    } else {
+      showToast($t.messages.overallConfigSaved);
+    }
+    return response;
   }
 
   function showNewGalleryImagesToast() {
@@ -1287,17 +1303,11 @@
   onMount(() => {
     // Read before any URL sync runs, then clear the one-shot parameters so a
     // bookmark is never rewritten and popstate cannot re-apply them.
-    const pageUrl = new URL(window.location.href);
-    const prefill = readSettingsPrefill(pageUrl);
-    if (prefill) settingsPrefillStore.set(prefill);
-    const sharedPackage = readPresetShare(pageUrl);
-    if (sharedPackage) presetShareStore.set(sharedPackage);
-    const strippedUrl = stripPresetShare(pageUrl);
-    if (strippedUrl) {
-      window.history.replaceState(window.history.state, '', strippedUrl);
-    } else {
-      const strippedPrefillUrl = stripSettingsPrefill(pageUrl);
-      if (strippedPrefillUrl) window.history.replaceState(window.history.state, '', strippedPrefillUrl);
+    const bootstrap = consumeUrlBootstrap(new URL(window.location.href));
+    if (bootstrap.prefill) pendingSettingsPrefill = bootstrap.prefill;
+    if (bootstrap.sharePackage) pendingPresetShare = bootstrap.sharePackage;
+    if (bootstrap.cleanUrl) {
+      window.history.replaceState(window.history.state, '', bootstrap.cleanUrl);
     }
 
     accessStore.installUnauthorizedHandler();
@@ -1471,10 +1481,10 @@
   onClose={() => closeUiPanel('settings', 'settingsOpen')}
   onSave={saveSettings}
   onCreate={createPreset}
-  prefill={$settingsPrefillStore}
+  prefill={pendingSettingsPrefill}
   onApplyPrefill={applySettingsPrefill}
   onDismissPrefill={dismissSettingsPrefill}
-  sharePackage={$presetShareStore}
+  sharePackage={pendingPresetShare}
   onSharePackageHandled={dismissPresetShare}
   onExportPreset={exportPreset}
   onSharePreset={sharePreset}

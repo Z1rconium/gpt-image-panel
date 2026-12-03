@@ -12,6 +12,7 @@ import (
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/secrets"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/validators"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/schemas/provider"
+	settingsschema "github.com/Z1rconium/gpt-image-panel/backend-go/internal/schemas/settings"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/db"
 )
 
@@ -39,6 +40,82 @@ type PresetRecord struct {
 	Capabilities          provider.ProviderCapabilities `json:"capabilities"`
 }
 
+// ExecutablePreset holds a preset paired with its normalized endpoint URL and resolved secrets.
+type ExecutablePreset struct {
+	Preset   PresetRecord
+	APIURL   string
+	APIKey   string
+	ProxyURL string
+}
+
+// PresetResolveOptions configures preset URL/secret resolution strictness per caller.
+type PresetResolveOptions struct {
+	APIKeyLabel    string
+	APIURLRequired bool
+	APIKeyRequired bool
+	IncludeProxy   bool
+	ProxyLabel     string
+}
+
+var (
+	// ErrPresetAPIURLMissing indicates the preset has no configured API URL.
+	ErrPresetAPIURLMissing = errors.New("API URL not configured")
+	// ErrPresetAPIKeyMissing indicates a required preset API key resolved empty.
+	ErrPresetAPIKeyMissing = errors.New("API key not configured")
+)
+
+// ResolveExecutablePreset normalizes a preset's base URL and resolves its API key and optional SOCKS5 proxy secret.
+func ResolveExecutablePreset(cfg *config.Config, preset PresetRecord, socks5Proxy string, opts PresetResolveOptions) (ExecutablePreset, error) {
+	rawURL := strings.TrimRight(strings.TrimSpace(preset.APIURL), "/")
+	if rawURL == "" && opts.APIURLRequired {
+		return ExecutablePreset{}, ErrPresetAPIURLMissing
+	}
+	normURL := ""
+	if rawURL != "" {
+		var err error
+		normURL, err = validators.NormalizeUpstreamBaseURL(rawURL)
+		if err != nil {
+			return ExecutablePreset{}, err
+		}
+	}
+
+	reg, err := secrets.NewRegistry(cfg, nil)
+	if err != nil {
+		return ExecutablePreset{}, err
+	}
+	keyLabel := strings.TrimSpace(opts.APIKeyLabel)
+	if keyLabel == "" {
+		keyLabel = "API key"
+	}
+	resolvedKey, err := reg.ResolveSecretReference(preset.APIKey, secrets.PurposeUpstreamAPI, normURL, keyLabel)
+	if err != nil {
+		return ExecutablePreset{}, err
+	}
+	if opts.APIKeyRequired && strings.TrimSpace(resolvedKey) == "" {
+		return ExecutablePreset{}, ErrPresetAPIKeyMissing
+	}
+
+	resolvedProxy := ""
+	if opts.IncludeProxy && strings.TrimSpace(socks5Proxy) != "" {
+		proxyLabel := strings.TrimSpace(opts.ProxyLabel)
+		if proxyLabel == "" {
+			proxyLabel = "SOCKS5 proxy"
+		}
+		p, perr := reg.ResolveSecretReference(socks5Proxy, secrets.PurposeUpstreamProxy, "", proxyLabel)
+		if perr != nil {
+			return ExecutablePreset{}, perr
+		}
+		resolvedProxy = strings.TrimSpace(p)
+	}
+
+	return ExecutablePreset{
+		Preset:   preset,
+		APIURL:   normURL,
+		APIKey:   resolvedKey,
+		ProxyURL: resolvedProxy,
+	}, nil
+}
+
 // PromptOptimizerSettings mirrors backend/app/core/settings_defaults.py prompt optimizer config.
 type PromptOptimizerSettings struct {
 	Enabled        bool   `json:"enabled"`
@@ -62,14 +139,14 @@ type AIAssistantSettings struct {
 
 // SettingsPayload mirrors the persisted settings payload loaded by Python repositories.
 type SettingsPayload struct {
-	ActivePresetID      string                  `json:"active_preset_id"`
-	UpstreamSocks5Proxy string                  `json:"upstream_socks5_proxy"`
-	WebhookURL          string                  `json:"webhook_url"`
-	Presets             []PresetRecord          `json:"presets"`
-	PromptOptimizer     PromptOptimizerSettings `json:"prompt_optimizer"`
-	AIAssistant         AIAssistantSettings     `json:"ai_assistant"`
-	R2Backup            map[string]any          `json:"r2_backup"`
-	NodeImage           map[string]any          `json:"nodeimage"`
+	ActivePresetID      string                           `json:"active_preset_id"`
+	UpstreamSocks5Proxy string                           `json:"upstream_socks5_proxy"`
+	WebhookURL          string                           `json:"webhook_url"`
+	Presets             []PresetRecord                   `json:"presets"`
+	PromptOptimizer     PromptOptimizerSettings          `json:"prompt_optimizer"`
+	AIAssistant         AIAssistantSettings              `json:"ai_assistant"`
+	R2Backup            settingsschema.R2BackupSettings  `json:"r2_backup"`
+	NodeImage           settingsschema.NodeImageSettings `json:"nodeimage"`
 }
 
 // GetSettingValue reads one raw value from settings_kv.

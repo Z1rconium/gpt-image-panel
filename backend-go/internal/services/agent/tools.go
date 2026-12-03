@@ -416,14 +416,12 @@ func (te *ToolExecutor) runImage(
 		}
 	}
 
-	common := map[string]any{
-		"prompt":        sendPrompt,
-		"size":          sizeStr,
-		"quality":       qualStr,
-		"output_format": fmtStr,
-	}
-	if presetPtr != nil {
-		common["api_preset_id"] = *presetPtr
+	baseGenReq := generation.GenerateRequest{
+		Prompt:       sendPrompt,
+		Size:         sizeStr,
+		Quality:      qualStr,
+		OutputFormat: fmtStr,
+		APIPresetID:  presetPtr,
 	}
 
 	var staged []imagejobs.EditImageSource
@@ -445,7 +443,7 @@ func (te *ToolExecutor) runImage(
 
 	var jobResp generation.GenerateJobResponse
 	if len(refRows) > 0 {
-		editReq, verr := generation.ParseEditObject(common)
+		editReq, verr := generation.NormalizeEditRequest(&generation.EditRequest{GenerateRequest: baseGenReq}, "")
 		if verr != nil {
 			return te.failImage(ctx, img, row, block, redaction.RedactSensitiveText(verr.Error(), secretVals...))
 		}
@@ -465,7 +463,6 @@ func (te *ToolExecutor) runImage(
 			cleanupSources()
 			return nil, nil, err
 		}
-		// Shield admission/enqueue from caller ctx cancellation briefly? No: cancel cleanup runs after if cancelled!
 		enqueueCtx, cancelEnq := context.WithTimeout(context.Background(), 15*time.Second)
 		resp, qerr := te.run.imageJobs.QueueAgentEdit(enqueueCtx, editReq, &imagejobs.EditInputs{Sources: staged}, snapshotRec, te.run.turnID, te.run.conversationID)
 		cancelEnq()
@@ -476,7 +473,7 @@ func (te *ToolExecutor) runImage(
 		staged = nil
 		jobResp = resp
 	} else {
-		genReq, verr := generation.ParseGenerateObject(common)
+		genReq, verr := generation.NormalizeGenerateRequest(&baseGenReq, "")
 		if verr != nil {
 			return te.failImage(ctx, img, row, block, redaction.RedactSensitiveText(verr.Error(), secretVals...))
 		}

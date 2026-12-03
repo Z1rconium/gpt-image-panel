@@ -13,6 +13,7 @@ import (
 	coreerrors "github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/errors"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/observability"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/integrations/agentclient"
+	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/integrations/httpx"
 	agentschema "github.com/Z1rconium/gpt-image-panel/backend-go/internal/schemas/agent"
 	assistantsvc "github.com/Z1rconium/gpt-image-panel/backend-go/internal/services/assistant"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/services/gallery_jobs"
@@ -27,6 +28,10 @@ import (
 )
 
 func seedAgentServiceEnv(t *testing.T, maxActive int) (*config.Store, *settingsstore.Store, *agentstore.Store, *gallerystore.Store, *ijstore.Store, *Service) {
+	return seedAgentServiceEnvWithPool(t, maxActive)
+}
+
+func seedAgentServiceEnvWithPool(t *testing.T, maxActive int, poolOpts ...httpx.PoolOption) (*config.Store, *settingsstore.Store, *agentstore.Store, *gallerystore.Store, *ijstore.Store, *Service) {
 	t.Helper()
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "app.sqlite3")
@@ -69,24 +74,27 @@ func seedAgentServiceEnv(t *testing.T, maxActive int) (*config.Store, *settingss
 		t.Fatal(err)
 	}
 
+	pool := httpx.NewClientPool(cfg, poolOpts...)
+	t.Cleanup(pool.Close)
 	coord := coordination.NewStore(database)
 	st := settingsstore.NewStore(database, cfgStore)
 	gal := gallerystore.NewStore(database)
 	ij := ijstore.NewStore(database, metrics)
 	gj := galleryjobs.NewService(cfgStore, coord, gal, st, metrics, nil)
 	vp := visionpreviews.NewService(cfgStore, metrics)
-	assist := assistantsvc.NewService(cfgStore, coord, st, gal, ij, gj, vp, metrics)
+	assist := assistantsvc.NewService(cfgStore, coord, st, gal, ij, gj, vp, metrics, assistantsvc.WithHTTPPool(pool))
 	imgSvc := imagejobs.NewService(imagejobs.Dependencies{
-		CfgStore: cfgStore,
-		DB:       database,
-		Store:    ij,
-		Settings: st,
-		Gallery:  gal,
-		Coord:    coord,
-		Metrics:  metrics,
+		CfgStore:   cfgStore,
+		DB:         database,
+		Store:      ij,
+		Settings:   st,
+		Gallery:    gal,
+		Coord:      coord,
+		ClientPool: pool,
+		Metrics:    metrics,
 	})
 	agStore := agentstore.NewStore(database, cfgStore)
-	agSvc := NewService(cfgStore, coord, agStore, gal, imgSvc, assist, vp, metrics)
+	agSvc := NewService(cfgStore, coord, agStore, gal, imgSvc, assist, vp, metrics, WithHTTPPool(pool))
 
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)

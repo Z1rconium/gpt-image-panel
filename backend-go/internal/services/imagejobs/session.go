@@ -156,8 +156,8 @@ func (s *ImageUnitSession) AbortUpstream() {
 // RunUpstream runs call concurrently with background lease renewal and aborts call immediately on lease loss.
 func (s *ImageUnitSession) RunUpstream(
 	ctx context.Context,
-	call func(callCtx context.Context) ([]*upstream.GalleryEntry, error),
-) ([]*upstream.GalleryEntry, error) {
+	call func(callCtx context.Context) ([]upstream.RawImageArtifact, error),
+) ([]upstream.RawImageArtifact, error) {
 	upstreamCtx, cancelUpstream := context.WithCancel(ctx)
 	s.upstreamMu.Lock()
 	s.upstreamCancel = cancelUpstream

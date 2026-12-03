@@ -54,11 +54,11 @@ func TestLoadR2AndNodeImageSettings(t *testing.T) {
 
 	st := NewStore(database, cfgStore)
 	r2, err := st.LoadR2BackupSettings(context.Background())
-	if err != nil || r2["access_key_id"] != "builtin-r2-access-key-id" || r2["key_prefix"] != "gallery/" {
+	if err != nil || r2.AccessKeyID != "builtin-r2-access-key-id" || r2.KeyPrefix != "gallery/" {
 		t.Fatalf("LoadR2BackupSettings got (%+v, %v)", r2, err)
 	}
 	ni, err := st.LoadNodeImageSettings(context.Background())
-	if err != nil || ni["api_key"] != "builtin-nodeimage-api-key" || ni["enabled"] != false {
+	if err != nil || ni.APIKey != "builtin-nodeimage-api-key" || ni.Enabled != false {
 		t.Fatalf("LoadNodeImageSettings got (%+v, %v)", ni, err)
 	}
 
@@ -69,7 +69,7 @@ func TestLoadR2AndNodeImageSettings(t *testing.T) {
 		t.Fatal(err)
 	}
 	ni2, err := st.LoadNodeImageSettings(context.Background())
-	if err != nil || ni2["enabled"] != true || ni2["api_key"] != "builtin-nodeimage-api-key" {
+	if err != nil || ni2.Enabled != true || ni2.APIKey != "builtin-nodeimage-api-key" {
 		t.Fatalf("LoadNodeImageSettings stored got (%+v, %v)", ni2, err)
 	}
 }

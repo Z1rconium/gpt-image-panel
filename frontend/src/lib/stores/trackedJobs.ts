@@ -114,6 +114,8 @@ export function createTrackedJobsController() {
     clearTimer(tracker);
     if (!tracker.source && shouldOpenSource(tracker)) {
       openSource(tracker);
+    } else if (isActiveJobStatus(job.status) && needsFallbackPoll(tracker)) {
+      schedulePoll(tracker);
     }
     void apply(tracker, job);
   }

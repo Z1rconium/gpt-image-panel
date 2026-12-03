@@ -23,15 +23,15 @@ import (
 
 // Service implements Settings, Presets, Provider Mapping, R2 Health, and Overall Config business logic.
 type Service struct {
-	cfgStore            *config.Store
-	db                  *db.DB
-	store               *settingsstore.Store
-	pool                *httpx.ClientPool
-	writeGuard          settingsstore.WriteGuard
-	nowFn               func() time.Time
-	lookupIPs           func(context.Context, string) ([]string, error)
-	s3ClientFactory     func(r2.EffectiveSettings, int) r2.S3Client
-	reloadOverallConfig func(context.Context, bool) error
+	cfgStore        *config.Store
+	db              *db.DB
+	store           *settingsstore.Store
+	pool            *httpx.ClientPool
+	writeGuard      settingsstore.WriteGuard
+	nowFn           func() time.Time
+	lookupIPs       func(context.Context, string) ([]string, error)
+	s3ClientFactory func(r2.EffectiveSettings, int) r2.S3Client
+	reloader        *db.OverallConfigReloader
 }
 
 // Option customizes Service construction.
@@ -57,9 +57,9 @@ func WithS3ClientFactory(fn func(r2.EffectiveSettings, int) r2.S3Client) Option 
 	return func(s *Service) { s.s3ClientFactory = fn }
 }
 
-// WithReloadOverallConfig registers a hook called after PUT /api/settings/overall-config.
-func WithReloadOverallConfig(fn func(context.Context, bool) error) Option {
-	return func(s *Service) { s.reloadOverallConfig = fn }
+// WithConfigReloader attaches the shared OverallConfigReloader invoked after PUT /api/settings/overall-config.
+func WithConfigReloader(r *db.OverallConfigReloader) Option {
+	return func(s *Service) { s.reloader = r }
 }
 
 // NewService constructs a settings Service.
@@ -120,26 +120,23 @@ func validateOptimizerSecretBinding(reg *secrets.Registry, opt settingsstore.Pro
 	return validateSecretBindingOr422(reg, opt.APIKey, secrets.PurposePromptOptimizer, opt.APIURL)
 }
 
-func validateR2SecretBindings(reg *secrets.Registry, r2Map map[string]any) error {
-	endpoint, _ := r2Map["endpoint_url"].(string)
+func validateR2SecretBindings(reg *secrets.Registry, r2Cfg settingsschema.R2BackupSettings) error {
 	for _, pair := range []struct {
-		field   string
+		val     string
 		purpose secrets.SecretPurpose
 	}{
-		{"access_key_id", secrets.PurposeR2AccessKeyID},
-		{"secret_access_key", secrets.PurposeR2SecretKey},
+		{r2Cfg.AccessKeyID, secrets.PurposeR2AccessKeyID},
+		{r2Cfg.SecretAccessKey, secrets.PurposeR2SecretKey},
 	} {
-		val, _ := r2Map[pair.field].(string)
-		if err := validateSecretBindingOr422(reg, val, pair.purpose, endpoint); err != nil {
+		if err := validateSecretBindingOr422(reg, pair.val, pair.purpose, r2Cfg.EndpointURL); err != nil {
 			return err
 		}
 	}
 	return nil
 }
 
-func validateNodeImageSecretBinding(reg *secrets.Registry, niMap map[string]any) error {
-	val, _ := niMap["api_key"].(string)
-	return validateSecretBindingOr422(reg, val, secrets.PurposeNodeImageAPIKey, nodeimage.DefaultAPIURL)
+func validateNodeImageSecretBinding(reg *secrets.Registry, niCfg settingsschema.NodeImageSettings) error {
+	return validateSecretBindingOr422(reg, niCfg.APIKey, secrets.PurposeNodeImageAPIKey, nodeimage.DefaultAPIURL)
 }
 
 func validateWebhookSecurity(cfg *config.Config, reg *secrets.Registry, rawWebhook string) error {
@@ -304,29 +301,19 @@ func (s *Service) buildResponseFromPayload(cfg *config.Config, st *settingsstore
 		APIKeySecretID:          optKeyView.SecretID,
 	}
 
-	r2AK, _ := st.R2Backup["access_key_id"].(string)
-	r2SK, _ := st.R2Backup["secret_access_key"].(string)
-	r2AKView := reg.ClassifySecret(r2AK)
-	r2SKView := reg.ClassifySecret(r2SK)
-	r2Enabled, _ := st.R2Backup["enabled"].(bool)
-	r2Endpoint, _ := st.R2Backup["endpoint_url"].(string)
-	r2Bucket, _ := st.R2Backup["bucket_name"].(string)
-	r2Region, _ := st.R2Backup["region"].(string)
-	if strings.TrimSpace(r2Region) == "" {
+	r2AKView := reg.ClassifySecret(st.R2Backup.AccessKeyID)
+	r2SKView := reg.ClassifySecret(st.R2Backup.SecretAccessKey)
+	r2Region := strings.TrimSpace(st.R2Backup.Region)
+	if r2Region == "" {
 		r2Region = "auto"
 	}
-	r2Prefix, _ := st.R2Backup["key_prefix"].(string)
-	r2Interval := 0
-	if iv, ok := st.R2Backup["sync_interval_hours"].(int); ok && iv >= 0 {
-		r2Interval = iv
-	}
 	r2Resp := settingsschema.R2BackupSettingsResponse{
-		Enabled:                 r2Enabled,
-		EndpointURL:             strings.TrimSpace(r2Endpoint),
-		BucketName:              strings.TrimSpace(r2Bucket),
-		Region:                  strings.TrimSpace(r2Region),
-		KeyPrefix:               strings.TrimSpace(r2Prefix),
-		SyncIntervalHours:       r2Interval,
+		Enabled:                 st.R2Backup.Enabled,
+		EndpointURL:             strings.TrimSpace(st.R2Backup.EndpointURL),
+		BucketName:              strings.TrimSpace(st.R2Backup.BucketName),
+		Region:                  r2Region,
+		KeyPrefix:               strings.TrimSpace(st.R2Backup.KeyPrefix),
+		SyncIntervalHours:       max(0, st.R2Backup.SyncIntervalHours),
 		AccessKeyIDMasked:       r2AKView.Masked,
 		HasAccessKeyID:          r2AKView.Has,
 		AccessKeyIDSource:       r2AKView.Source,
@@ -339,12 +326,10 @@ func (s *Service) buildResponseFromPayload(cfg *config.Config, st *settingsstore
 		SecretAccessKeySecretID: r2SKView.SecretID,
 	}
 
-	niEnabled, _ := st.NodeImage["enabled"].(bool)
-	niKey, _ := st.NodeImage["api_key"].(string)
-	niKeyView := reg.ClassifySecret(niKey)
+	niKeyView := reg.ClassifySecret(st.NodeImage.APIKey)
 	_, niErr := nodeimage.ResolveSettings(cfg, st.NodeImage, false)
 	niResp := settingsschema.NodeImageSettingsResponse{
-		Enabled:          niEnabled,
+		Enabled:          st.NodeImage.Enabled,
 		APIKeyMasked:     niKeyView.Masked,
 		HasAPIKey:        niKeyView.Has,
 		APIKeyResolvable: niErr == nil,
@@ -484,81 +469,72 @@ func applyAIAssistantUpdates(cur settingsstore.AIAssistantSettings, req *setting
 	return out
 }
 
-func applyR2Updates(cur map[string]any, req *settingsschema.R2BackupSettingsRequest) map[string]any {
-	out := make(map[string]any, len(cur)+8)
-	for k, v := range cur {
-		out[k] = v
-	}
+func applyR2Updates(cur settingsschema.R2BackupSettings, req *settingsschema.R2BackupSettingsRequest) settingsschema.R2BackupSettings {
+	out := cur
 	if req == nil {
 		return out
 	}
 	if req.Enabled != nil {
-		out["enabled"] = *req.Enabled
+		out.Enabled = *req.Enabled
 	}
 	if req.EndpointURL != nil {
 		nextEndpoint := strings.TrimSpace(*req.EndpointURL)
-		curEndpoint, _ := out["endpoint_url"].(string)
-		ak, _ := out["access_key_id"].(string)
-		sk, _ := out["secret_access_key"].(string)
-		if (ak != "" || sk != "") && !secrets.SameOrigin(curEndpoint, nextEndpoint) {
-			out["access_key_id"] = ""
-			out["secret_access_key"] = ""
+		if (out.AccessKeyID != "" || out.SecretAccessKey != "") && !secrets.SameOrigin(out.EndpointURL, nextEndpoint) {
+			out.AccessKeyID = ""
+			out.SecretAccessKey = ""
 		}
-		out["endpoint_url"] = nextEndpoint
+		out.EndpointURL = nextEndpoint
 	}
 	if req.BucketName != nil {
-		out["bucket_name"] = strings.TrimSpace(*req.BucketName)
+		out.BucketName = strings.TrimSpace(*req.BucketName)
 	}
 	if req.Region != nil {
 		r := strings.TrimSpace(*req.Region)
 		if r == "" {
 			r = "auto"
 		}
-		out["region"] = r
+		out.Region = r
 	}
 	if req.KeyPrefix != nil {
-		out["key_prefix"] = strings.TrimSpace(*req.KeyPrefix)
+		out.KeyPrefix = strings.TrimSpace(*req.KeyPrefix)
 	}
 	if req.SyncIntervalHours != nil {
-		out["sync_interval_hours"] = *req.SyncIntervalHours
+		out.SyncIntervalHours = *req.SyncIntervalHours
 	}
 	for _, pair := range []struct {
-		key string
+		dst *string
 		val *string
 	}{
-		{"access_key_id", req.AccessKeyID},
-		{"secret_access_key", req.SecretAccessKey},
+		{&out.AccessKeyID, req.AccessKeyID},
+		{&out.SecretAccessKey, req.SecretAccessKey},
 	} {
 		if pair.val == nil {
 			continue
 		}
 		k := strings.TrimSpace(*pair.val)
 		if k != "" && k != settingsschema.MaskedSecretValue {
-			out[pair.key] = k
+			*pair.dst = k
 		} else if k == "" {
-			out[pair.key] = ""
+			*pair.dst = ""
 		}
 	}
 	return out
 }
 
-func applyNodeImageUpdates(cur map[string]any, req *settingsschema.NodeImageSettingsRequest) map[string]any {
-	out := make(map[string]any, len(cur)+2)
-	for k, v := range cur {
-		out[k] = v
-	}
+func applyNodeImageUpdates(cur settingsschema.NodeImageSettings, req *settingsschema.NodeImageSettingsRequest) settingsschema.NodeImageSettings {
+	out := cur
 	if req == nil {
 		return out
 	}
 	if req.Enabled != nil {
-		out["enabled"] = *req.Enabled
+		out.Enabled = *req.Enabled
 	}
 	if req.APIKey != nil {
 		k := strings.TrimSpace(*req.APIKey)
 		if k != "" && k != settingsschema.MaskedSecretValue {
-			out["api_key"] = k
+			out.APIKey = k
 		} else if k == "" {
-			out["api_key"] = ""
+			out.APIKey = ""
 		}
 	}
 	return out
@@ -678,11 +654,11 @@ func (s *Service) UpdateSettings(ctx context.Context, req *settingsschema.Settin
 		updatedAssistant = &assist
 	}
 
-	var updatedR2 map[string]any
+	var updatedR2 *settingsschema.R2BackupSettings
 	if req.R2Backup != nil {
-		r2Map := applyR2Updates(st.R2Backup, req.R2Backup)
-		if ep, _ := r2Map["endpoint_url"].(string); ep != "" {
-			if err := validators.ValidateR2EndpointURL(ctx, ep, true, s.lookupIPs); err != nil {
+		r2Cfg := applyR2Updates(st.R2Backup, req.R2Backup)
+		if r2Cfg.EndpointURL != "" {
+			if err := validators.ValidateR2EndpointURL(ctx, r2Cfg.EndpointURL, true, s.lookupIPs); err != nil {
 				return settingsschema.SettingsResponse{}, &coreerrors.DomainError{
 					Status: http.StatusUnprocessableEntity,
 					Detail: err.Error(),
@@ -690,19 +666,19 @@ func (s *Service) UpdateSettings(ctx context.Context, req *settingsschema.Settin
 				}
 			}
 		}
-		if err := validateR2SecretBindings(reg, r2Map); err != nil {
+		if err := validateR2SecretBindings(reg, r2Cfg); err != nil {
 			return settingsschema.SettingsResponse{}, err
 		}
-		updatedR2 = r2Map
+		updatedR2 = &r2Cfg
 	}
 
-	var updatedNodeImage map[string]any
+	var updatedNodeImage *settingsschema.NodeImageSettings
 	if req.NodeImage != nil {
-		niMap := applyNodeImageUpdates(st.NodeImage, req.NodeImage)
-		if err := validateNodeImageSecretBinding(reg, niMap); err != nil {
+		niCfg := applyNodeImageUpdates(st.NodeImage, req.NodeImage)
+		if err := validateNodeImageSecretBinding(reg, niCfg); err != nil {
 			return settingsschema.SettingsResponse{}, err
 		}
-		updatedNodeImage = niMap
+		updatedNodeImage = &niCfg
 	}
 
 	st.Presets[targetIdx] = draft
@@ -723,12 +699,12 @@ func (s *Service) UpdateSettings(ctx context.Context, req *settingsschema.Settin
 		}
 	}
 	if updatedR2 != nil {
-		if err := s.store.SaveR2BackupSettings(ctx, updatedR2); err != nil {
+		if err := s.store.SaveR2BackupSettings(ctx, *updatedR2); err != nil {
 			return settingsschema.SettingsResponse{}, err
 		}
 	}
 	if updatedNodeImage != nil {
-		if err := s.store.SaveNodeImageSettings(ctx, updatedNodeImage); err != nil {
+		if err := s.store.SaveNodeImageSettings(ctx, *updatedNodeImage); err != nil {
 			return settingsschema.SettingsResponse{}, err
 		}
 	}

@@ -532,45 +532,13 @@ func (s *Service) RunGalleryExportGC(ctx context.Context, workerID string) error
 	}
 }
 
-func r2SyncIntervalHours(rawSettings map[string]any, fallback int) int {
-	if rawSettings != nil {
-		if v, ok := rawSettings["sync_interval_hours"]; ok && v != nil {
-			switch n := v.(type) {
-			case int:
-				if n > 0 {
-					return n
-				}
-				return 0
-			case int64:
-				if n > 0 {
-					return int(n)
-				}
-				return 0
-			case float64:
-				if int(n) > 0 {
-					return int(n)
-				}
-				return 0
-			}
-		}
-	}
-	if fallback > 0 {
-		return fallback
-	}
-	return 0
-}
-
 func (s *Service) scheduledR2Delay(ctx context.Context) time.Duration {
 	cfg := s.cfgStore.Load()
-	fallback := 0
-	if cfg != nil {
-		fallback = cfg.R2SyncIntervalHours
-	}
 	rawSettings, err := s.settings.LoadR2BackupSettings(ctx)
 	if err != nil {
 		return scheduledR2DisabledPollDelay
 	}
-	hours := r2SyncIntervalHours(rawSettings, fallback)
+	hours := rawSettings.SyncIntervalHours
 	if hours <= 0 {
 		return scheduledR2DisabledPollDelay
 	}

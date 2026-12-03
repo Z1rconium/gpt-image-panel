@@ -12,6 +12,7 @@ import (
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/config"
 	coreerrors "github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/errors"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/observability"
+	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/integrations/httpx"
 	assistantschema "github.com/Z1rconium/gpt-image-panel/backend-go/internal/schemas/assistant"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/services/gallery_jobs"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/services/visionpreviews"
@@ -23,6 +24,10 @@ import (
 )
 
 func seedAssistantTestEnv(t *testing.T, allowMaxConcurrency int) (*config.Store, *db.DB, *settingsstore.Store, *gallerystore.Store, *coordination.Store, *ijstore.Store, *galleryjobs.Service, *Service) {
+	return seedAssistantTestEnvWithPool(t, allowMaxConcurrency)
+}
+
+func seedAssistantTestEnvWithPool(t *testing.T, allowMaxConcurrency int, poolOpts ...httpx.PoolOption) (*config.Store, *db.DB, *settingsstore.Store, *gallerystore.Store, *coordination.Store, *ijstore.Store, *galleryjobs.Service, *Service) {
 	t.Helper()
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "app.sqlite3")
@@ -61,13 +66,15 @@ func seedAssistantTestEnv(t *testing.T, allowMaxConcurrency int) (*config.Store,
 		t.Fatal(err)
 	}
 
+	pool := httpx.NewClientPool(cfg, poolOpts...)
+	t.Cleanup(pool.Close)
 	coord := coordination.NewStore(database)
 	st := settingsstore.NewStore(database, cfgStore)
 	gal := gallerystore.NewStore(database)
 	ij := ijstore.NewStore(database, metrics)
 	gj := galleryjobs.NewService(cfgStore, coord, gal, st, metrics, nil)
 	vp := visionpreviews.NewService(cfgStore, metrics)
-	svc := NewService(cfgStore, coord, st, gal, ij, gj, vp, metrics)
+	svc := NewService(cfgStore, coord, st, gal, ij, gj, vp, metrics, WithHTTPPool(pool))
 	gj.SetAIAnalyzeRunner(svc.RunAIAnalyzeJob)
 	t.Cleanup(func() { svc.Drain() })
 	return cfgStore, database, st, gal, coord, ij, gj, svc

@@ -1,25 +1,18 @@
 package agentclient
 
 import (
-	"bufio"
-	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"io"
 	"net/http"
-	"os"
 	"strings"
-	"time"
 
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/config"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/apipaths"
-	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/redaction"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/utils"
-	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/validators"
 	assistantclient "github.com/Z1rconium/gpt-image-panel/backend-go/internal/integrations/assistant"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/integrations/httpx"
+	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/integrations/llmclient"
 )
 
 const (
@@ -54,6 +47,7 @@ type StreamParams struct {
 type Client struct {
 	cfgStore *config.Store
 	pool     *httpx.ClientPool
+	llm      *llmclient.Client
 }
 
 // NewClient constructs an agentclient.Client.
@@ -61,7 +55,11 @@ func NewClient(cfgStore *config.Store, pool *httpx.ClientPool) *Client {
 	if pool == nil && cfgStore != nil {
 		pool = httpx.NewClientPool(cfgStore.Load())
 	}
-	return &Client{cfgStore: cfgStore, pool: pool}
+	return &Client{
+		cfgStore: cfgStore,
+		pool:     pool,
+		llm:      llmclient.NewClient(cfgStore, pool),
+	}
 }
 
 // BuildChatPayload constructs a streaming /v1/chat/completions request body.
@@ -243,13 +241,7 @@ func (c *Client) StreamAgentResponse(ctx context.Context, params StreamParams, e
 		cfg = c.cfgStore.Load()
 	}
 	normPath := assistantclient.NormalizeAPIPath(params.APIPath)
-	endpoint, err := assistantclient.ValidateEndpoint(ctx, params.APIURL, normPath)
-	if err != nil {
-		return &ClientError{Status: http.StatusBadRequest, Message: err.Error(), Err: err}
-	}
-	targetURL, err := httpx.PrepareOutgoingURL(endpoint, func(u string) error {
-		return validators.ValidateUpstreamURL(ctx, u, false, nil)
-	})
+	targetURL, err := assistantclient.ValidateEndpointWithPool(ctx, c.pool, params.APIURL, normPath)
 	if err != nil {
 		return &ClientError{Status: http.StatusBadRequest, Message: err.Error(), Err: err}
 	}
@@ -293,12 +285,8 @@ func (c *Client) StreamAgentResponse(ctx context.Context, params StreamParams, e
 		return err
 	}
 
-	if c.pool == nil {
+	if c.llm == nil {
 		return errors.New("agent HTTP client pool is not configured")
-	}
-	httpClient, err := c.pool.Get(httpx.TimeoutUpstream, "", true)
-	if err != nil {
-		return err
 	}
 
 	maxRespBytes := int64(4 * 1024 * 1024)
@@ -312,45 +300,31 @@ func (c *Client) StreamAgentResponse(ctx context.Context, params StreamParams, e
 		maxFrameBytes = min(maxFrameBytes, maxRespBytes)
 	}
 
-	reqCtx, cancel := context.WithTimeout(ctx, time.Duration(RequestTotalTimeoutSeconds(timeoutSec))*time.Second)
-	defer cancel()
-
-	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, targetURL, bytes.NewReader(bodyBytes))
+	resp, reqCtx, cancel, err := c.llm.PostStream(ctx, llmclient.StreamRequestParams{
+		TargetURL:         targetURL,
+		APIKey:            params.APIKey,
+		Body:              bodyBytes,
+		TimeoutKind:       httpx.TimeoutUpstream,
+		TimeoutSeconds:    RequestTotalTimeoutSeconds(timeoutSec),
+		ErrorBodyMaxBytes: errorBodyMaxBytes,
+		Label:             "Agent endpoint",
+	})
 	if err != nil {
+		var toErr *llmclient.TimeoutError
+		if errors.As(err, &toErr) {
+			return &TimeoutError{Err: toErr.Err}
+		}
+		var llmErr *llmclient.Error
+		if errors.As(err, &llmErr) {
+			if len(params.Tools) > 0 && len(llmErr.RawBody) > 0 && looksLikeToolsUnsupported(llmErr.Status, string(llmErr.RawBody)) {
+				return &ToolsUnsupportedError{}
+			}
+			return &ClientError{Status: llmErr.Status, Message: llmErr.Message, Err: llmErr.Err}
+		}
 		return err
 	}
-	req.Header.Set("Content-Type", "application/json")
-	if params.APIKey != "" {
-		req.Header.Set("Authorization", "Bearer "+params.APIKey)
-	}
-
-	resp, err := httpClient.Do(req)
-	if err != nil {
-		if reqCtx.Err() == context.DeadlineExceeded || os.IsTimeout(err) {
-			return &TimeoutError{Err: err}
-		}
-		if ctx.Err() != nil {
-			return ctx.Err()
-		}
-		return &ClientError{
-			Status:  http.StatusBadGateway,
-			Message: redaction.RedactSensitiveText("Agent endpoint connection error: "+err.Error(), params.APIKey),
-			Err:     err,
-		}
-	}
+	defer cancel()
 	defer func() { _ = resp.Body.Close() }()
-
-	if resp.StatusCode != http.StatusOK {
-		errRaw, _ := io.ReadAll(io.LimitReader(resp.Body, errorBodyMaxBytes))
-		errText := string(errRaw)
-		if len(params.Tools) > 0 && looksLikeToolsUnsupported(resp.StatusCode, errText) {
-			return &ToolsUnsupportedError{}
-		}
-		return &ClientError{
-			Status:  resp.StatusCode,
-			Message: fmt.Sprintf("Agent endpoint returned HTTP %d", resp.StatusCode),
-		}
-	}
 
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
 	if strings.Contains(ct, "text/event-stream") {
@@ -358,22 +332,20 @@ func (c *Client) StreamAgentResponse(ctx context.Context, params StreamParams, e
 	}
 
 	// Non-streaming JSON body fallback when gateway ignored stream=true
-	raw, rerr := io.ReadAll(io.LimitReader(resp.Body, maxRespBytes+1))
-	if rerr != nil {
-		if reqCtx.Err() == context.DeadlineExceeded || os.IsTimeout(rerr) {
-			return &TimeoutError{Err: rerr}
-		}
-		if ctx.Err() != nil {
+	decoded, err := llmclient.ReadBoundedJSON(reqCtx, resp.Body, maxRespBytes, "Agent", params.APIKey)
+	if err != nil {
+		if ctx.Err() != nil && reqCtx.Err() != context.DeadlineExceeded {
 			return ctx.Err()
 		}
-		return &ClientError{Status: http.StatusBadGateway, Message: "Agent response read error", Err: rerr}
-	}
-	if int64(len(raw)) > maxRespBytes {
-		return &ClientError{Status: http.StatusBadGateway, Message: fmt.Sprintf("Agent response exceeded %d bytes", maxRespBytes)}
-	}
-	var decoded map[string]any
-	if err := json.Unmarshal(raw, &decoded); err != nil || decoded == nil {
-		return &ClientError{Status: http.StatusBadGateway, Message: "Agent endpoint returned a non-JSON response", Err: err}
+		var toErr *llmclient.TimeoutError
+		if errors.As(err, &toErr) {
+			return &TimeoutError{Err: toErr.Err}
+		}
+		var llmErr *llmclient.Error
+		if errors.As(err, &llmErr) {
+			return &ClientError{Status: llmErr.Status, Message: llmErr.Message, Err: llmErr.Err}
+		}
+		return err
 	}
 	var events []AgentStreamEvent
 	if useResponses {
@@ -397,30 +369,6 @@ type streamParser interface {
 	Finish() []AgentStreamEvent
 }
 
-type byteLimitReader struct {
-	r         io.Reader
-	remaining int64
-	exceeded  bool
-}
-
-func (b *byteLimitReader) Read(p []byte) (int, error) {
-	if b.remaining <= 0 {
-		var probe [1]byte
-		n, err := b.r.Read(probe[:])
-		if n > 0 {
-			b.exceeded = true
-			return 0, fmt.Errorf("Agent response stream exceeded byte limit")
-		}
-		return 0, err
-	}
-	if int64(len(p)) > b.remaining {
-		p = p[:b.remaining]
-	}
-	n, err := b.r.Read(p)
-	b.remaining -= int64(n)
-	return n, err
-}
-
 func (c *Client) consumeSSEStream(
 	reqCtx context.Context,
 	body io.Reader,
@@ -437,71 +385,28 @@ func (c *Client) consumeSSEStream(
 		p = NewChatStreamParser(secret)
 	}
 
-	lr := &byteLimitReader{r: body, remaining: maxRespBytes}
-	scanner := bufio.NewScanner(lr)
-	scanner.Buffer(make([]byte, 64*1024), int(max(64*1024, maxFrameBytes)))
-
-	var dataLines []string
-	flushFrame := func() (stop bool, err error) {
-		if len(dataLines) == 0 {
-			return false, nil
-		}
-		payloadStr := strings.TrimSpace(strings.Join(dataLines, "\n"))
-		dataLines = dataLines[:0]
-		if payloadStr == "" {
-			return false, nil
-		}
-		if payloadStr == "[DONE]" {
-			return true, nil
-		}
-		var evObj map[string]any
-		if uErr := json.Unmarshal([]byte(payloadStr), &evObj); uErr != nil || evObj == nil {
-			return false, nil
-		}
+	err := llmclient.StreamSSE(reqCtx, body, maxRespBytes, maxFrameBytes, "Agent", secret, func(evObj map[string]any) error {
 		events, ferr := p.Feed(evObj)
 		if ferr != nil {
-			return false, ferr
+			return ferr
 		}
 		for _, nev := range events {
 			if eErr := emit(nev); eErr != nil {
-				return false, eErr
+				return eErr
 			}
 		}
-		return false, nil
-	}
-
-	for scanner.Scan() {
-		line := strings.TrimRight(scanner.Text(), "\r")
-		if line == "" {
-			stop, ferr := flushFrame()
-			if ferr != nil {
-				return ferr
-			}
-			if stop {
-				break
-			}
-			continue
+		return nil
+	})
+	if err != nil {
+		var toErr *llmclient.TimeoutError
+		if errors.As(err, &toErr) {
+			return &TimeoutError{Err: toErr.Err}
 		}
-		if strings.HasPrefix(line, ":") {
-			continue
+		var llmErr *llmclient.Error
+		if errors.As(err, &llmErr) {
+			return &ClientError{Status: llmErr.Status, Message: llmErr.Message, Err: llmErr.Err}
 		}
-		if strings.HasPrefix(line, "data:") {
-			val := strings.TrimPrefix(line, "data:")
-			val = strings.TrimPrefix(val, " ")
-			dataLines = append(dataLines, val)
-		}
-	}
-	if serr := scanner.Err(); serr != nil {
-		if reqCtx.Err() == context.DeadlineExceeded || os.IsTimeout(serr) {
-			return &TimeoutError{Err: serr}
-		}
-		if lr.exceeded {
-			return &ClientError{Status: http.StatusBadGateway, Message: serr.Error(), Err: serr}
-		}
-		return &ClientError{Status: http.StatusBadGateway, Message: redaction.RedactSensitiveText("Agent response stream error: "+serr.Error(), secret), Err: serr}
-	}
-	if _, ferr := flushFrame(); ferr != nil {
-		return ferr
+		return err
 	}
 	for _, nev := range p.Finish() {
 		if eErr := emit(nev); eErr != nil {

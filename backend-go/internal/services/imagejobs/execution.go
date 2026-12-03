@@ -24,7 +24,6 @@ import (
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/redaction"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/secrets"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/utils"
-	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/validators"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/integrations/upstream"
 	galleryschema "github.com/Z1rconium/gpt-image-panel/backend-go/internal/schemas/gallery"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/schemas/generation"
@@ -101,31 +100,6 @@ func GalleryEntryJobResult(cfg *config.Config, entry *galleryschema.GalleryEntry
 		"api_preset_name":      entry.APIPresetName,
 		"completed_at":         entry.CompletedAt,
 	}
-}
-
-func upstreamEntryToResultMap(cfg *config.Config, entry *upstream.GalleryEntry) map[string]any {
-	imgURL := entry.ImageURL
-	if imgURL == "" {
-		if u, ok := media.ImageURLForFilename(cfg, entry.Filename, time.Now().UTC()); ok && u != "" {
-			imgURL = u
-		} else {
-			imgURL = "/api/image/" + cdn.QuotePathSegment(entry.Filename)
-		}
-	}
-	res := map[string]any{
-		"image_id":     entry.ID,
-		"image_url":    imgURL,
-		"filename":     entry.Filename,
-		"image_width":  entry.Width,
-		"image_height": entry.Height,
-		"diagnostics":  []string{},
-	}
-	for k, v := range entry.Metadata {
-		if v != nil {
-			res[k] = v
-		}
-	}
-	return res
 }
 
 // RebuildRequest reconstructs a unit's validated GenerateRequest or EditRequest with n=1 and without _provider_snapshot.
@@ -222,6 +196,12 @@ type unitExecution struct {
 	remotePhase           string
 	diagnostics           *diagnostics.UnitDiagnostics
 	providerConfig        any
+	editImageSources      []upstream.ImageEditSource
+	editMaskSource        *upstream.ImageEditSource
+	editMarkupSource      *upstream.ImageEditSource
+	editMaskCoverage      *float64
+	editMaskApplied       bool
+	editMarkupApplied     bool
 }
 
 type unitOutcome struct {
@@ -325,7 +305,7 @@ func (e *unitExecution) run(ctx context.Context, rebuildErr error) error {
 		return nil
 	}
 
-	entries, err := e.session.RunUpstream(ctx, e.runUpstream)
+	artifacts, err := e.session.RunUpstream(ctx, e.runUpstream)
 	if err != nil {
 		if errors.Is(err, ErrUnitLeaseLost) {
 			e.logLeaseLost()
@@ -338,12 +318,12 @@ func (e *unitExecution) run(ctx context.Context, rebuildErr error) error {
 		e.fail(ctx, err)
 		return nil
 	}
-	if len(entries) == 0 {
+	if len(artifacts) == 0 {
 		e.fail(ctx, &upstream.UpstreamAPIError{Message: "No image data in upstream response"})
 		return nil
 	}
 
-	if err := e.complete(ctx, entries); err != nil {
+	if err := e.complete(ctx, artifacts); err != nil {
 		if errors.Is(err, ErrUnitLeaseLost) {
 			e.logLeaseLost()
 			return nil
@@ -396,34 +376,21 @@ func (e *unitExecution) prepare(ctx context.Context) error {
 	}
 	e.preset = &copied
 
-	normURL, err := validators.NormalizeUpstreamBaseURL(strings.TrimRight(copied.APIURL, "/"))
-	if err != nil {
-		return err
-	}
-	e.apiURL = normURL
-
 	st, err := e.svc.settings.LoadSettings(ctx)
 	if err != nil {
 		return err
 	}
-	cfg := e.svc.cfgStore.Load()
-	reg, err := secrets.NewRegistry(cfg, nil)
+	resolved, err := settings.ResolveExecutablePreset(e.svc.cfgStore.Load(), copied, st.UpstreamSocks5Proxy, settings.PresetResolveOptions{
+		APIKeyLabel:    "API key",
+		APIURLRequired: true,
+		IncludeProxy:   true,
+	})
 	if err != nil {
 		return err
 	}
-	resolvedKey, err := reg.ResolveSecretReference(copied.APIKey, secrets.PurposeUpstreamAPI, e.apiURL, "API key")
-	if err != nil {
-		return err
-	}
-	e.apiKey = resolvedKey
-
-	if strings.TrimSpace(st.UpstreamSocks5Proxy) != "" {
-		resolvedProxy, err := reg.ResolveSecretReference(st.UpstreamSocks5Proxy, secrets.PurposeUpstreamProxy, "", "SOCKS5 proxy")
-		if err != nil {
-			return err
-		}
-		e.socks5Proxy = strings.TrimSpace(resolvedProxy)
-	}
+	e.apiURL = resolved.APIURL
+	e.apiKey = resolved.APIKey
+	e.socks5Proxy = resolved.ProxyURL
 
 	e.promptGuard = copied.PromptGuard
 	e.asyncProvider = apipaths.NormalizeProviderKind(copied.ProviderKind) == apipaths.ProviderKindAsyncJSON
@@ -698,19 +665,7 @@ func (e *unitExecution) start(ctx context.Context) error {
 	return nil
 }
 
-func (e *unitExecution) runUpstream(callCtx context.Context) ([]*upstream.GalleryEntry, error) {
-	cfg := e.svc.cfgStore.Load()
-	maxPixels := int64(100_000_000)
-	maxFileBytes := int64(50 * 1024 * 1024)
-	if cfg != nil {
-		if cfg.MaxImagePixels > 0 {
-			maxPixels = int64(cfg.MaxImagePixels)
-		}
-		if cfg.MaxFileSizeMB > 0 {
-			maxFileBytes = int64(cfg.MaxFileSizeMB) * 1024 * 1024
-		}
-	}
-
+func (e *unitExecution) runUpstream(callCtx context.Context) ([]upstream.RawImageArtifact, error) {
 	var previewFn upstream.PreviewFunc
 	if e.genReq.Stream {
 		e.svc.incMetric("image_job.streaming_requested", 1)
@@ -737,14 +692,13 @@ func (e *unitExecution) runUpstream(callCtx context.Context) ([]*upstream.Galler
 		presetPtr = &v
 	}
 
-	var imageSources []upstream.ImageEditSource
-	var maskSource *upstream.ImageEditSource
-	var markupSource *upstream.ImageEditSource
-	var maskCoverage *float64
-	var maskApplied bool
-	var markupApplied bool
-
 	if e.operation == "edit" {
+		e.editImageSources = nil
+		e.editMaskSource = nil
+		e.editMarkupSource = nil
+		e.editMaskCoverage = nil
+		e.editMaskApplied = false
+		e.editMarkupApplied = false
 		for _, rawSrc := range e.unit.EditSources {
 			src := EditSourceFromPayload(rawSrc)
 			upSrc := upstream.ImageEditSource{
@@ -758,103 +712,28 @@ func (e *unitExecution) runUpstream(callCtx context.Context) ([]*upstream.Galler
 			switch src.Role {
 			case "mask":
 				cp := upSrc
-				maskSource = &cp
-				maskApplied = true
-				maskCoverage = src.Coverage
+				e.editMaskSource = &cp
+				e.editMaskApplied = true
+				e.editMaskCoverage = src.Coverage
 			case "markup":
 				cp := upSrc
-				markupSource = &cp
-				markupApplied = true
+				e.editMarkupSource = &cp
+				e.editMarkupApplied = true
 			default:
-				imageSources = append(imageSources, upSrc)
+				e.editImageSources = append(e.editImageSources, upSrc)
 			}
 		}
-		if len(imageSources) == 0 {
+		if len(e.editImageSources) == 0 {
 			return nil, &upstream.UpstreamAPIError{Message: "At least one edit source image is required"}
 		}
 	}
 
-	var pasteBackFn upstream.PasteBackFunc
-	if e.operation == "edit" && maskSource != nil && e.editReq != nil && (e.editReq.PasteBack == nil || *e.editReq.PasteBack) {
-		primaryPath := imageSources[0].TempPath
-		maskPath := maskSource.TempPath
-		pbOpts := imaging.PasteBackOptions{
-			OutputFormat:      e.editReq.OutputFormat,
-			OutputCompression: e.editReq.OutputCompression,
-			Background:        e.editReq.Background,
-		}
-		pasteBackFn = func(imgBytes []byte) ([]byte, string, map[string]any, error) {
-			return imaging.PasteBackFile(imgBytes, primaryPath, maskPath, pbOpts, maxFileBytes, maxPixels)
-		}
-	}
-
-	persistFn := func(pctx context.Context, p upstream.PersistGalleryParams) (*upstream.GalleryEntry, error) {
-		meta := make(map[string]any, len(p.Metadata)+4)
-		for k, v := range p.Metadata {
-			meta[k] = v
-		}
-		if e.operation == "edit" {
-			if maskApplied {
-				meta["mask_applied"] = true
-			}
-			if maskCoverage != nil {
-				meta["mask_coverage"] = *maskCoverage
-			}
-			if markupApplied {
-				meta["markup_applied"] = true
-			}
-		}
-		saved, err := e.svc.gallery.AddToGallery(pctx, p.ImageBytes, p.ImageID, p.Prompt, p.Size, p.Filename, meta)
-		if err != nil {
-			return nil, err
-		}
-		var imgURL string
-		if saved.ImageURL != nil {
-			imgURL = *saved.ImageURL
-		}
-		retMeta := make(map[string]any, len(meta)+10)
-		for k, v := range meta {
-			retMeta[k] = v
-		}
-		retMeta["sent_prompt"] = saved.SentPrompt
-		retMeta["revised_prompt"] = saved.RevisedPrompt
-		retMeta["reported_size"] = saved.ReportedSize
-		retMeta["reported_quality"] = saved.ReportedQuality
-		retMeta["upstream_duration_ms"] = saved.UpstreamDurationMs
-		retMeta["chroma_status"] = saved.ChromaStatus
-		retMeta["diagnostics"] = saved.Diagnostics
-		retMeta["paste_back"] = saved.PasteBack
-		retMeta["paste_back_scale"] = saved.PasteBackScale
-		retMeta["model"] = saved.Model
-		retMeta["quality"] = saved.Quality
-		retMeta["output_format"] = saved.OutputFormat
-		retMeta["output_compression"] = saved.OutputCompression
-		retMeta["background"] = saved.Background
-		retMeta["response_format"] = saved.ResponseFormat
-		retMeta["api_path"] = saved.APIPath
-		retMeta["api_preset_name"] = saved.APIPresetName
-		return &upstream.GalleryEntry{
-			ID:       saved.ID,
-			ImageURL: imgURL,
-			Filename: saved.Filename,
-			Width:    saved.ImageWidth,
-			Height:   saved.ImageHeight,
-			Metadata: retMeta,
-		}, nil
-	}
-
 	hooks := upstream.ExecutionHooks{
-		Progress:       e.session.Progress,
-		Preview:        previewFn,
-		PersistGallery: persistFn,
-		Chroma: func(imgBytes []byte, mode string) ([]byte, string, error) {
-			return imaging.RemoveChromaBackground(imgBytes, mode, maxPixels)
-		},
-		PasteBack:     pasteBackFn,
-		StableImageID: e.stableImageID,
-		StageTimer:    e.stageTimer,
-		UsageSink:     e.usageSink,
-		Diagnostics:   e.diagnostics,
+		Progress:    e.session.Progress,
+		Preview:     previewFn,
+		StageTimer:  e.stageTimer,
+		UsageSink:   e.usageSink,
+		Diagnostics: e.diagnostics,
 	}
 	if e.asyncProvider {
 		hooks.AsyncRemote = e.remote
@@ -869,13 +748,13 @@ func (e *unitExecution) runUpstream(callCtx context.Context) ([]*upstream.Galler
 				e.apiURL,
 				e.apiKey,
 				e.editReq,
-				imageSources,
+				e.editImageSources,
 				presetPtr,
 				e.socks5Proxy,
 				e.providerConfig,
-				maskSource,
-				markupSource,
-				maskCoverage,
+				e.editMaskSource,
+				e.editMarkupSource,
+				e.editMaskCoverage,
 				e.promptGuard,
 				hooks,
 			)
@@ -885,14 +764,14 @@ func (e *unitExecution) runUpstream(callCtx context.Context) ([]*upstream.Galler
 			e.apiURL,
 			e.apiKey,
 			e.editReq,
-			imageSources,
+			e.editImageSources,
 			presetPtr,
 			e.socks5Proxy,
 			e.genReq.Stream,
 			e.genReq.PartialImages,
-			maskSource,
-			markupSource,
-			maskCoverage,
+			e.editMaskSource,
+			e.editMarkupSource,
+			e.editMaskCoverage,
 			e.promptGuard,
 			hooks,
 		)
@@ -914,12 +793,140 @@ func (e *unitExecution) runUpstream(callCtx context.Context) ([]*upstream.Galler
 	)
 }
 
-func (e *unitExecution) complete(ctx context.Context, entries []*upstream.GalleryEntry) error {
-	if err := e.session.FlushProgressUpdates(ctx); err != nil {
-		return err
+func (e *unitExecution) settleArtifact(
+	ctx context.Context,
+	idx, total int,
+	art upstream.RawImageArtifact,
+	duration, completedAt string,
+	nVal int,
+	maxBytes, maxPixels int64,
+) (map[string]any, error) {
+	cfg := e.svc.cfgStore.Load()
+	imgBytes := art.Bytes
+	imageID := e.stableImageID(idx)
+	if imageID == "" {
+		imageID = media.GenerateImageID()
 	}
-	if err := e.session.RaiseIfLeaseLost(); err != nil {
-		return err
+	ext := art.FormatExtension
+	if ext == "" {
+		ext = "png"
+	}
+	filename := imageID + "." + ext
+	detectedFormat := art.DetectedFormat
+
+	entryMeta := make(map[string]any, len(art.Metadata)+10)
+	for k, v := range art.Metadata {
+		entryMeta[k] = v
+	}
+	var actualSize *[2]int
+	if art.Width > 0 && art.Height > 0 {
+		actualSize = &[2]int{art.Width, art.Height}
+	}
+	sentPrompt := art.SentPrompt
+	if sentPrompt == "" {
+		sentPrompt = e.genReq.Prompt
+	}
+	entryMeta["diagnostics"] = upstream.ImageDiagnostics(
+		e.genReq, art.APIPath, e.promptGuard, sentPrompt,
+		art.RevisedPrompt, art.ReportedSize, art.ReportedQuality, actualSize,
+	)
+
+	chromaMode := ""
+	if e.operation != "edit" && strings.HasPrefix(e.genReq.Background, "chroma_") {
+		chromaMode = e.genReq.Background
+	}
+	if chromaMode != "" {
+		e.session.Progress("chroma_removal", fmt.Sprintf("Removing solid background (%d/%d)", idx+1, total))
+		cStart := time.Now()
+		outBytes, cStatus, cerr := imaging.RemoveChromaBackground(imgBytes, chromaMode, maxPixels)
+		e.stageTimer.ObserveSince("chroma_removal", cStart)
+		if cerr != nil {
+			return nil, &upstream.UpstreamImageDownloadError{Message: cerr.Error(), Err: cerr}
+		}
+		imgBytes = outBytes
+		entryMeta["chroma_status"] = cStatus
+		if cStatus == "applied" {
+			detectedFormat = "png"
+			filename = imageID + ".png"
+		}
+	}
+
+	if e.operation == "edit" && e.editMaskSource != nil && e.editReq != nil && (e.editReq.PasteBack == nil || *e.editReq.PasteBack) && len(e.editImageSources) > 0 {
+		e.session.Progress("paste_back", fmt.Sprintf("Pasting masked edit (%d/%d)", idx+1, total))
+		pbOpts := imaging.PasteBackOptions{
+			OutputFormat:      e.editReq.OutputFormat,
+			OutputCompression: e.editReq.OutputCompression,
+			Background:        e.editReq.Background,
+		}
+		pStart := time.Now()
+		outBytes, _, pMeta, perr := imaging.PasteBackFile(imgBytes, e.editImageSources[0].TempPath, e.editMaskSource.TempPath, pbOpts, maxFileBytesLimit(cfg, maxBytes), maxPixels)
+		e.stageTimer.ObserveSince("paste_back", pStart)
+		if perr != nil {
+			return nil, &upstream.UpstreamImageDownloadError{Message: perr.Error(), Err: perr}
+		}
+		imgBytes = outBytes
+		for k, v := range pMeta {
+			entryMeta[k] = v
+		}
+		if df := imaging.DetectImageFormat(imgBytes); df != "" {
+			detectedFormat = df
+			if de := upstream.DetectedFormatExtensions[df]; de != "" {
+				filename = imageID + "." + de
+			}
+		}
+	}
+
+	if int64(len(imgBytes)) > maxBytes {
+		return nil, &upstream.UpstreamImageDownloadError{Message: fmt.Sprintf("Processed image too large: %d bytes (max %d)", len(imgBytes), maxBytes)}
+	}
+	if detectedFormat != "" {
+		entryMeta["output_format"] = detectedFormat
+	}
+	if e.operation == "edit" {
+		if e.editMaskApplied {
+			entryMeta["mask_applied"] = true
+		}
+		if e.editMaskCoverage != nil {
+			entryMeta["mask_coverage"] = *e.editMaskCoverage
+		}
+		if e.editMarkupApplied {
+			entryMeta["markup_applied"] = true
+		}
+	}
+	entryMeta["duration"] = duration
+	entryMeta["completed_at"] = completedAt
+	entryMeta["n"] = nVal
+
+	saveMsg := "Saving generated images"
+	if e.operation == "edit" {
+		saveMsg = "Saving edited images"
+	}
+	e.session.Progress("saving_images", fmt.Sprintf("%s (%d/%d)", saveMsg, idx+1, total))
+	saved, err := e.svc.gallery.AddToGallery(ctx, imgBytes, imageID, e.genReq.Prompt, e.genReq.Size, filename, entryMeta)
+	if err != nil {
+		return nil, err
+	}
+	return GalleryEntryJobResult(cfg, saved), nil
+}
+
+func maxFileBytesLimit(cfg *config.Config, fallback int64) int64 {
+	if cfg != nil && cfg.MaxFileSizeMB > 0 {
+		return int64(cfg.MaxFileSizeMB) * 1024 * 1024
+	}
+	return fallback
+}
+
+func (e *unitExecution) complete(ctx context.Context, artifacts []upstream.RawImageArtifact) error {
+	cfg := e.svc.cfgStore.Load()
+	maxPixels := int64(100_000_000)
+	maxFileBytes := int64(50 * 1024 * 1024)
+	if cfg != nil {
+		if cfg.MaxImagePixels > 0 {
+			maxPixels = int64(cfg.MaxImagePixels)
+		}
+		if cfg.MaxFileSizeMB > 0 {
+			maxFileBytes = int64(cfg.MaxFileSizeMB) * 1024 * 1024
+		}
 	}
 
 	elapsed := time.Since(e.startedAt).Seconds()
@@ -930,25 +937,23 @@ func (e *unitExecution) complete(ctx context.Context, entries []*upstream.Galler
 		nVal = *e.parent.N
 	}
 
-	resultImages := make([]map[string]any, 0, len(entries))
-	for _, entry := range entries {
-		updated, err := e.svc.gallery.UpdateGalleryEntry(ctx, entry.ID, map[string]any{
-			"duration":     duration,
-			"completed_at": completedAt,
-			"n":            nVal,
-		})
-		if err == nil && updated != nil {
-			resultImages = append(resultImages, GalleryEntryJobResult(e.svc.cfgStore.Load(), updated))
-		} else {
-			res := upstreamEntryToResultMap(e.svc.cfgStore.Load(), entry)
-			res["prompt"] = e.genReq.Prompt
-			res["size"] = e.genReq.Size
-			res["completed_at"] = completedAt
-			resultImages = append(resultImages, res)
+	resultImages := make([]map[string]any, 0, len(artifacts))
+	for i, art := range artifacts {
+		item, err := e.settleArtifact(ctx, i, len(artifacts), art, duration, completedAt, nVal, maxFileBytes, maxPixels)
+		if err != nil {
+			return err
 		}
+		resultImages = append(resultImages, item)
 	}
 	if e.svc.kickThumbnail != nil {
 		e.svc.kickThumbnail()
+	}
+
+	if err := e.session.FlushProgressUpdates(ctx); err != nil {
+		return err
+	}
+	if err := e.session.RaiseIfLeaseLost(); err != nil {
+		return err
 	}
 
 	timings := e.stageTimer.Snapshot()

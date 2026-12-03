@@ -8,12 +8,10 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
-	"net/url"
 	"os"
 	"os/signal"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -22,26 +20,12 @@ import (
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/api/frontendembed"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/api/gateway"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/api/routers"
+	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/app"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/config"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/imaging"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/logging"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/observability"
-	agentsvc "github.com/Z1rconium/gpt-image-panel/backend-go/internal/services/agent"
-	assistantsvc "github.com/Z1rconium/gpt-image-panel/backend-go/internal/services/assistant"
-	galleryjobs "github.com/Z1rconium/gpt-image-panel/backend-go/internal/services/gallery_jobs"
-	gallerymaintenance "github.com/Z1rconium/gpt-image-panel/backend-go/internal/services/gallery_maintenance"
-	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/services/imagejobs"
-	runtimemetrics "github.com/Z1rconium/gpt-image-panel/backend-go/internal/services/runtime_metrics"
-	settingssvc "github.com/Z1rconium/gpt-image-panel/backend-go/internal/services/settings"
-	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/services/ssefeed"
-	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/services/visionpreviews"
-	agentstore "github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/agent"
-	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/coordination"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/db"
-	gallerystore "github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/gallery"
-	ijstore "github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/imagejobs"
-	settingsstore "github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/settings"
-	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/thumbnails"
 )
 
 func main() {
@@ -247,192 +231,38 @@ func runServe() error {
 
 	logGranianCompatibilityWarnings(logger)
 
-	var upstreamURL *url.URL
-	if cfg.GoUpstreamURL != "" {
-		u, err := url.Parse(cfg.GoUpstreamURL)
-		if err != nil {
-			return fmt.Errorf("invalid GO_UPSTREAM_URL %q: %w", cfg.GoUpstreamURL, err)
-		}
-		upstreamURL = u
-	}
-
-	if err := db.VerifyStorageWritable(cfg, logger); err != nil {
+	initCtx, cancelInit := context.WithTimeout(context.Background(), 20*time.Second)
+	container, err := app.New(initCtx, cfgStore, logger)
+	if err != nil {
+		cancelInit()
 		return err
 	}
-	metricsStore := observability.NewMetricsStore(2048)
-	// The image entry points initialize libvips on first use. Startup is
-	// gated on storage and configuration, without loading image codecs.
-	database, err := db.Open(cfgStore, metricsStore, logger)
-	if err != nil {
-		return fmt.Errorf("open sqlite database: %w", err)
-	}
-	defer func() { _ = database.Close() }()
 
-	initCtx, cancelInit := context.WithTimeout(context.Background(), 20*time.Second)
-	if err := database.EnsureSchema(initCtx); err != nil {
-		cancelInit()
-		return fmt.Errorf("ensure sqlite schema failed: %w", err)
-	}
-	if err := database.HandshakeSchema(initCtx); err != nil {
-		cancelInit()
-		return fmt.Errorf("sqlite schema handshake failed: %w", err)
-	}
-	if _, scrubbed, err := database.SyncOverallConfigEnvValues(initCtx, os.LookupEnv, cfg.AllowPlaintextSecrets, time.Now().UTC()); err != nil {
-		cancelInit()
-		return fmt.Errorf("sync overall_config_values failed: %w", err)
-	} else if len(scrubbed) > 0 {
-		logger.Warn("Removed legacy plaintext secret overrides from SQLite; rotate any affected credentials and replace them with environment references",
-			slog.String("keys", strings.Join(scrubbed, ",")),
-		)
-	}
-
-	coordStore := coordination.NewStore(database)
-	galStore := gallerystore.NewStore(database)
-	setStore := settingsstore.NewStore(database, cfgStore)
-	thumbStore := thumbnails.NewStore(database, cfgStore)
-	rmService := runtimemetrics.New(cfgStore, cfg, database, coordStore, metricsStore, logger)
-	workerID := rmService.WorkerID()
-
-	topology := ssefeed.NewInstanceTopology(workerID, ssefeed.DefaultPeerHeartbeatWindow)
-	sseLimiter := ssefeed.NewLimiter(cfgStore, coordStore, metricsStore)
-	rmService.SetTopologyRefresh(func(c context.Context) bool {
-		single, _ := topology.Refresh(c, coordStore, time.Now().UTC())
-		return single
-	})
-
-	var maintService *gallerymaintenance.Service
-	jobsService := galleryjobs.NewService(
-		cfgStore, coordStore, galStore, setStore, metricsStore, logger,
-		galleryjobs.WithSSELimiter(sseLimiter),
-		galleryjobs.WithTopology(topology),
-		galleryjobs.WithKickThumbnail(func() {
-			if maintService != nil {
-				maintService.KickThumbnail()
-			}
-		}),
-	)
-	maintService = gallerymaintenance.NewService(cfgStore, coordStore, galStore, setStore, thumbStore, jobsService, metricsStore, logger)
-	imageJobsStore := ijstore.NewStore(database, metricsStore)
-	imageJobsService := imagejobs.NewService(imagejobs.Dependencies{
-		CfgStore:      cfgStore,
-		DB:            database,
-		Store:         imageJobsStore,
-		Gallery:       galStore,
-		Settings:      setStore,
-		Coord:         coordStore,
-		Metrics:       metricsStore,
-		SSELimiter:    sseLimiter,
-		Topology:      topology,
-		Logger:        logger,
-		KickThumbnail: func() { maintService.KickThumbnail() },
-	})
-	visionPreviews := visionpreviews.NewService(cfgStore, metricsStore)
-	rmService.SetVisionPreviewGauges(visionPreviews.Gauges)
-	settingsService := settingssvc.NewService(
-		cfgStore,
-		database,
-		setStore,
-		settingssvc.WithReloadOverallConfig(func(ctx context.Context, includeRestartRequired bool) error {
-			if err := rmService.ReloadOverallConfig(ctx, includeRestartRequired); err != nil {
-				return err
-			}
-			visionPreviews.ClearCache()
-			return nil
-		}),
-	)
-	assistantService := assistantsvc.NewService(
-		cfgStore,
-		coordStore,
-		setStore,
-		galStore,
-		imageJobsStore,
-		jobsService,
-		visionPreviews,
-		metricsStore,
-		assistantsvc.WithLogger(logger),
-	)
-	jobsService.SetAIAnalyzeRunner(assistantService.RunAIAnalyzeJob)
-	agentStore := agentstore.NewStore(database, cfgStore)
-	agentService := agentsvc.NewService(
-		cfgStore,
-		coordStore,
-		agentStore,
-		galStore,
-		imageJobsService,
-		assistantService,
-		visionPreviews,
-		metricsStore,
-		agentsvc.WithLogger(logger),
-		agentsvc.WithWorkerID(workerID),
-		agentsvc.WithSSELimiter(sseLimiter),
-		agentsvc.WithTopology(topology),
-	)
-
-	if err := rmService.ReloadOverallConfig(initCtx, true); err != nil {
+	if err := container.Reloader.Reload(initCtx, true); err != nil {
 		logger.Warn("Initial overall_config_values load failed", slog.String("error", err.Error()))
 	}
 
 	effCfg := cfgStore.Load()
 	if err := effCfg.ValidateStartup(); err != nil {
 		cancelInit()
+		container.Shutdown(context.Background())
 		return err
 	}
 	if effCfg.AllowUnauthenticated && effCfg.AccessKey == "" {
 		logger.Error("SECURITY: ALLOW_UNAUTHENTICATED=true and ACCESS_KEY is unset. All non-health API routes are running without authentication. Set ACCESS_KEY and restart, or keep this deployment isolated from untrusted networks.")
 	}
 
-	maintOwner := "startup-maintenance:" + workerID
-	ttl := 600 * time.Second
-	now := time.Now().UTC()
-	_ = coordStore.TouchWorkerHeartbeat(initCtx, workerID, 0, now)
-	_, _ = topology.Refresh(initCtx, coordStore, now)
-	if acquired, lErr := coordStore.AcquireBackgroundLease(initCtx, "startup_maintenance", maintOwner, now.Add(300*time.Second), now, &ttl); lErr == nil && acquired {
-		if err := maintService.CleanupStaleExportFilesOnce(initCtx); err != nil {
-			logger.Warn("Initial stale export file cleanup failed", slog.String("error", err.Error()))
-		}
-		if err := imageJobsService.CleanupStaleEditSources(initCtx); err != nil {
-			logger.Warn("Initial stale edit source cleanup failed", slog.String("error", err.Error()))
-		}
-		if err := maintService.CleanupOrphanMasksOnce(initCtx, imageJobsStore.ListPersistedMaskJobStems); err != nil {
-			logger.Warn("Initial orphan mask cleanup failed", slog.String("error", err.Error()))
-		}
-		_, _ = coordStore.CompleteBackgroundLease(initCtx, "startup_maintenance", maintOwner, time.Now().UTC())
-	}
-	if err := setStore.BackfillDefaultsIfEmpty(initCtx); err != nil {
-		logger.Warn("Initial settings backfill failed", slog.String("error", err.Error()))
-	}
-	if _, err := imageJobsService.ReconcileActiveJobs(initCtx); err != nil {
-		logger.Warn("Initial active image jobs reconcile failed", slog.String("error", err.Error()))
-	}
-	if err := rmService.RefreshOnce(initCtx); err != nil {
-		logger.Warn("Initial runtime metrics refresh failed", slog.String("error", err.Error()))
-	}
+	container.StartupMaintenance(initCtx)
 	cancelInit()
 
 	gw := gateway.New(
-		cfgStore,
-		upstreamURL,
-		logger,
-		gateway.WithSharedSecret(os.Getenv("GO_GATEWAY_SHARED_SECRET")),
+		container,
 		gateway.WithStaticOptions(routers.WithEmbeddedFS(frontendembed.FS)),
-		gateway.WithDB(database),
-		gateway.WithMetrics(metricsStore),
-		gateway.WithRuntimeMetrics(rmService),
-		gateway.WithGalleryJobs(jobsService),
-		gateway.WithGalleryMaintenance(maintService),
-		gateway.WithImageJobs(imageJobsService),
-		gateway.WithSettingsStore(setStore),
-		gateway.WithThumbnailsStore(thumbStore),
-		gateway.WithVisionPreviews(visionPreviews),
-		gateway.WithSettingsService(settingsService),
-		gateway.WithAssistantService(assistantService),
-		gateway.WithAgentService(agentService),
-		gateway.WithSSELimiter(sseLimiter),
-		gateway.WithTopology(topology),
 	)
 	listenAddr := net.JoinHostPort(effCfg.GranianHost, strconv.Itoa(effCfg.GranianPort))
 	ln, err := net.Listen("tcp", listenAddr)
 	if err != nil {
+		container.Shutdown(context.Background())
 		return fmt.Errorf("listen %s: %w", listenAddr, err)
 	}
 
@@ -459,27 +289,13 @@ func runServe() error {
 
 	logger.Info("Go backend server listening",
 		slog.String("addr", listenAddr),
-		slog.String("worker_id", workerID),
+		slog.String("worker_id", container.WorkerID),
 	)
 
 	sigCtx, stopSig := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stopSig()
 
 	g, gCtx := errgroup.WithContext(sigCtx)
-	bgCtx, cancelBG := context.WithCancel(context.Background())
-	defer cancelBG()
-	var bgWg sync.WaitGroup
-	startWorker := func(name string, fn func(context.Context) error) {
-		bgWg.Add(1)
-		g.Go(func() error {
-			defer bgWg.Done()
-			if err := fn(bgCtx); err != nil && !errors.Is(err, context.Canceled) {
-				logger.Warn("Background worker stopped with error", slog.String("worker", name), slog.String("error", err.Error()))
-			}
-			return nil
-		})
-	}
-
 	g.Go(func() error {
 		err := srv.Serve(ln)
 		if errors.Is(err, http.ErrServerClosed) {
@@ -488,52 +304,7 @@ func runServe() error {
 		return err
 	})
 
-	startWorker("runtime_metrics", rmService.Run)
-	startWorker("worker_heartbeat", func(c context.Context) error {
-		return maintService.RunWorkerHeartbeat(c, workerID)
-	})
-	if effCfg.DispatcherEnabled("image_unit") {
-		startWorker("image_unit", func(c context.Context) error {
-			return imageJobsService.RunImageUnitDispatcher(c, workerID)
-		})
-	}
-	if effCfg.DispatcherEnabled("thumbnail") {
-		startWorker("thumbnail", func(c context.Context) error {
-			return maintService.RunThumbnailDispatcher(c, workerID)
-		})
-	}
-	for _, kind := range []struct {
-		name string
-		kind string
-	}{
-		{"gallery_export", galleryjobs.KindExport},
-		{"gallery_sync", galleryjobs.KindSync},
-		{"gallery_import", galleryjobs.KindImport},
-		{"gallery_nodeimage_upload", galleryjobs.KindNodeImageUpload},
-		{"gallery_ai_analyze", galleryjobs.KindAIAnalyze},
-	} {
-		if effCfg.DispatcherEnabled(kind.name) {
-			k := kind.kind
-			startWorker(kind.name, func(c context.Context) error {
-				return jobsService.RunDispatcher(c, k, workerID)
-			})
-		}
-	}
-	if effCfg.DispatcherEnabled("gallery_file_gc") {
-		startWorker("gallery_file_gc", func(c context.Context) error {
-			return maintService.RunGalleryFileGC(c, workerID, 300*time.Second)
-		})
-	}
-	if effCfg.DispatcherEnabled("gallery_export_gc") {
-		startWorker("gallery_export_gc", func(c context.Context) error {
-			return maintService.RunGalleryExportGC(c, workerID)
-		})
-	}
-	if effCfg.DispatcherEnabled("gallery_r2_scheduled_sync") {
-		startWorker("gallery_r2_scheduled_sync", func(c context.Context) error {
-			return maintService.RunScheduledR2Sync(c, workerID)
-		})
-	}
+	container.StartWorkers()
 
 	g.Go(func() error {
 		<-gCtx.Done()
@@ -553,26 +324,7 @@ func runServe() error {
 
 		drainCtx, cancelDrain := context.WithTimeout(context.Background(), 15*time.Second)
 		defer cancelDrain()
-		if err := agentService.WaitAdmissions(drainCtx); err != nil {
-			logger.Warn("Agent turn admissions drain error", slog.String("error", err.Error()))
-		}
-		cancelBG()
-		if err := agentService.Shutdown(drainCtx); err != nil {
-			logger.Warn("Agent runs shutdown error", slog.String("error", err.Error()))
-		}
-		bgWg.Wait()
-		assistantService.Drain()
-		if err := visionPreviews.Drain(drainCtx); err != nil {
-			logger.Warn("Vision preview drain error", slog.String("error", err.Error()))
-		}
-		cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), 3*time.Second)
-		defer cancelCleanup()
-		if err := coordStore.DeleteWorkerHeartbeat(cleanupCtx, workerID); err != nil {
-			logger.Warn("Worker heartbeat cleanup failed", slog.String("error", err.Error()))
-		}
-		if err := database.Close(); err != nil {
-			logger.Warn("SQLite close error", slog.String("error", err.Error()))
-		}
+		container.Shutdown(drainCtx)
 		return nil
 	})
 

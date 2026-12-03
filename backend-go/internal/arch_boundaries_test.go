@@ -19,7 +19,8 @@ var allowedTargetLayers = map[string]map[string]bool{
 	"store":        {"config": true, "core": true, "schemas": true, "runtime": true, "store": true},
 	"integrations": {"config": true, "core": true, "schemas": true, "runtime": true, "integrations": true},
 	"services":     {"config": true, "core": true, "schemas": true, "runtime": true, "store": true, "integrations": true, "services": true},
-	"api":          {"api": true, "config": true, "core": true, "integrations": true, "store": true, "runtime": true, "schemas": true, "services": true},
+	"app":          {"app": true, "config": true, "core": true, "schemas": true, "runtime": true, "store": true, "integrations": true, "services": true},
+	"api":          {"api": true, "app": true, "config": true, "core": true, "integrations": true, "store": true, "runtime": true, "schemas": true, "services": true},
 }
 
 func layerOfImport(importPath string) string {

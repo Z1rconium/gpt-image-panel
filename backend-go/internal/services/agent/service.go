@@ -44,6 +44,7 @@ type Service struct {
 	imageJobs      *imagejobs.Service
 	assistant      *assistantsvc.Service
 	visionPreviews *visionpreviews.Service
+	pool           *httpx.ClientPool
 	client         *agentclient.Client
 	sseLimit       *ssefeed.Limiter
 	topology       *ssefeed.InstanceTopology
@@ -71,6 +72,11 @@ type Option func(*Service)
 // WithAgentClient overrides the LLM streaming client (for tests).
 func WithAgentClient(c *agentclient.Client) Option {
 	return func(s *Service) { s.client = c }
+}
+
+// WithHTTPPool injects a shared outbound HTTP client pool.
+func WithHTTPPool(pool *httpx.ClientPool) Option {
+	return func(s *Service) { s.pool = pool }
 }
 
 // WithLogger overrides the service logger.
@@ -118,7 +124,6 @@ func NewService(
 	if cfgStore != nil {
 		cfg = cfgStore.Load()
 	}
-	pool := httpx.NewClientPool(cfg)
 	runCtx, runCancel := context.WithCancel(context.Background())
 	s := &Service{
 		cfgStore:       cfgStore,
@@ -127,7 +132,6 @@ func NewService(
 		imageJobs:      imageJobs,
 		assistant:      assistant,
 		visionPreviews: visionPreviews,
-		client:         agentclient.NewClient(cfgStore, pool),
 		sseLimit:       ssefeed.NewLimiter(cfgStore, coord, metrics),
 		logger:         slog.Default(),
 		workerID:       "go-" + utils.NewCorrelationID()[:8],
@@ -142,6 +146,12 @@ func NewService(
 		if opt != nil {
 			opt(s)
 		}
+	}
+	if s.pool == nil {
+		s.pool = httpx.NewClientPool(cfg)
+	}
+	if s.client == nil {
+		s.client = agentclient.NewClient(cfgStore, s.pool)
 	}
 	if s.logger == nil {
 		s.logger = slog.Default()

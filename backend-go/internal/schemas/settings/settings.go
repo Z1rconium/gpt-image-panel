@@ -14,6 +14,43 @@ import (
 
 const MaskedSecretValue = "********"
 
+// R2BackupSettings holds normalized Cloudflare R2 backup settings persisted in settings_kv.
+type R2BackupSettings struct {
+	Enabled           bool   `json:"enabled"`
+	EndpointURL       string `json:"endpoint_url"`
+	BucketName        string `json:"bucket_name"`
+	Region            string `json:"region"`
+	KeyPrefix         string `json:"key_prefix"`
+	AccessKeyID       string `json:"access_key_id"`
+	SecretAccessKey   string `json:"secret_access_key"`
+	SyncIntervalHours int    `json:"sync_interval_hours"`
+}
+
+// NodeImageSettings holds normalized NodeImage upload settings persisted in settings_kv.
+type NodeImageSettings struct {
+	Enabled bool   `json:"enabled"`
+	APIKey  string `json:"api_key"`
+}
+
+// NormalizeR2KeyPrefix normalizes an R2 prefix to "" or "<trimmed>/".
+func NormalizeR2KeyPrefix(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return ""
+	}
+	rawParts := strings.Split(strings.Trim(trimmed, "/"), "/")
+	var parts []string
+	for _, p := range rawParts {
+		if p != "" {
+			parts = append(parts, p)
+		}
+	}
+	if len(parts) == 0 {
+		return ""
+	}
+	return strings.Join(parts, "/") + "/"
+}
+
 var (
 	allowedAPIPaths = []string{
 		apipaths.DefaultAPIPath,

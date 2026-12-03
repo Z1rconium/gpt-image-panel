@@ -6,10 +6,14 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"image"
+	_ "image/png"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -23,6 +27,11 @@ const (
 	EditSourceSniffBytes = 512
 	EditSourceChunkBytes = 1024 * 1024
 	staleEditSourceAge   = 2 * time.Hour
+
+	MaxEditSourceImages = 16
+	MaxEditMaskBytes    = 4 * 1024 * 1024
+	EditInputLimitBytes = 50 * 1024 * 1024
+	MaskTooLargeDetail  = "Mask is too large. Max size is 4 MB."
 )
 
 // EditSourcesTempDir returns the staged edit-source temp directory under cfg.DataDir.
@@ -354,4 +363,329 @@ func (s *Service) CleanupStaleEditSources(ctx context.Context) error {
 		_ = os.Remove(fullPath)
 	}
 	return nil
+}
+
+// ResolveUploadContentType resolves an uploaded multipart file's normalized image MIME type.
+func ResolveUploadContentType(fh *multipart.FileHeader) string {
+	ct := strings.TrimSpace(fh.Header.Get("Content-Type"))
+	if i := strings.IndexByte(ct, ';'); i >= 0 {
+		ct = strings.TrimSpace(ct[:i])
+	}
+	if strings.HasPrefix(strings.ToLower(ct), "image/") {
+		return strings.ToLower(ct)
+	}
+	return media.ImageContentTypeForFilename(fh.Filename)
+}
+
+// IsRasterImageUpload reports whether fh has an accepted raster image extension and non-SVG MIME type.
+func IsRasterImageUpload(fh *multipart.FileHeader) bool {
+	ext := strings.ToLower(filepath.Ext(fh.Filename))
+	if !media.ImageFileExtensions[ext] {
+		return false
+	}
+	ct := ResolveUploadContentType(fh)
+	return ct != "image/svg+xml" && strings.HasPrefix(ct, "image/") && ct != "application/octet-stream"
+}
+
+func collectMultipartFileHeaders(mf *multipart.Form, keys ...string) []*multipart.FileHeader {
+	if mf == nil {
+		return nil
+	}
+	var out []*multipart.FileHeader
+	for _, k := range keys {
+		out = append(out, mf.File[k]...)
+	}
+	return out
+}
+
+func extractMultipartReferenceIDs(mf *multipart.Form) []string {
+	if mf == nil {
+		return nil
+	}
+	seen := make(map[string]bool)
+	var out []string
+	for _, k := range []string{"reference_image_id", "reference_image_id[]"} {
+		for _, raw := range mf.Value[k] {
+			trimmed := strings.TrimSpace(raw)
+			if trimmed != "" && !seen[trimmed] {
+				seen[trimmed] = true
+				out = append(out, trimmed)
+			}
+		}
+	}
+	return out
+}
+
+func sniffMaskDimensions(mask *EditImageSource) *[2]int {
+	if mask == nil || mask.TempPath == "" {
+		return nil
+	}
+	f, err := os.Open(mask.TempPath)
+	if err != nil {
+		return nil
+	}
+	defer f.Close()
+	cfg, _, err := image.DecodeConfig(f)
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return nil
+	}
+	dims := [2]int{cfg.Width, cfg.Height}
+	return &dims
+}
+
+func (s *Service) readEditUploadSources(uploads []*multipart.FileHeader, orientationMaskSize *[2]int) ([]EditImageSource, error) {
+	cfg := s.cfgStore.Load()
+	maxMB := 50
+	if cfg != nil && cfg.MaxFileSizeMB > 0 {
+		maxMB = cfg.MaxFileSizeMB
+	}
+	var out []EditImageSource
+	for i, fh := range uploads {
+		if !IsRasterImageUpload(fh) {
+			CleanupEditSources(out)
+			return nil, &domainerr.DomainError{Status: http.StatusBadRequest, Detail: "Upload must be an image file."}
+		}
+		f, err := fh.Open()
+		if err != nil {
+			CleanupEditSources(out)
+			return nil, &domainerr.DomainError{Status: http.StatusInternalServerError, Detail: "Failed to read uploaded image", Err: err}
+		}
+		var maskDim *[2]int
+		if i == 0 {
+			maskDim = orientationMaskSize
+		}
+		fname := fh.Filename
+		if fname == "" {
+			fname = "image.png"
+		}
+		src, serr := s.CopyEditSourceStreamToTemp(
+			f,
+			fname,
+			ResolveUploadContentType(fh),
+			"Uploaded image is empty.",
+			"Uploaded image is too large. Max size is "+strconv.Itoa(maxMB)+" MB.",
+			"Failed to read uploaded image",
+			0,
+			true,
+			maskDim,
+			"",
+		)
+		_ = f.Close()
+		if serr != nil {
+			CleanupEditSources(out)
+			return nil, serr
+		}
+		out = append(out, src)
+	}
+	return out, nil
+}
+
+func (s *Service) readEditUploadMask(mf *multipart.Form) (*EditImageSource, error) {
+	if mf == nil {
+		return nil, nil
+	}
+	vals := mf.File["mask"]
+	if len(vals) == 0 {
+		return nil, nil
+	}
+	if len(vals) > 1 {
+		return nil, &domainerr.DomainError{Status: http.StatusBadRequest, Detail: "Only one mask is supported."}
+	}
+	fh := vals[0]
+	if !IsRasterImageUpload(fh) || ResolveUploadContentType(fh) != "image/png" {
+		return nil, &domainerr.DomainError{Status: http.StatusBadRequest, Detail: "Mask must be a PNG file."}
+	}
+	f, err := fh.Open()
+	if err != nil {
+		return nil, &domainerr.DomainError{Status: http.StatusInternalServerError, Detail: "Failed to read mask upload", Err: err}
+	}
+	defer f.Close()
+	fname := fh.Filename
+	if fname == "" {
+		fname = "mask.png"
+	}
+	src, err := s.CopyEditSourceStreamToTemp(
+		f,
+		fname,
+		"image/png",
+		"Mask file is empty.",
+		MaskTooLargeDetail,
+		"Failed to read mask upload",
+		MaxEditMaskBytes,
+		false,
+		nil,
+		"",
+	)
+	if err != nil {
+		return nil, err
+	}
+	src.Role = "mask"
+	return &src, nil
+}
+
+func (s *Service) readEditUploadMarkup(mf *multipart.Form) (*EditImageSource, error) {
+	if mf == nil {
+		return nil, nil
+	}
+	vals := mf.File["markup"]
+	if len(vals) == 0 {
+		return nil, nil
+	}
+	if len(mf.File["mask"]) > 0 {
+		return nil, &domainerr.DomainError{Status: http.StatusUnprocessableEntity, Detail: "Mask and markup cannot be combined"}
+	}
+	if len(vals) != 1 {
+		return nil, &domainerr.DomainError{Status: http.StatusUnprocessableEntity, Detail: "Upload one PNG markup layer"}
+	}
+	fh := vals[0]
+	f, err := fh.Open()
+	if err != nil {
+		return nil, &domainerr.DomainError{Status: http.StatusInternalServerError, Detail: "Failed to read markup", Err: err}
+	}
+	defer f.Close()
+	cfg := s.cfgStore.Load()
+	maxBytes := int64(EditInputLimitBytes - 1)
+	if cfg != nil && cfg.MaxFileSizeMB > 0 {
+		cfgCap := int64(cfg.MaxFileSizeMB) * 1024 * 1024
+		if cfgCap < maxBytes {
+			maxBytes = cfgCap
+		}
+	}
+	fname := fh.Filename
+	if fname == "" {
+		fname = "markup.png"
+	}
+	src, err := s.CopyEditSourceStreamToTemp(
+		f,
+		fname,
+		"image/png",
+		"Markup is empty",
+		"Markup must be smaller than 50 MiB",
+		"Failed to read markup",
+		maxBytes,
+		true,
+		nil,
+		"",
+	)
+	if err != nil {
+		return nil, err
+	}
+	src.Role = "markup"
+	return &src, nil
+}
+
+// PrepareEditInputs validates and stages uploaded sources, gallery references, mask, and markup from an edit form.
+// On error, all staged temp files are automatically removed.
+func (s *Service) PrepareEditInputs(ctx context.Context, form *multipart.Form, galleryPrimaryID string) (*EditInputs, error) {
+	var staged []EditImageSource
+	cleanupOnErr := true
+	defer func() {
+		if cleanupOnErr && len(staged) > 0 {
+			CleanupEditSources(staged)
+		}
+	}()
+
+	markupSrc, err := s.readEditUploadMarkup(form)
+	if err != nil {
+		return nil, err
+	}
+	if markupSrc != nil {
+		staged = append(staged, *markupSrc)
+	}
+
+	maskSrc, err := s.readEditUploadMask(form)
+	if err != nil {
+		return nil, err
+	}
+	if maskSrc != nil {
+		staged = append(staged, *maskSrc)
+	}
+
+	refIDs := extractMultipartReferenceIDs(form)
+	if galleryPrimaryID != "" {
+		filtered := refIDs[:0]
+		for _, id := range refIDs {
+			if id != galleryPrimaryID {
+				filtered = append(filtered, id)
+			}
+		}
+		refIDs = filtered
+	}
+
+	uploads := collectMultipartFileHeaders(form, "image", "image[]")
+	hasGalleryPrimary := galleryPrimaryID != ""
+	totalPre := len(uploads) + len(refIDs)
+	if hasGalleryPrimary {
+		totalPre++
+	}
+	if totalPre > MaxEditSourceImages {
+		return nil, &domainerr.DomainError{Status: http.StatusBadRequest, Detail: "At most 16 edit source images are supported."}
+	}
+	if totalPre == 0 {
+		return nil, &domainerr.DomainError{Status: http.StatusUnprocessableEntity, Detail: "Upload image is required."}
+	}
+
+	maskDim := sniffMaskDimensions(maskSrc)
+	var sources []EditImageSource
+
+	if hasGalleryPrimary {
+		prim, gerr := s.ReadGalleryEditSource(ctx, galleryPrimaryID, maskDim)
+		if gerr != nil {
+			return nil, gerr
+		}
+		sources = append(sources, prim)
+		staged = append(staged, prim)
+		if len(uploads) > 0 {
+			upSrcs, uerr := s.readEditUploadSources(uploads, nil)
+			if uerr != nil {
+				return nil, uerr
+			}
+			sources = append(sources, upSrcs...)
+			staged = append(staged, upSrcs...)
+		}
+		if len(refIDs) > 0 {
+			refSrcs, rerr := s.ReadGalleryReferenceEditSources(ctx, refIDs, nil)
+			if rerr != nil {
+				return nil, rerr
+			}
+			sources = append(sources, refSrcs...)
+			staged = append(staged, refSrcs...)
+		}
+	} else if len(uploads) > 0 {
+		upSrcs, uerr := s.readEditUploadSources(uploads, maskDim)
+		if uerr != nil {
+			return nil, uerr
+		}
+		sources = append(sources, upSrcs...)
+		staged = append(staged, upSrcs...)
+		if len(refIDs) > 0 {
+			refSrcs, rerr := s.ReadGalleryReferenceEditSources(ctx, refIDs, nil)
+			if rerr != nil {
+				return nil, rerr
+			}
+			sources = append(sources, refSrcs...)
+			staged = append(staged, refSrcs...)
+		}
+	} else {
+		refSrcs, rerr := s.ReadGalleryReferenceEditSources(ctx, refIDs, maskDim)
+		if rerr != nil {
+			return nil, rerr
+		}
+		sources = append(sources, refSrcs...)
+		staged = append(staged, refSrcs...)
+	}
+
+	if len(sources) == 0 {
+		return nil, &domainerr.DomainError{Status: http.StatusUnprocessableEntity, Detail: "Upload image is required."}
+	}
+	if len(sources) > MaxEditSourceImages {
+		return nil, &domainerr.DomainError{Status: http.StatusBadRequest, Detail: "At most 16 edit source images are supported."}
+	}
+
+	cleanupOnErr = false
+	return &EditInputs{
+		Sources: sources,
+		Mask:    maskSrc,
+		Markup:  markupSrc,
+	}, nil
 }

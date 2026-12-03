@@ -124,7 +124,9 @@ describe('global jobs feed lifecycle', () => {
     const stale = streams[0];
     jobsStore.startJobsEvents();
     stale.onopen?.();
-    expect(jobsStore.shouldRefreshJobsAfterSubmit()).toBe(true);
+    await jobsStore.refreshIfFeedUnhealthy();
+    expect(api.apiFetch).toHaveBeenCalledTimes(1);
+    api.apiFetch.mockClear();
     emit(stale, 'jobs', [job('stale')]);
     emit(stale, 'job', job('stale-completion', { status: 'success' }));
     expect(get(jobsStore).jobs).toEqual([]);
@@ -136,7 +138,8 @@ describe('global jobs feed lifecycle', () => {
     expect(vi.getTimerCount()).toBe(0);
     emit(streams[1], 'jobs', [job('current')]);
     expect(get(jobsStore).jobs[0].job_id).toBe('current');
-    expect(jobsStore.shouldRefreshJobsAfterSubmit()).toBe(false);
+    await jobsStore.refreshIfFeedUnhealthy();
+    expect(api.apiFetch).not.toHaveBeenCalled();
   });
 
   it('drops every callback after cleanup without restarting resources', async () => {

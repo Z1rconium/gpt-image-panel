@@ -7,8 +7,8 @@
     ProviderCapabilities,
     ProviderMappingExtraction
   } from '$lib/api/types/settings';
+  import { loadProviderMappingPrompt, validateProviderMapping } from '$lib/api/settings';
   import { parseProviderConfigText } from '$lib/features/settings/draft';
-  import { settingsStore } from '$lib/stores/settings';
   import { copyText } from '$lib/utils/format';
 
   export let providerKind: ProviderKind = 'openai';
@@ -75,7 +75,7 @@
   async function copyMappingPrompt() {
     promptLoading = true;
     try {
-      const response = await settingsStore.loadProviderMappingPrompt();
+      const response = await loadProviderMappingPrompt();
       await copyText(response.prompt);
       promptCopied = true;
       setTimeout(() => (promptCopied = false), 2000);
@@ -87,7 +87,7 @@
   async function runValidation(config: unknown) {
     validating = true;
     try {
-      const response = await settingsStore.validateProviderMapping({ provider_config: config });
+      const response = await validateProviderMapping({ provider_config: config });
       validationErrors = response.valid ? [] : response.errors;
       capabilities = response.valid ? response.capabilities || null : null;
     } catch {
@@ -132,7 +132,7 @@
       sampleError = $t.settings.mappingSampleInvalidJson;
       return;
     }
-    const response = await settingsStore.validateProviderMapping({
+    const response = await validateProviderMapping({
       provider_config: parsed.value,
       sample_submit: submit,
       sample_poll: poll,

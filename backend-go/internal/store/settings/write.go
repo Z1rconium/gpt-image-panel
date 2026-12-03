@@ -12,6 +12,7 @@ import (
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/apipaths"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/utils"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/schemas/provider"
+	settingsschema "github.com/Z1rconium/gpt-image-panel/backend-go/internal/schemas/settings"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/db"
 )
 
@@ -163,9 +164,9 @@ func (s *Store) SaveAIAssistantSettings(ctx context.Context, val AIAssistantSett
 }
 
 // SaveR2BackupSettings normalizes and persists r2_backup_settings into settings_kv.
-func (s *Store) SaveR2BackupSettings(ctx context.Context, val map[string]any) error {
+func (s *Store) SaveR2BackupSettings(ctx context.Context, val settingsschema.R2BackupSettings) error {
 	cfg := s.cfgStore.Load()
-	norm := normalizeR2BackupSettings(cfg, val)
+	norm := normalizeTypedR2BackupSettings(cfg, val)
 	b, err := json.Marshal(norm)
 	if err != nil {
 		return err
@@ -174,9 +175,9 @@ func (s *Store) SaveR2BackupSettings(ctx context.Context, val map[string]any) er
 }
 
 // SaveNodeImageSettings normalizes and persists nodeimage_settings into settings_kv.
-func (s *Store) SaveNodeImageSettings(ctx context.Context, val map[string]any) error {
+func (s *Store) SaveNodeImageSettings(ctx context.Context, val settingsschema.NodeImageSettings) error {
 	cfg := s.cfgStore.Load()
-	norm := normalizeNodeImageSettings(cfg, val)
+	norm := normalizeTypedNodeImageSettings(cfg, val)
 	b, err := json.Marshal(norm)
 	if err != nil {
 		return err
@@ -194,7 +195,7 @@ func (s *Store) BackfillDefaultsIfEmpty(ctx context.Context) error {
 	r2Empty := !foundR2 || strings.TrimSpace(rawR2) == ""
 	if !r2Empty {
 		var parsed map[string]any
-		if json.Unmarshal([]byte(rawR2), &parsed) == nil && !hasR2StorageValues(parsed) {
+		if json.Unmarshal([]byte(rawR2), &parsed) == nil && !hasR2StorageValues(normalizeR2BackupSettings(cfg, parsed)) {
 			r2Empty = true
 		}
 	}
@@ -214,7 +215,7 @@ func (s *Store) BackfillDefaultsIfEmpty(ctx context.Context) error {
 	niEmpty := !foundNI || strings.TrimSpace(rawNI) == ""
 	if !niEmpty {
 		var parsed map[string]any
-		if json.Unmarshal([]byte(rawNI), &parsed) == nil && !hasNodeImageStorageValues(parsed) {
+		if json.Unmarshal([]byte(rawNI), &parsed) == nil && !hasNodeImageStorageValues(normalizeNodeImageSettings(cfg, parsed)) {
 			niEmpty = true
 		}
 	}
@@ -229,27 +230,15 @@ func (s *Store) BackfillDefaultsIfEmpty(ctx context.Context) error {
 	return nil
 }
 
-func hasR2StorageValues(m map[string]any) bool {
-	if m == nil {
-		return false
-	}
-	if coerceBool(m["enabled"], false) {
-		return true
-	}
-	if coerceNonNegInt(m["sync_interval_hours"], 0) > 0 {
-		return true
-	}
-	for _, k := range []string{"endpoint_url", "bucket_name", "access_key_id", "secret_access_key"} {
-		if strFromMap(m, k) != "" {
-			return true
-		}
-	}
-	return false
+func hasR2StorageValues(v settingsschema.R2BackupSettings) bool {
+	return v.Enabled ||
+		v.SyncIntervalHours > 0 ||
+		strings.TrimSpace(v.EndpointURL) != "" ||
+		strings.TrimSpace(v.BucketName) != "" ||
+		strings.TrimSpace(v.AccessKeyID) != "" ||
+		strings.TrimSpace(v.SecretAccessKey) != ""
 }
 
-func hasNodeImageStorageValues(m map[string]any) bool {
-	if m == nil {
-		return false
-	}
-	return coerceBool(m["enabled"], false) || strFromMap(m, "api_key") != ""
+func hasNodeImageStorageValues(v settingsschema.NodeImageSettings) bool {
+	return v.Enabled || strings.TrimSpace(v.APIKey) != ""
 }

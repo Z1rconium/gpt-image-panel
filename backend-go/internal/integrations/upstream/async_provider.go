@@ -21,7 +21,6 @@ import (
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/redaction"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/secrets"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/utils"
-	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/validators"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/integrations/httpx"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/schemas/generation"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/schemas/provider"
@@ -197,17 +196,15 @@ func (s *Service) authHeaders(cfg *provider.ResolvedProviderConfig, apiKey, idem
 	return hdr, nil
 }
 
-func validatedProviderURL(ctx context.Context, rawURL string, secrets ...string) (string, error) {
-	target, err := httpx.PrepareOutgoingURL(rawURL, func(u string) error {
-		return validators.ValidateUpstreamURL(ctx, u, true, nil)
-	})
+func (s *Service) validatedProviderURL(ctx context.Context, rawURL string, secrets ...string) (string, error) {
+	target, err := s.pool.PrepareUpstreamURL(ctx, rawURL, true)
 	if err != nil {
 		return "", &UpstreamAPIError{Message: redaction.RedactSensitiveText(fmt.Sprintf("Provider URL rejected: %v", err), secrets...), Err: err}
 	}
 	return target, nil
 }
 
-func validatedFollowupURL(ctx context.Context, rawURL, apiURL, label string, secretVals ...string) (logicalURL, targetURL string, err error) {
+func (s *Service) validatedFollowupURL(ctx context.Context, rawURL, apiURL, label string, secretVals ...string) (logicalURL, targetURL string, err error) {
 	trimmed := strings.TrimSpace(rawURL)
 	if trimmed == "" {
 		return "", "", &UpstreamAPIError{Message: fmt.Sprintf("Provider %s URL is empty", label)}
@@ -215,7 +212,7 @@ func validatedFollowupURL(ctx context.Context, rawURL, apiURL, label string, sec
 	if !secrets.SameOrigin(apiURL, trimmed) {
 		return "", "", &UpstreamAPIError{Message: fmt.Sprintf("Provider %s URL must be on the same origin as the preset API URL", label)}
 	}
-	target, err := validatedProviderURL(ctx, trimmed, secretVals...)
+	target, err := s.validatedProviderURL(ctx, trimmed, secretVals...)
 	if err != nil {
 		return "", "", err
 	}
@@ -360,16 +357,14 @@ func (s *Service) cancelRemote(cfg *provider.ResolvedProviderConfig, client *htt
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), cancelTimeout)
 	defer cancel()
-	target, err := httpx.PrepareOutgoingURL(cancelLogicalURL, func(u string) error {
-		return validators.ValidateUpstreamURL(ctx, u, true, nil)
-	})
+	target, err := s.pool.PrepareUpstreamURL(ctx, cancelLogicalURL, true)
 	if err != nil {
 		return
 	}
 	_, _, _ = s.requestJSON(ctx, client, cfg.Cancel.Method, target, headers, nil, s.maxJSONBytes(), secrets...)
 }
 
-func resolveStatusURL(ctx context.Context, cfg *provider.ResolvedProviderConfig, submitResult map[string]any, taskID, apiURL string, secrets ...string) (string, string, error) {
+func (s *Service) resolveStatusURL(ctx context.Context, cfg *provider.ResolvedProviderConfig, submitResult map[string]any, taskID, apiURL string, secrets ...string) (string, string, error) {
 	p := cfg.Poll
 	var vars map[string]any
 	if taskID != "" {
@@ -380,7 +375,7 @@ func resolveStatusURL(ctx context.Context, cfg *provider.ResolvedProviderConfig,
 		if val == "" {
 			return "", "", &UpstreamAPIError{Message: fmt.Sprintf("Provider response did not include a status URL at %s", *p.URLPath)}
 		}
-		logical, _, err := validatedFollowupURL(ctx, val, apiURL, "status", secrets...)
+		logical, _, err := s.validatedFollowupURL(ctx, val, apiURL, "status", secrets...)
 		if err != nil {
 			return "", "", err
 		}
@@ -410,20 +405,20 @@ func resolveStatusURL(ctx context.Context, cfg *provider.ResolvedProviderConfig,
 	if err != nil {
 		return "", "", err
 	}
-	if _, err := validatedProviderURL(ctx, logical, secrets...); err != nil {
+	if _, err := s.validatedProviderURL(ctx, logical, secrets...); err != nil {
 		return "", "", err
 	}
 	return logical, resolvedID, nil
 }
 
-func resolveMappedURL(ctx context.Context, urlPath, taskIDPath, urlTpl *string, label string, holders []map[string]any, taskID, apiURL string, required bool, secrets ...string) (string, error) {
+func (s *Service) resolveMappedURL(ctx context.Context, urlPath, taskIDPath, urlTpl *string, label string, holders []map[string]any, taskID, apiURL string, required bool, secrets ...string) (string, error) {
 	if urlPath != nil && *urlPath != "" {
 		for _, h := range holders {
 			if h == nil {
 				continue
 			}
 			if val := selectString(h, urlPath); val != "" {
-				logical, _, err := validatedFollowupURL(ctx, val, apiURL, label, secrets...)
+				logical, _, err := s.validatedFollowupURL(ctx, val, apiURL, label, secrets...)
 				return logical, err
 			}
 		}
@@ -457,7 +452,7 @@ func resolveMappedURL(ctx context.Context, urlPath, taskIDPath, urlTpl *string, 
 			return "", err
 		}
 		logical := strings.TrimRight(apiURL, "/") + seg
-		if _, err := validatedProviderURL(ctx, logical, secrets...); err != nil {
+		if _, err := s.validatedProviderURL(ctx, logical, secrets...); err != nil {
 			return "", err
 		}
 		return logical, nil
@@ -602,19 +597,19 @@ func (s *Service) RunAsyncProvider(
 		}
 		tid, _ := remoteState["task_id"].(string)
 		sRaw, _ := remoteState["status_url"].(string)
-		sURL, _, err := validatedFollowupURL(ctx, sRaw, stateAPIURL, "status", apiKey, socks5Proxy)
+		sURL, _, err := s.validatedFollowupURL(ctx, sRaw, stateAPIURL, "status", apiKey, socks5Proxy)
 		if err != nil {
 			return nil, "", err
 		}
 		var rURL, cURL string
 		if rr, ok := remoteState["result_url"].(string); ok && rr != "" {
-			rURL, _, err = validatedFollowupURL(ctx, rr, stateAPIURL, "result", apiKey, socks5Proxy)
+			rURL, _, err = s.validatedFollowupURL(ctx, rr, stateAPIURL, "result", apiKey, socks5Proxy)
 			if err != nil {
 				return nil, "", err
 			}
 		}
 		if cr, ok := remoteState["cancel_url"].(string); ok && cr != "" && cfg.Cancel != nil {
-			cURL, _, _ = validatedFollowupURL(ctx, cr, stateAPIURL, "cancel", apiKey, socks5Proxy)
+			cURL, _, _ = s.validatedFollowupURL(ctx, cr, stateAPIURL, "cancel", apiKey, socks5Proxy)
 		}
 		dl, ok := parseDeadline(remoteState["deadline_at"])
 		if !ok {
@@ -685,7 +680,7 @@ func (s *Service) RunAsyncProvider(
 		if err != nil {
 			return nil, "", err
 		}
-		targetSubURL, err := validatedProviderURL(ctx, logicalSubURL, apiKey, socks5Proxy)
+		targetSubURL, err := s.validatedProviderURL(ctx, logicalSubURL, apiKey, socks5Proxy)
 		if err != nil {
 			return nil, "", err
 		}
@@ -743,7 +738,7 @@ func (s *Service) RunAsyncProvider(
 			}
 			return nil, "", &UpstreamAPIError{Message: fmt.Sprintf("Provider response did not include a task id at %s", *cfg.Poll.TaskIDPath)}
 		}
-		statusURL, tid, err := resolveStatusURL(ctx, cfg, submitRes, tid, stateAPIURL, apiKey, socks5Proxy)
+		statusURL, tid, err := s.resolveStatusURL(ctx, cfg, submitRes, tid, stateAPIURL, apiKey, socks5Proxy)
 		if err != nil {
 			if diag != nil {
 				code := "status_url_missing"
@@ -759,7 +754,7 @@ func (s *Service) RunAsyncProvider(
 			}
 			return nil, "", err
 		}
-		resURL, err := resolveMappedURL(ctx, cfg.Result.URLPath, cfg.Result.TaskIDPath, cfg.Result.URLTemplate, "result", []map[string]any{submitRes}, tid, stateAPIURL, false, apiKey, socks5Proxy)
+		resURL, err := s.resolveMappedURL(ctx, cfg.Result.URLPath, cfg.Result.TaskIDPath, cfg.Result.URLTemplate, "result", []map[string]any{submitRes}, tid, stateAPIURL, false, apiKey, socks5Proxy)
 		if err != nil {
 			if diag != nil {
 				mp := ""
@@ -775,7 +770,7 @@ func (s *Service) RunAsyncProvider(
 		var canURL string
 		if cfg.Cancel != nil {
 			var cerr error
-			canURL, cerr = resolveMappedURL(ctx, cfg.Cancel.URLPath, cfg.Cancel.TaskIDPath, cfg.Cancel.URLTemplate, "cancel", []map[string]any{submitRes}, tid, stateAPIURL, false, apiKey, socks5Proxy)
+			canURL, cerr = s.resolveMappedURL(ctx, cfg.Cancel.URLPath, cfg.Cancel.TaskIDPath, cfg.Cancel.URLTemplate, "cancel", []map[string]any{submitRes}, tid, stateAPIURL, false, apiKey, socks5Proxy)
 			if cerr != nil && diag != nil {
 				mp := ""
 				if cfg.Cancel.URLPath != nil {
@@ -842,7 +837,7 @@ func (s *Service) RunAsyncProvider(
 	var source any = pollResult
 	resultURL := task.resultURL
 	if resultURL == "" {
-		resultURL, err = resolveMappedURL(ctx, cfg.Result.URLPath, cfg.Result.TaskIDPath, cfg.Result.URLTemplate, "result", []map[string]any{task.submitResult, pollResult}, task.taskID, stateAPIURL, true, apiKey, socks5Proxy)
+		resultURL, err = s.resolveMappedURL(ctx, cfg.Result.URLPath, cfg.Result.TaskIDPath, cfg.Result.URLTemplate, "result", []map[string]any{task.submitResult, pollResult}, task.taskID, stateAPIURL, true, apiKey, socks5Proxy)
 		if err != nil {
 			if diag != nil {
 				diag.SetCode("result_url_missing")
@@ -861,7 +856,7 @@ func (s *Service) RunAsyncProvider(
 		if hooks.Progress != nil {
 			hooks.Progress("fetching_provider_result", "Fetching provider result")
 		}
-		targetResURL, err := validatedProviderURL(ctx, resultURL, apiKey, socks5Proxy)
+		targetResURL, err := s.validatedProviderURL(ctx, resultURL, apiKey, socks5Proxy)
 		if err != nil {
 			return nil, "", err
 		}
@@ -911,7 +906,7 @@ func (s *Service) pollUntilDone(
 		if remaining <= 0 {
 			return nil, &pollTimeoutError{}
 		}
-		targetStatusURL, err := validatedProviderURL(ctx, task.statusURL, secretVals...)
+		targetStatusURL, err := s.validatedProviderURL(ctx, task.statusURL, secretVals...)
 		if err != nil {
 			return nil, err
 		}

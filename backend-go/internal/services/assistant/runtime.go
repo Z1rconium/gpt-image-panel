@@ -146,7 +146,7 @@ func (s *Service) ResolveRuntime(
 		return AssistantRuntime{}, aiAssist, err
 	}
 	apiPath = assistantclient.NormalizeAPIPath(apiPath)
-	endpoint, err := assistantclient.ValidateEndpoint(ctx, apiURL, apiPath)
+	endpoint, err := assistantclient.ValidateEndpointWithPool(ctx, s.pool, apiURL, apiPath)
 	if err != nil {
 		return AssistantRuntime{}, aiAssist, &coreerrors.DomainError{
 			Status: http.StatusBadRequest,
@@ -249,7 +249,7 @@ func (s *Service) ResolveAgentRuntime(ctx context.Context, snapshot map[string]a
 		}
 	}
 	pinnedPath, _ := pinned["api_path"].(string)
-	endpoint, err := assistantclient.ValidateEndpoint(ctx, pinnedURL, pinnedPath)
+	endpoint, err := assistantclient.ValidateEndpointWithPool(ctx, s.pool, pinnedURL, pinnedPath)
 	if err != nil {
 		return AgentRuntime{}, &coreerrors.DomainError{
 			Status: http.StatusBadRequest,

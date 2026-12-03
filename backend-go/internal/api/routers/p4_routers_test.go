@@ -24,7 +24,7 @@ import (
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/config"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/imaging"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/observability"
-	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/integrations/promptoptimizer"
+	assistantsvc "github.com/Z1rconium/gpt-image-panel/backend-go/internal/services/assistant"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/services/imagejobs"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/services/ssefeed"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/db"
@@ -101,8 +101,8 @@ func newP4RouterHarness(t *testing.T) (
 			ON CONFLICT(id) DO UPDATE SET api_url = excluded.api_url, api_key = excluded.api_key`)
 		return err
 	})
-	promptCli := promptoptimizer.NewClient(cfgStore, nil)
-	return cfgStore, database, setStore, gal, imgJobs, NewGenerateHandler(cfgStore, imgJobs), NewEditsHandler(cfgStore, imgJobs), NewPromptHandler(cfgStore, setStore, promptCli)
+	assistSvc := assistantsvc.NewService(cfgStore, coord, setStore, gal, ij, nil, nil, metrics)
+	return cfgStore, database, setStore, gal, imgJobs, NewGenerateHandler(cfgStore, imgJobs), NewEditsHandler(cfgStore, imgJobs), NewPromptHandler(cfgStore, assistSvc)
 }
 
 func TestGenerateEditsAndPromptRouters(t *testing.T) {
