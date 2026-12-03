@@ -167,6 +167,15 @@ func TestGalleryQueryBenchmarks(t *testing.T) {
 	})
 	t.Logf("10k gallery_page_query_baseline: p50=%.2fms p95=%.2fms (py baseline p50=11.58ms p95=12.26ms)", p50, p95)
 
+	p50, p95 = measureLatencies(t, 30, func(_ int) error {
+		_, err := s10k.GetGalleryPage(ctx, PageOptions{
+			Page: 1, PageSize: 9, Filters: &Filters{Prompt: "benchmark prompt 4"},
+			IncludeTotalBytes: true, IncludeCounts: true, IncludeFilterOptions: true,
+		})
+		return err
+	})
+	t.Logf("10k gallery_page_query_baseline (page_size=9): p50=%.2fms p95=%.2fms (py baseline p50=11.58ms p95=12.26ms)", p50, p95)
+
 	page1, err := s10k.GetGalleryPage(ctx, PageOptions{
 		Page: 1, PageSize: 20, Filters: &Filters{Prompt: "benchmark prompt 4"}, IncludeCounts: true,
 	})
@@ -182,6 +191,22 @@ func TestGalleryQueryBenchmarks(t *testing.T) {
 		return err
 	})
 	t.Logf("10k gallery_cursor_query_baseline: p50=%.2fms p95=%.2fms (py baseline p50=16.07ms p95=16.37ms)", p50, p95)
+
+	page1Size9, err := s10k.GetGalleryPage(ctx, PageOptions{
+		Page: 1, PageSize: 9, Filters: &Filters{Prompt: "benchmark prompt 4"}, IncludeCounts: true,
+	})
+	if err != nil || page1Size9.Response.NextCursor == nil {
+		t.Fatalf("seed cursor page_size=9: %v", err)
+	}
+	curSize9 := *page1Size9.Response.NextCursor
+	p50, p95 = measureLatencies(t, 30, func(_ int) error {
+		_, err := s10k.GetGalleryPage(ctx, PageOptions{
+			Page: 2, PageSize: 9, Filters: &Filters{Prompt: "benchmark prompt 4"},
+			IncludeCounts: true, Cursor: curSize9, Direction: "next",
+		})
+		return err
+	})
+	t.Logf("10k gallery_cursor_query_baseline (page_size=9): p50=%.2fms p95=%.2fms (py baseline p50=16.07ms p95=16.37ms)", p50, p95)
 
 	s100k, _ := seedBenchDB(t, 100000)
 	one := 1
@@ -234,4 +259,20 @@ func TestGalleryQueryBenchmarks(t *testing.T) {
 		return err
 	})
 	t.Logf("100k lightweight_cursor_page: p50=%.2fms p95=%.2fms (py baseline p50=5.74ms p95=5.90ms)", p50, p95)
+
+	p50, p95 = measureLatencies(t, 20, func(_ int) error {
+		_, err := s100k.GetGalleryPage(ctx, PageOptions{
+			Page: 1, PageSize: 9, Filters: &Filters{Prompt: "benchmark prompt 4"}, IncludeCounts: true,
+		})
+		return err
+	})
+	t.Logf("100k prompt_fts_common: p50=%.2fms p95=%.2fms", p50, p95)
+
+	p50, p95 = measureLatencies(t, 20, func(_ int) error {
+		_, err := s100k.GetGalleryPage(ctx, PageOptions{
+			Page: 1, PageSize: 9, Filters: &Filters{Prompt: "nonexistent unicorn 999"}, IncludeCounts: true,
+		})
+		return err
+	})
+	t.Logf("100k prompt_fts_rare: p50=%.2fms p95=%.2fms", p50, p95)
 }

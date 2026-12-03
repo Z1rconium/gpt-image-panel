@@ -46,11 +46,12 @@ func newUUIDv4() string {
 	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
-// InvalidateLocalCaches clears in-memory count and filter_options caches.
+// InvalidateLocalCaches clears in-memory count, total_bytes, and filter_options caches.
 func (s *Store) InvalidateLocalCaches() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.countCache = make(map[string]cachedInt64)
+	s.totalBytesCache = make(map[string]cachedInt64)
 	s.filterCacheSet = false
 }
 
@@ -463,8 +464,8 @@ func (s *Store) DeleteGalleryImagesByFilters(ctx context.Context, filters *Filte
 			curWhere := whereSQL
 			curArgs := append([]any(nil), params...)
 			if lastSeq != nil && lastID != nil {
-				curWhere = combineWhere(whereSQL, "(sort_seq < ? OR (sort_seq = ? AND id < ?))")
-				curArgs = append(curArgs, *lastSeq, *lastSeq, *lastID)
+				curWhere = combineWhere(whereSQL, "(sort_seq, id) < (?, ?)")
+				curArgs = append(curArgs, *lastSeq, *lastID)
 			}
 			curArgs = append(curArgs, batchSize)
 			rows, err := conn.QueryContext(
@@ -658,8 +659,8 @@ func (s *Store) IterGalleryExportRows(ctx context.Context, filters *Filters, fn 
 			curWhere := whereSQL
 			curArgs := append([]any(nil), params...)
 			if lastSeq != nil && lastID != nil {
-				curWhere = combineWhere(whereSQL, "(sort_seq < ? OR (sort_seq = ? AND id < ?))")
-				curArgs = append(curArgs, *lastSeq, *lastSeq, *lastID)
+				curWhere = combineWhere(whereSQL, "(sort_seq, id) < (?, ?)")
+				curArgs = append(curArgs, *lastSeq, *lastID)
 			}
 			curArgs = append(curArgs, batchSize)
 			rows, err := conn.QueryContext(
@@ -1074,6 +1075,9 @@ func (s *Store) importGalleryBatch(ctx context.Context, batch []ImportRecord, im
 		if err := applyFilterOptionDeltasOnConn(ctx, conn, deltas); err != nil {
 			return err
 		}
+		if len(items) >= 100 && s.db.FTSAvailable() {
+			_, _ = conn.ExecContext(ctx, `INSERT INTO gallery_entries_fts(gallery_entries_fts, rank) VALUES('merge', 16)`)
+		}
 		return invalidateGalleryQueryCachesOnConn(ctx, conn)
 	}, db.WithMetricName("import_gallery_entries_batch"))
 	if err != nil {
@@ -1347,7 +1351,7 @@ func (s *Store) UpdateGalleryEntry(ctx context.Context, imageID string, updates 
 			invalidateAnchors := false
 			for _, k := range keys {
 				switch k {
-				case "prompt", "model", "api_preset_name", "size", "favorite", "created_at", "sort_seq":
+				case "prompt", "model", "api_preset_name", "size", "favorite", "created_at", "sort_seq", "bytes", "filename":
 					invalidateAnchors = true
 				}
 			}

@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"mime"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -68,6 +69,9 @@ var (
 		"tiff": "image/tiff",
 		"webp": "image/webp",
 	}
+
+	thumbnailSuffixes = map[string]bool{ThumbnailExtension: true}
+	maskSuffixes      = map[string]bool{MaskExtension: true}
 )
 
 // ImageContentTypeForFilename returns the stable MIME type for an image filename.
@@ -107,23 +111,15 @@ func GenerateStableImageID(unitID string, imageIndex int) string {
 	return fmt.Sprintf("%08x-%04x-%04x-%04x-%012x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
 }
 
-// SafePath validates filename is a flat basename with an allowed extension inside baseDir.
-func SafePath(filename, baseDir string, allowedSuffixes map[string]bool) (string, bool) {
-	if filename == "" ||
-		strings.ContainsRune(filename, '\x00') ||
-		strings.Contains(filename, "/") ||
-		strings.Contains(filename, `\`) ||
-		filename == "." || filename == ".." {
-		return "", false
-	}
-	if filepath.Base(filename) != filename {
-		return "", false
-	}
-	ext := strings.ToLower(filepath.Ext(filename))
-	if !allowedSuffixes[ext] {
-		return "", false
-	}
+func isContainedPath(root, target string) bool {
+	rel, err := filepath.Rel(root, target)
+	return err == nil && rel != "." && rel != ".." &&
+		!strings.HasPrefix(rel, ".."+string(filepath.Separator)) &&
+		!filepath.IsAbs(rel)
+}
 
+// ResolveSafeDir normalizes and resolves symlinks on baseDir once for repeated path checks.
+func ResolveSafeDir(baseDir string) (string, bool) {
 	root, err := filepath.Abs(baseDir)
 	if err != nil {
 		return "", false
@@ -131,15 +127,76 @@ func SafePath(filename, baseDir string, allowedSuffixes map[string]bool) (string
 	if resolvedRoot, err := filepath.EvalSymlinks(root); err == nil {
 		root = resolvedRoot
 	}
-	target := filepath.Join(root, filename)
-	if resolvedTarget, err := filepath.EvalSymlinks(target); err == nil {
+	return root, true
+}
+
+// SafePathInResolvedDir validates filename against an already-resolved base directory,
+// returning (resolvedPath, safeOK, isRegularFile) with a single Lstat syscall for regular or missing files.
+func SafePathInResolvedDir(resolvedRoot, filename string, allowedSuffixes map[string]bool) (string, bool, bool) {
+	if resolvedRoot == "" ||
+		filename == "" ||
+		strings.ContainsRune(filename, '\x00') ||
+		strings.Contains(filename, "/") ||
+		strings.Contains(filename, `\`) ||
+		filename == "." || filename == ".." {
+		return "", false, false
+	}
+	if filepath.Base(filename) != filename {
+		return "", false, false
+	}
+	ext := strings.ToLower(filepath.Ext(filename))
+	if !allowedSuffixes[ext] {
+		return "", false, false
+	}
+
+	target := filepath.Join(resolvedRoot, filename)
+	info, err := os.Lstat(target)
+	if err == nil {
+		if info.Mode()&os.ModeSymlink == 0 {
+			return target, true, info.Mode().IsRegular()
+		}
+		resolvedTarget, symErr := filepath.EvalSymlinks(target)
+		if symErr != nil || !isContainedPath(resolvedRoot, resolvedTarget) {
+			return "", false, false
+		}
+		statInfo, statErr := os.Stat(resolvedTarget)
+		return resolvedTarget, true, statErr == nil && statInfo.Mode().IsRegular()
+	}
+	if os.IsNotExist(err) {
+		if !isContainedPath(resolvedRoot, target) {
+			return "", false, false
+		}
+		return target, true, false
+	}
+	if resolvedTarget, symErr := filepath.EvalSymlinks(target); symErr == nil {
 		target = resolvedTarget
 	}
-	rel, err := filepath.Rel(root, target)
-	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
+	if !isContainedPath(resolvedRoot, target) {
+		return "", false, false
+	}
+	statInfo, statErr := os.Stat(target)
+	return target, true, statErr == nil && statInfo.Mode().IsRegular()
+}
+
+// SafeImagePathInResolvedDir validates an image filename against a pre-resolved images directory.
+func SafeImagePathInResolvedDir(resolvedImagesDir, filename string) (string, bool) {
+	p, ok, _ := SafePathInResolvedDir(resolvedImagesDir, filename, ImageFileExtensions)
+	return p, ok
+}
+
+// SafeThumbnailPathInResolvedDir validates a thumbnail filename against a pre-resolved thumbnails directory.
+func SafeThumbnailPathInResolvedDir(resolvedThumbsDir, filename string) (string, bool, bool) {
+	return SafePathInResolvedDir(resolvedThumbsDir, filename, thumbnailSuffixes)
+}
+
+// SafePath validates filename is a flat basename with an allowed extension inside baseDir.
+func SafePath(filename, baseDir string, allowedSuffixes map[string]bool) (string, bool) {
+	root, ok := ResolveSafeDir(baseDir)
+	if !ok {
 		return "", false
 	}
-	return target, true
+	target, safeOK, _ := SafePathInResolvedDir(root, filename, allowedSuffixes)
+	return target, safeOK
 }
 
 // SafeImagePath resolves a safe image file path inside imagesDir.
@@ -149,12 +206,12 @@ func SafeImagePath(imagesDir, filename string) (string, bool) {
 
 // SafeThumbnailPath resolves a safe thumbnail file path inside thumbsDir.
 func SafeThumbnailPath(thumbsDir, filename string) (string, bool) {
-	return SafePath(filename, thumbsDir, map[string]bool{ThumbnailExtension: true})
+	return SafePath(filename, thumbsDir, thumbnailSuffixes)
 }
 
 // SafeMaskPath resolves a safe mask file path inside masksDir.
 func SafeMaskPath(masksDir, filename string) (string, bool) {
-	return SafePath(filename, masksDir, map[string]bool{MaskExtension: true})
+	return SafePath(filename, masksDir, maskSuffixes)
 }
 
 // ThumbnailFilenameForImage matches backend/app/repositories/thumbnails.py thumbnail_filename_for_image.
@@ -195,14 +252,7 @@ func ThumbnailFilenameForImage(filename string) (string, bool) {
 	return safeStem + "-" + digest + ThumbnailExtension, true
 }
 
-// ImageURLForFilename returns the public or relative image URL matching Python image_url_for_filename.
-func ImageURLForFilename(cfg *config.Config, filename string, now time.Time) (string, bool) {
-	if cfg == nil {
-		return "", false
-	}
-	if _, ok := SafeImagePath(cfg.ImagesDir, filename); !ok {
-		return "", false
-	}
+func imageURLForSafeFilename(cfg *config.Config, filename string, now time.Time) (string, bool) {
 	if cfg.PublicImageBaseURL != "" {
 		signed, err := cdn.SignedMediaURL(cfg.PublicImageBaseURL, filename, cfg.CDNSigningSecret, cfg.CDNURLTTLSeconds, now)
 		if err != nil {
@@ -211,6 +261,45 @@ func ImageURLForFilename(cfg *config.Config, filename string, now time.Time) (st
 		return signed, true
 	}
 	return "/api/image/" + cdn.QuotePathSegment(filename), true
+}
+
+func thumbnailURLForSafeFilename(cfg *config.Config, filename, thumbName string, now time.Time) (string, bool) {
+	if cfg.PublicThumbnailBaseURL != "" {
+		signed, err := cdn.SignedMediaURL(cfg.PublicThumbnailBaseURL, thumbName, cfg.CDNSigningSecret, cfg.CDNURLTTLSeconds, now)
+		if err != nil {
+			return "", false
+		}
+		return signed, true
+	}
+	return "/api/thumb/" + cdn.QuotePathSegment(filename), true
+}
+
+// MediaURLsForValidatedFilename returns image and thumbnail URLs for a filename already validated against ImagesDir.
+func MediaURLsForValidatedFilename(cfg *config.Config, filename string, now time.Time) (*string, *string) {
+	if cfg == nil {
+		return nil, nil
+	}
+	var imgURLPtr, thumbURLPtr *string
+	if u, ok := imageURLForSafeFilename(cfg, filename, now); ok {
+		imgURLPtr = &u
+	}
+	if thumbName, ok := ThumbnailFilenameForImage(filename); ok {
+		if u, ok := thumbnailURLForSafeFilename(cfg, filename, thumbName, now); ok {
+			thumbURLPtr = &u
+		}
+	}
+	return imgURLPtr, thumbURLPtr
+}
+
+// ImageURLForFilename returns the public or relative image URL matching Python image_url_for_filename.
+func ImageURLForFilename(cfg *config.Config, filename string, now time.Time) (string, bool) {
+	if cfg == nil {
+		return "", false
+	}
+	if _, ok := SafeImagePath(cfg.ImagesDir, filename); !ok {
+		return "", false
+	}
+	return imageURLForSafeFilename(cfg, filename, now)
 }
 
 // ThumbnailURLForFilename returns the public or relative thumbnail URL matching Python thumbnail_url_for_filename.
@@ -225,12 +314,5 @@ func ThumbnailURLForFilename(cfg *config.Config, filename string, now time.Time)
 	if !ok {
 		return "", false
 	}
-	if cfg.PublicThumbnailBaseURL != "" {
-		signed, err := cdn.SignedMediaURL(cfg.PublicThumbnailBaseURL, thumbName, cfg.CDNSigningSecret, cfg.CDNURLTTLSeconds, now)
-		if err != nil {
-			return "", false
-		}
-		return signed, true
-	}
-	return "/api/thumb/" + cdn.QuotePathSegment(filename), true
+	return thumbnailURLForSafeFilename(cfg, filename, thumbName, now)
 }

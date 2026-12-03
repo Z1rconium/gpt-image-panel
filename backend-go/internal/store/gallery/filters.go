@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode"
 )
 
 const galleryFTSMinQueryLength = 3
@@ -136,6 +137,152 @@ func NormalizeGalleryDateFilter(value *string, endOfDay bool) (string, error) {
 	return "", ErrInvalidDateFilter
 }
 
+func appendNonPromptFilterClauses(filters *Filters, clauses *[]string, params *[]any) {
+	for _, pair := range []struct {
+		val string
+		col string
+	}{
+		{strings.TrimSpace(filters.Model), "model"},
+		{strings.TrimSpace(filters.Preset), "api_preset_name"},
+		{strings.TrimSpace(filters.Size), "size"},
+	} {
+		if pair.val != "" {
+			*clauses = append(*clauses, pair.col+" = ?")
+			*params = append(*params, pair.val)
+		}
+	}
+
+	if filters.Favorite != nil {
+		*clauses = append(*clauses, "favorite = ?")
+		*params = append(*params, *filters.Favorite)
+	}
+	if filters.MaskOnly != nil && *filters.MaskOnly == 1 {
+		*clauses = append(*clauses, "mask_coverage IS NOT NULL")
+	}
+	if cid := strings.TrimSpace(filters.CollectionID); cid != "" {
+		*clauses = append(*clauses, "id IN (SELECT image_id FROM gallery_collection_items WHERE collection_id = ?)")
+		*params = append(*params, cid)
+	}
+	if df := strings.TrimSpace(filters.DateFrom); df != "" {
+		*clauses = append(*clauses, "created_at >= ?")
+		*params = append(*params, df)
+	}
+	if dt := strings.TrimSpace(filters.DateTo); dt != "" {
+		*clauses = append(*clauses, "created_at <= ?")
+		*params = append(*params, dt)
+	}
+}
+
+func isASCIIOrCaseless(s string) bool {
+	for _, r := range s {
+		if r >= 128 && unicode.ToLower(r) != unicode.ToUpper(r) {
+			return false
+		}
+	}
+	return true
+}
+
+func stride3Trigrams(s string) []string {
+	runes := []rune(strings.TrimSpace(s))
+	n := len(runes)
+	if n < 3 {
+		return nil
+	}
+	seen := make(map[string]struct{}, (n+2)/3+1)
+	out := make([]string, 0, (n+2)/3+1)
+	add := func(tri string) {
+		key := strings.ToLower(tri)
+		if _, ok := seen[key]; ok {
+			return
+		}
+		seen[key] = struct{}{}
+		out = append(out, tri)
+	}
+	for i := 0; i+3 <= n; i += 3 {
+		add(string(runes[i : i+3]))
+	}
+	if (n-3)%3 != 0 {
+		add(string(runes[n-3:]))
+	}
+	return out
+}
+
+func ftsStride3Query(s string) (string, bool) {
+	trimmed := strings.TrimSpace(s)
+	if len([]rune(trimmed)) < 4 || !isASCIIOrCaseless(trimmed) {
+		return "", false
+	}
+	tris := stride3Trigrams(trimmed)
+	if len(tris) == 0 {
+		return "", false
+	}
+	parts := make([]string, len(tris))
+	for i, t := range tris {
+		parts[i] = `"` + strings.ReplaceAll(t, `"`, `""`) + `"`
+	}
+	return strings.Join(parts, " AND "), true
+}
+
+type galleryFilterPlan struct {
+	canonicalWhereSQL   string
+	canonicalParams     []any
+	execWhereSQL        string
+	execParams          []any
+	baseWhereSQL        string
+	baseParams          []any
+	promptLikeParam     string
+	canUseBoundedWindow bool
+}
+
+func buildGalleryFilterPlan(filters *Filters, ftsAvailable bool) galleryFilterPlan {
+	canonicalWhereSQL, canonicalParams := BuildGalleryFilterWhere(filters, ftsAvailable)
+	plan := galleryFilterPlan{
+		canonicalWhereSQL: canonicalWhereSQL,
+		canonicalParams:   canonicalParams,
+		execWhereSQL:      canonicalWhereSQL,
+		execParams:        canonicalParams,
+	}
+	if filters == nil {
+		return plan
+	}
+
+	prompt := strings.TrimSpace(filters.Prompt)
+	if prompt == "" {
+		plan.baseWhereSQL = canonicalWhereSQL
+		plan.baseParams = canonicalParams
+		return plan
+	}
+
+	var baseClauses []string
+	var baseParams []any
+	appendNonPromptFilterClauses(filters, &baseClauses, &baseParams)
+	if len(baseClauses) > 0 {
+		plan.baseWhereSQL = " WHERE " + strings.Join(baseClauses, " AND ")
+		plan.baseParams = baseParams
+	}
+
+	likeParam := LikeContainsParam(prompt)
+	plan.promptLikeParam = likeParam
+	plan.canUseBoundedWindow = ftsAvailable && len([]rune(prompt)) >= galleryFTSMinQueryLength && isASCIIOrCaseless(prompt)
+
+	if ftsAvailable {
+		if s3Query, ok := ftsStride3Query(prompt); ok {
+			execClauses := make([]string, 0, len(baseClauses)+2)
+			execClauses = append(execClauses,
+				"rowid IN ( SELECT rowid FROM gallery_entries_fts WHERE gallery_entries_fts MATCH ? )",
+				`prompt COLLATE NOCASE LIKE ? ESCAPE '\'`,
+			)
+			execClauses = append(execClauses, baseClauses...)
+			execParams := make([]any, 0, len(baseParams)+2)
+			execParams = append(execParams, s3Query, likeParam)
+			execParams = append(execParams, baseParams...)
+			plan.execWhereSQL = " WHERE " + strings.Join(execClauses, " AND ")
+			plan.execParams = execParams
+		}
+	}
+	return plan
+}
+
 // BuildGalleryFilterWhere builds the SQL WHERE clause and positional args matching Python _build_gallery_filter_where.
 func BuildGalleryFilterWhere(filters *Filters, ftsAvailable bool) (string, []any) {
 	if filters == nil {
@@ -156,39 +303,7 @@ func BuildGalleryFilterWhere(filters *Filters, ftsAvailable bool) (string, []any
 		}
 	}
 
-	for _, pair := range []struct {
-		val string
-		col string
-	}{
-		{strings.TrimSpace(filters.Model), "model"},
-		{strings.TrimSpace(filters.Preset), "api_preset_name"},
-		{strings.TrimSpace(filters.Size), "size"},
-	} {
-		if pair.val != "" {
-			clauses = append(clauses, pair.col+" = ?")
-			params = append(params, pair.val)
-		}
-	}
-
-	if filters.Favorite != nil {
-		clauses = append(clauses, "favorite = ?")
-		params = append(params, *filters.Favorite)
-	}
-	if filters.MaskOnly != nil && *filters.MaskOnly == 1 {
-		clauses = append(clauses, "mask_coverage IS NOT NULL")
-	}
-	if cid := strings.TrimSpace(filters.CollectionID); cid != "" {
-		clauses = append(clauses, "id IN (SELECT image_id FROM gallery_collection_items WHERE collection_id = ?)")
-		params = append(params, cid)
-	}
-	if df := strings.TrimSpace(filters.DateFrom); df != "" {
-		clauses = append(clauses, "created_at >= ?")
-		params = append(params, df)
-	}
-	if dt := strings.TrimSpace(filters.DateTo); dt != "" {
-		clauses = append(clauses, "created_at <= ?")
-		params = append(params, dt)
-	}
+	appendNonPromptFilterClauses(filters, &clauses, &params)
 
 	if len(clauses) == 0 {
 		return "", nil

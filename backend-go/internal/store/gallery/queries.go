@@ -32,9 +32,13 @@ const (
 
 	galleryCountCacheSeconds          = 2 * time.Second
 	galleryCountCacheMaxSize          = 512
+	galleryTotalBytesCacheSeconds     = 2 * time.Second
+	galleryTotalBytesCacheMaxSize     = 512
 	galleryPageAnchorIntervalPages    = 100
 	galleryPageAnchorSmallOffsetLimit = 10000
 	galleryPageAnchorMaxPerQuery      = 256
+	galleryBoundedWindowLimit         = 800
+	galleryBoundedWindowMinKnownTotal = 150
 )
 
 var (
@@ -52,6 +56,7 @@ type Store struct {
 
 	mu              sync.Mutex
 	countCache      map[string]cachedInt64
+	totalBytesCache map[string]cachedInt64
 	filterCacheVer  int64
 	filterCacheSet  bool
 	filterCacheOpts galleryschema.GalleryFilterOptions
@@ -65,8 +70,9 @@ type cachedInt64 struct {
 // NewStore creates a gallery Store.
 func NewStore(database *db.DB) *Store {
 	return &Store{
-		db:         database,
-		countCache: make(map[string]cachedInt64),
+		db:              database,
+		countCache:      make(map[string]cachedInt64),
+		totalBytesCache: make(map[string]cachedInt64),
 	}
 }
 
@@ -238,39 +244,50 @@ func isRegularFile(path string) bool {
 }
 
 func hydrateEntry(cfg *config.Config, entry *galleryschema.GalleryEntry, thumbStatusMap map[string]string, now time.Time) {
+	resolvedImagesDir, _ := media.ResolveSafeDir(cfg.ImagesDir)
+	resolvedThumbsDir, _ := media.ResolveSafeDir(cfg.ThumbnailsDir)
+	hydrateEntryWithResolvedDirs(cfg, entry, thumbStatusMap, now, resolvedImagesDir, resolvedThumbsDir)
+}
+
+func hydrateEntryWithResolvedDirs(
+	cfg *config.Config,
+	entry *galleryschema.GalleryEntry,
+	thumbStatusMap map[string]string,
+	now time.Time,
+	resolvedImagesDir string,
+	resolvedThumbsDir string,
+) {
+	thumbReady := false
+	thumbName := ""
 	if entry.ThumbnailFilename != nil {
-		if _, ok := media.SafeThumbnailPath(cfg.ThumbnailsDir, *entry.ThumbnailFilename); !ok {
+		if _, ok, isReg := media.SafeThumbnailPathInResolvedDir(resolvedThumbsDir, *entry.ThumbnailFilename); !ok {
 			entry.ThumbnailFilename = nil
+		} else {
+			thumbName = strings.TrimSpace(*entry.ThumbnailFilename)
+			thumbReady = isReg
 		}
 	}
 
-	thumbName := ""
-	if entry.ThumbnailFilename != nil {
-		thumbName = strings.TrimSpace(*entry.ThumbnailFilename)
-	}
 	if thumbName == "" {
 		if derived, ok := media.ThumbnailFilenameForImage(entry.Filename); ok {
 			thumbName = derived
+			if _, ok, isReg := media.SafeThumbnailPathInResolvedDir(resolvedThumbsDir, thumbName); ok {
+				thumbReady = isReg
+			}
 		}
 	}
 
 	entry.ThumbnailStatus = "missing"
-	if thumbName != "" {
-		if thumbPath, ok := media.SafeThumbnailPath(cfg.ThumbnailsDir, thumbName); ok && isRegularFile(thumbPath) {
-			entry.ThumbnailStatus = "ready"
-		}
-	}
-	if entry.ThumbnailStatus == "missing" && entry.Filename != "" && thumbStatusMap != nil {
+	if thumbReady {
+		entry.ThumbnailStatus = "ready"
+	} else if entry.Filename != "" && thumbStatusMap != nil {
 		if status, ok := thumbStatusMap[entry.Filename]; ok && status != "" {
 			entry.ThumbnailStatus = status
 		}
 	}
 
-	if imgURL, ok := media.ImageURLForFilename(cfg, entry.Filename, now); ok {
-		entry.ImageURL = &imgURL
-	}
-	if thumbURL, ok := media.ThumbnailURLForFilename(cfg, entry.Filename, now); ok {
-		entry.ThumbnailURL = &thumbURL
+	if _, ok := media.SafeImagePathInResolvedDir(resolvedImagesDir, entry.Filename); ok {
+		entry.ImageURL, entry.ThumbnailURL = media.MediaURLsForValidatedFilename(cfg, entry.Filename, now)
 	}
 }
 
@@ -403,9 +420,22 @@ func (s *Store) getGalleryCountOnConn(
 func (s *Store) getGalleryTotalBytesOnConn(
 	ctx context.Context,
 	conn *sql.Conn,
+	dbFile string,
+	galleryVersion int64,
 	whereSQL string,
 	params []any,
+	queryKey string,
 ) (int64, error) {
+	ck := cacheKey(dbFile, galleryVersion, queryKey)
+	now := time.Now()
+	s.mu.Lock()
+	if entry, ok := s.totalBytesCache[ck]; ok && now.Before(entry.expiresAt) {
+		s.mu.Unlock()
+		return entry.value, nil
+	}
+	s.mu.Unlock()
+
+	innerWhere := combineWhere(whereSQL, "bytes IS NOT NULL")
 	var totalBytes int64
 	err := conn.QueryRowContext(
 		ctx,
@@ -413,15 +443,21 @@ func (s *Store) getGalleryTotalBytesOnConn(
 		 FROM (
 		   SELECT filename, MAX(bytes) AS bytes
 		   FROM gallery_entries
-		   `+whereSQL+`
+		   `+innerWhere+`
 		   GROUP BY filename
-		 )
-		 WHERE bytes IS NOT NULL`,
+		 )`,
 		params...,
 	).Scan(&totalBytes)
 	if err != nil {
 		return 0, err
 	}
+
+	s.mu.Lock()
+	if len(s.totalBytesCache) >= galleryTotalBytesCacheMaxSize {
+		clear(s.totalBytesCache)
+	}
+	s.totalBytesCache[ck] = cachedInt64{expiresAt: now.Add(galleryTotalBytesCacheSeconds), value: totalBytes}
+	s.mu.Unlock()
 	return totalBytes, nil
 }
 
@@ -582,11 +618,62 @@ func (s *Store) storeGalleryPageAnchorBestEffort(
 	})
 }
 
+func shouldTryBoundedWindow(plan galleryFilterPlan, countsKnown bool, total int) bool {
+	if !plan.canUseBoundedWindow {
+		return false
+	}
+	if countsKnown {
+		return total >= galleryBoundedWindowMinKnownTotal
+	}
+	return true
+}
+
+func queryPromptBoundedWindowOnConn(
+	ctx context.Context,
+	conn *sql.Conn,
+	plan galleryFilterPlan,
+	extraClause string,
+	extraArgs []any,
+	orderBySQL string,
+	windowLimit int,
+	need int,
+) ([]galleryRow, bool, error) {
+	windowWhere := plan.baseWhereSQL
+	if extraClause != "" {
+		windowWhere = combineWhere(windowWhere, extraClause)
+	}
+	args := make([]any, 0, len(plan.baseParams)+len(extraArgs)+3)
+	args = append(args, plan.baseParams...)
+	args = append(args, extraArgs...)
+	args = append(args, windowLimit, plan.promptLikeParam, need)
+
+	sqlStr := `WITH w AS (
+		SELECT ` + galleryColumnsSQL + `
+		FROM gallery_entries ` + windowWhere + `
+		ORDER BY ` + orderBySQL + `
+		LIMIT ?
+	)
+	SELECT ` + galleryColumnsSQL + `
+	FROM w
+	WHERE prompt COLLATE NOCASE LIKE ? ESCAPE '\'
+	LIMIT ?`
+
+	rows, err := queryGalleryRowsOnConn(ctx, conn, sqlStr, args)
+	if err != nil {
+		return nil, false, err
+	}
+	if len(rows) < need {
+		return nil, false, nil
+	}
+	return rows, true, nil
+}
+
 func (s *Store) getGalleryPageRowsByAnchorOnConn(
 	ctx context.Context,
 	conn *sql.Conn,
-	whereSQL string,
-	params []any,
+	plan galleryFilterPlan,
+	countsKnown bool,
+	total int,
 	queryKey string,
 	page, pageSize, limit int,
 	galleryVersion int64,
@@ -624,11 +711,11 @@ func (s *Store) getGalleryPageRowsByAnchorOnConn(
 			seedPage = max(1, page-1)
 		}
 		seedOffset := (seedPage - 1) * pageSize
-		seedArgs := append(append([]any{}, params...), 1, seedOffset)
+		seedArgs := append(append([]any{}, plan.execParams...), 1, seedOffset)
 		seedRows, err := queryGalleryRowsOnConn(
 			ctx,
 			conn,
-			`SELECT `+galleryColumnsSQL+` FROM gallery_entries `+whereSQL+` ORDER BY sort_seq DESC, id DESC LIMIT ? OFFSET ?`,
+			`SELECT `+galleryColumnsSQL+` FROM gallery_entries `+plan.execWhereSQL+` ORDER BY sort_seq DESC, id DESC LIMIT ? OFFSET ?`,
 			seedArgs,
 		)
 		if err != nil {
@@ -649,41 +736,63 @@ func (s *Store) getGalleryPageRowsByAnchorOnConn(
 	pageDelta := max(0, page-anchorPage)
 	var scanned []galleryRow
 	var result []galleryRow
-	keysetWhere := combineWhere(whereSQL, "(sort_seq < ? OR (sort_seq = ? AND id < ?))")
+	keysetWhere := combineWhere(plan.execWhereSQL, "(sort_seq, id) < (?, ?)")
 
 	if pageDelta == 0 {
-		exactWhere := combineWhere(whereSQL, "sort_seq = ? AND id = ?")
-		exactArgs := append(append([]any{}, params...), anchorSortSeq, anchorID)
-		exactRows, err := queryGalleryRowsOnConn(
-			ctx,
-			conn,
-			`SELECT `+galleryColumnsSQL+` FROM gallery_entries `+exactWhere+` LIMIT 1`,
-			exactArgs,
-		)
-		if err != nil {
-			return nil, err
+		usedWindow := false
+		if shouldTryBoundedWindow(plan, countsKnown, total) {
+			wRows, ok, err := queryPromptBoundedWindowOnConn(
+				ctx, conn, plan,
+				"(sort_seq, id) <= (?, ?)", []any{anchorSortSeq, anchorID},
+				"sort_seq DESC, id DESC",
+				galleryBoundedWindowLimit, limit,
+			)
+			if err != nil {
+				return nil, err
+			}
+			if ok {
+				scanned = wRows
+				result = scanned
+				if len(result) > limit {
+					result = result[:limit]
+				}
+				usedWindow = true
+			}
 		}
-		afterLimit := max(0, limit-len(exactRows))
-		afterArgs := append(append([]any{}, params...), anchorSortSeq, anchorSortSeq, anchorID, afterLimit)
-		afterRows, err := queryGalleryRowsOnConn(
-			ctx,
-			conn,
-			`SELECT `+galleryColumnsSQL+` FROM gallery_entries `+keysetWhere+` ORDER BY sort_seq DESC, id DESC LIMIT ?`,
-			afterArgs,
-		)
-		if err != nil {
-			return nil, err
-		}
-		scanned = append(exactRows, afterRows...)
-		if len(scanned) > limit {
-			result = scanned[:limit]
-		} else {
-			result = scanned
+		if !usedWindow {
+			exactWhere := combineWhere(plan.execWhereSQL, "sort_seq = ? AND id = ?")
+			exactArgs := append(append([]any{}, plan.execParams...), anchorSortSeq, anchorID)
+			exactRows, err := queryGalleryRowsOnConn(
+				ctx,
+				conn,
+				`SELECT `+galleryColumnsSQL+` FROM gallery_entries `+exactWhere+` LIMIT 1`,
+				exactArgs,
+			)
+			if err != nil {
+				return nil, err
+			}
+			afterLimit := max(0, limit-len(exactRows))
+			afterArgs := append(append([]any{}, plan.execParams...), anchorSortSeq, anchorID, afterLimit)
+			afterRows, err := queryGalleryRowsOnConn(
+				ctx,
+				conn,
+				`SELECT `+galleryColumnsSQL+` FROM gallery_entries `+keysetWhere+` ORDER BY sort_seq DESC, id DESC LIMIT ?`,
+				afterArgs,
+			)
+			if err != nil {
+				return nil, err
+			}
+			scanned = append(exactRows, afterRows...)
+			if len(scanned) > limit {
+				result = scanned[:limit]
+			} else {
+				result = scanned
+			}
 		}
 	} else {
 		rowsToSkip := pageDelta*pageSize - 1
 		scanLimit := rowsToSkip + limit
-		afterArgs := append(append([]any{}, params...), anchorSortSeq, anchorSortSeq, anchorID, scanLimit)
+		afterArgs := append(append([]any{}, plan.execParams...), anchorSortSeq, anchorID, scanLimit)
 		var err error
 		scanned, err = queryGalleryRowsOnConn(
 			ctx,
@@ -762,9 +871,9 @@ func (s *Store) GetGalleryPage(ctx context.Context, opts PageOptions) (*PageResu
 		hasCursor = true
 	}
 
-	whereSQL, params := BuildGalleryFilterWhere(opts.Filters, s.db.FTSAvailable())
-	queryKey := GalleryQueryKeyFromComponents(whereSQL, params)
-	hasFilters := whereSQL != ""
+	plan := buildGalleryFilterPlan(opts.Filters, s.db.FTSAvailable())
+	queryKey := GalleryQueryKeyFromComponents(plan.canonicalWhereSQL, plan.canonicalParams)
+	hasFilters := plan.canonicalWhereSQL != ""
 
 	timingsMs := map[string]float64{
 		"rows_ms":           0,
@@ -776,6 +885,8 @@ func (s *Store) GetGalleryPage(ctx context.Context, opts PageOptions) (*PageResu
 	started := time.Now()
 	dbFile := s.db.DatabaseFile()
 	cfg := s.db.Config()
+	resolvedImagesDir, _ := media.ResolveSafeDir(cfg.ImagesDir)
+	resolvedThumbsDir, _ := media.ResolveSafeDir(cfg.ThumbnailsDir)
 
 	var result *PageResult
 	err := s.db.Read(ctx, func(conn *sql.Conn) error {
@@ -789,9 +900,9 @@ func (s *Store) GetGalleryPage(ctx context.Context, opts PageOptions) (*PageResu
 		totalPages := 1
 		pageHasSentinel := false
 
-		if !hasCursor && opts.IncludeCounts {
+		if opts.IncludeCounts {
 			cStart := time.Now()
-			total, err = s.getGalleryCountOnConn(ctx, conn, dbFile, galleryVersion, whereSQL, params, queryKey)
+			total, err = s.getGalleryCountOnConn(ctx, conn, dbFile, galleryVersion, plan.execWhereSQL, plan.execParams, queryKey)
 			if err != nil {
 				return err
 			}
@@ -800,101 +911,163 @@ func (s *Store) GetGalleryPage(ctx context.Context, opts PageOptions) (*PageResu
 			effectivePage = min(reqPage, totalPages)
 		}
 
-		rStart := time.Now()
 		var rows []galleryRow
 		var hasPrev, hasNext bool
 
-		if !hasCursor {
-			offset := (effectivePage - 1) * pageSize
-			if effectivePage > 1 && offset > galleryPageAnchorSmallOffsetLimit {
-				rows, err = s.getGalleryPageRowsByAnchorOnConn(
-					ctx, conn, whereSQL, params, queryKey,
-					effectivePage, pageSize, pageSize+1, galleryVersion, timingsMs,
-				)
-			} else {
-				args := append(append([]any{}, params...), pageSize+1, offset)
-				rows, err = queryGalleryRowsOnConn(
-					ctx, conn,
-					`SELECT `+galleryColumnsSQL+` FROM gallery_entries `+whereSQL+` ORDER BY sort_seq DESC, id DESC LIMIT ? OFFSET ?`,
-					args,
-				)
-			}
-			if err != nil {
-				return err
-			}
-			pageHasSentinel = len(rows) > pageSize
-			hasNext = pageHasSentinel
-			if hasNext {
-				rows = rows[:pageSize]
-			}
-			if opts.IncludeCounts {
-				hasNext = effectivePage < totalPages
-			}
-			hasPrev = effectivePage > 1
-		} else if dir == "prev" {
-			cWhere := combineWhere(whereSQL, "(sort_seq > ? OR (sort_seq = ? AND id > ?))")
-			args := append(append([]any{}, params...), cursorSortSeq, cursorSortSeq, cursorID, pageSize+1)
-			rawRows, err := queryGalleryRowsOnConn(
-				ctx, conn,
-				`SELECT `+galleryColumnsSQL+` FROM gallery_entries `+cWhere+` ORDER BY sort_seq ASC, id ASC LIMIT ?`,
-				args,
-			)
-			if err != nil {
-				return err
-			}
-			hasPrev = len(rawRows) > pageSize
-			if hasPrev {
-				rawRows = rawRows[:pageSize]
-			}
-			// Reverse rows to DESC order
-			rows = make([]galleryRow, len(rawRows))
-			for i := range rawRows {
-				rows[i] = rawRows[len(rawRows)-1-i]
-			}
-			if len(rows) > 0 {
-				last := rows[len(rows)-1]
-				afterWhere := combineWhere(whereSQL, "(sort_seq < ? OR (sort_seq = ? AND id < ?))")
-				afterArgs := append(append([]any{}, params...), last.sortSeq, last.sortSeq, last.entry.ID)
-				var dummy int
-				err := conn.QueryRowContext(ctx, `SELECT 1 FROM gallery_entries `+afterWhere+` LIMIT 1`, afterArgs...).Scan(&dummy)
-				hasNext = err == nil
-			}
+		if opts.IncludeCounts && total == 0 {
+			hasPrev = false
+			hasNext = false
 		} else {
-			cWhere := combineWhere(whereSQL, "(sort_seq < ? OR (sort_seq = ? AND id < ?))")
-			args := append(append([]any{}, params...), cursorSortSeq, cursorSortSeq, cursorID, pageSize+1)
-			rows, err = queryGalleryRowsOnConn(
-				ctx, conn,
-				`SELECT `+galleryColumnsSQL+` FROM gallery_entries `+cWhere+` ORDER BY sort_seq DESC, id DESC LIMIT ?`,
-				args,
-			)
-			if err != nil {
-				return err
-			}
-			hasNext = len(rows) > pageSize
-			if hasNext {
-				rows = rows[:pageSize]
-			}
-			if len(rows) > 0 {
-				first := rows[0]
-				beforeWhere := combineWhere(whereSQL, "(sort_seq > ? OR (sort_seq = ? AND id > ?))")
-				beforeArgs := append(append([]any{}, params...), first.sortSeq, first.sortSeq, first.entry.ID)
-				var dummy int
-				err := conn.QueryRowContext(ctx, `SELECT 1 FROM gallery_entries `+beforeWhere+` LIMIT 1`, beforeArgs...).Scan(&dummy)
-				hasPrev = err == nil
-			}
-		}
-		timingsMs["rows_ms"] = roundMs(time.Since(rStart))
+			rStart := time.Now()
+			if !hasCursor {
+				offset := (effectivePage - 1) * pageSize
+				if effectivePage > 1 && offset > galleryPageAnchorSmallOffsetLimit {
+					rows, err = s.getGalleryPageRowsByAnchorOnConn(
+						ctx, conn, plan, opts.IncludeCounts, total, queryKey,
+						effectivePage, pageSize, pageSize+1, galleryVersion, timingsMs,
+					)
+				} else {
+					usedWindow := false
+					if effectivePage == 1 && shouldTryBoundedWindow(plan, opts.IncludeCounts, total) {
+						var wRows []galleryRow
+						wRows, usedWindow, err = queryPromptBoundedWindowOnConn(
+							ctx, conn, plan, "", nil,
+							"sort_seq DESC, id DESC",
+							galleryBoundedWindowLimit, pageSize+1,
+						)
+						if err != nil {
+							return err
+						}
+						if usedWindow {
+							rows = wRows
+						}
+					}
+					if !usedWindow {
+						args := append(append([]any{}, plan.execParams...), pageSize+1, offset)
+						rows, err = queryGalleryRowsOnConn(
+							ctx, conn,
+							`SELECT `+galleryColumnsSQL+` FROM gallery_entries `+plan.execWhereSQL+` ORDER BY sort_seq DESC, id DESC LIMIT ? OFFSET ?`,
+							args,
+						)
+					}
+				}
+				if err != nil {
+					return err
+				}
+				pageHasSentinel = len(rows) > pageSize
+				hasNext = pageHasSentinel
+				if hasNext {
+					rows = rows[:pageSize]
+				}
+				if opts.IncludeCounts {
+					hasNext = effectivePage < totalPages
+				}
+				hasPrev = effectivePage > 1
+			} else if dir == "prev" {
+				need := pageSize + 2
+				var fetched []galleryRow
+				usedWindow := false
+				if shouldTryBoundedWindow(plan, opts.IncludeCounts, total) {
+					fetched, usedWindow, err = queryPromptBoundedWindowOnConn(
+						ctx, conn, plan,
+						"(sort_seq, id) >= (?, ?)", []any{cursorSortSeq, cursorID},
+						"sort_seq ASC, id ASC",
+						galleryBoundedWindowLimit, need,
+					)
+					if err != nil {
+						return err
+					}
+				}
+				if !usedWindow {
+					cWhere := combineWhere(plan.execWhereSQL, "(sort_seq, id) >= (?, ?)")
+					args := append(append([]any{}, plan.execParams...), cursorSortSeq, cursorID, need)
+					fetched, err = queryGalleryRowsOnConn(
+						ctx, conn,
+						`SELECT `+galleryColumnsSQL+` FROM gallery_entries `+cWhere+` ORDER BY sort_seq ASC, id ASC LIMIT ?`,
+						args,
+					)
+					if err != nil {
+						return err
+					}
+				}
 
-		if opts.IncludeCounts && hasCursor {
-			cStart := time.Now()
-			total, err = s.getGalleryCountOnConn(ctx, conn, dbFile, galleryVersion, whereSQL, params, queryKey)
-			if err != nil {
-				return err
+				var rawRows []galleryRow
+				needFallbackHasNext := false
+				if len(fetched) > 0 && fetched[0].sortSeq == cursorSortSeq && fetched[0].entry.ID == cursorID {
+					hasNext = true
+					rawRows = fetched[1:]
+				} else {
+					rawRows = fetched
+					needFallbackHasNext = true
+				}
+				hasPrev = len(rawRows) > pageSize
+				if hasPrev {
+					rawRows = rawRows[:pageSize]
+				}
+				// Reverse rows to DESC order
+				rows = make([]galleryRow, len(rawRows))
+				for i := range rawRows {
+					rows[i] = rawRows[len(rawRows)-1-i]
+				}
+				if needFallbackHasNext && len(rows) > 0 {
+					last := rows[len(rows)-1]
+					afterWhere := combineWhere(plan.execWhereSQL, "(sort_seq, id) < (?, ?)")
+					afterArgs := append(append([]any{}, plan.execParams...), last.sortSeq, last.entry.ID)
+					var dummy int
+					err := conn.QueryRowContext(ctx, `SELECT 1 FROM gallery_entries `+afterWhere+` LIMIT 1`, afterArgs...).Scan(&dummy)
+					hasNext = err == nil
+				}
+			} else {
+				need := pageSize + 2
+				var fetched []galleryRow
+				usedWindow := false
+				if shouldTryBoundedWindow(plan, opts.IncludeCounts, total) {
+					fetched, usedWindow, err = queryPromptBoundedWindowOnConn(
+						ctx, conn, plan,
+						"(sort_seq, id) <= (?, ?)", []any{cursorSortSeq, cursorID},
+						"sort_seq DESC, id DESC",
+						galleryBoundedWindowLimit, need,
+					)
+					if err != nil {
+						return err
+					}
+				}
+				if !usedWindow {
+					cWhere := combineWhere(plan.execWhereSQL, "(sort_seq, id) <= (?, ?)")
+					args := append(append([]any{}, plan.execParams...), cursorSortSeq, cursorID, need)
+					fetched, err = queryGalleryRowsOnConn(
+						ctx, conn,
+						`SELECT `+galleryColumnsSQL+` FROM gallery_entries `+cWhere+` ORDER BY sort_seq DESC, id DESC LIMIT ?`,
+						args,
+					)
+					if err != nil {
+						return err
+					}
+				}
+
+				if len(fetched) > 0 && fetched[0].sortSeq == cursorSortSeq && fetched[0].entry.ID == cursorID {
+					hasPrev = true
+					rows = fetched[1:]
+				} else {
+					rows = fetched
+					if len(rows) > 0 {
+						first := rows[0]
+						beforeWhere := combineWhere(plan.execWhereSQL, "(sort_seq, id) > (?, ?)")
+						beforeArgs := append(append([]any{}, plan.execParams...), first.sortSeq, first.entry.ID)
+						var dummy int
+						err := conn.QueryRowContext(ctx, `SELECT 1 FROM gallery_entries `+beforeWhere+` LIMIT 1`, beforeArgs...).Scan(&dummy)
+						hasPrev = err == nil
+					}
+				}
+				hasNext = len(rows) > pageSize
+				if hasNext {
+					rows = rows[:pageSize]
+				}
 			}
-			timingsMs["count_ms"] = roundMs(time.Since(cStart))
-			totalPages = max((total+pageSize-1)/pageSize, 1)
-			effectivePage = min(reqPage, totalPages)
-		} else if !opts.IncludeCounts {
+			timingsMs["rows_ms"] = roundMs(time.Since(rStart))
+		}
+
+		if !opts.IncludeCounts {
 			add := 0
 			if hasNext {
 				add = 1
@@ -911,9 +1084,9 @@ func (s *Store) GetGalleryPage(ctx context.Context, opts PageOptions) (*PageResu
 		}
 
 		var totalBytes int64
-		if opts.IncludeTotalBytes {
+		if opts.IncludeTotalBytes && !(opts.IncludeCounts && total == 0) {
 			bStart := time.Now()
-			totalBytes, err = s.getGalleryTotalBytesOnConn(ctx, conn, whereSQL, params)
+			totalBytes, err = s.getGalleryTotalBytesOnConn(ctx, conn, dbFile, galleryVersion, plan.execWhereSQL, plan.execParams, queryKey)
 			if err != nil {
 				return err
 			}
@@ -954,7 +1127,7 @@ func (s *Store) GetGalleryPage(ctx context.Context, opts PageOptions) (*PageResu
 		images := make([]galleryschema.GalleryEntry, len(rows))
 		for i := range rows {
 			e := rows[i].entry
-			hydrateEntry(cfg, &e, thumbStatusMap, now)
+			hydrateEntryWithResolvedDirs(cfg, &e, thumbStatusMap, now, resolvedImagesDir, resolvedThumbsDir)
 			images[i] = e
 		}
 
@@ -1049,8 +1222,10 @@ func (s *Store) GetGalleryEntriesByIDs(ctx context.Context, imageIDs []string) (
 			return err
 		}
 		now := time.Now().UTC()
+		resolvedImagesDir, _ := media.ResolveSafeDir(cfg.ImagesDir)
+		resolvedThumbsDir, _ := media.ResolveSafeDir(cfg.ThumbnailsDir)
 		for id, r := range byID {
-			hydrateEntry(cfg, &r.entry, thumbStatusMap, now)
+			hydrateEntryWithResolvedDirs(cfg, &r.entry, thumbStatusMap, now, resolvedImagesDir, resolvedThumbsDir)
 			byID[id] = r
 		}
 		return nil

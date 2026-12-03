@@ -347,5 +347,8 @@ func (d *DB) OptimizeIfDue(ctx context.Context) (bool, error) {
 	if _, err := conn.ExecContext(ctx, "PRAGMA optimize"); err != nil {
 		return false, err
 	}
+	if d.FTSAvailable() {
+		_, _ = conn.ExecContext(ctx, `INSERT INTO gallery_entries_fts(gallery_entries_fts, rank) VALUES('merge', 16)`)
+	}
 	return true, nil
 }

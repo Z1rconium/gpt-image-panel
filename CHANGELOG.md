@@ -1,5 +1,11 @@
 # Changelog
 
+## v3.0.1
+
+- Add version-keyed `total_bytes` cache (`2s` TTL / `512` cap, invalidated alongside `countCache` and on `UpdateGalleryEntry` changes to `bytes`/`filename`) and push `bytes IS NOT NULL` into the inner `GROUP BY filename` subquery to hit covering index `idx_gallery_entries_filename_bytes`.
+- Switch gallery keyset predicates across pagination, anchors, exports, batch deletes, and selection snapshots to SQLite row-value comparisons `(sort_seq, id) < (?, ?)` / `<=` / `>` / `>=`, and use inclusive cursor boundaries `(sort_seq, id) <= (?, ?)` / `>= (?, ?)` to eliminate the redundant second FTS5 probe for `has_prev`/`has_next` (falling back when a cursor row was concurrently deleted).
+- Add Stride-3 covering trigram `AND` + `LIKE` post-filtering (`buildGalleryFilterPlan`, preserving exact FTS5 phrase matching for non-ASCII cased queries and `BuildGalleryFilterWhere` golden vectors), a selectivity-aware bounded-window co-routine (`LIMIT 800`), `total == 0` short-circuiting, incremental FTS5 segment merges (`VALUES('merge', 16)`), and pre-resolved directory hydration (`SafePathInResolvedDir`), cutting 10k FTS page/cursor p95 latency from `24.75ms`/`20.46ms` to `~1.1–1.7ms` and 100k deep-page warm p95 to `< 2ms`.
+
 ## v3.0.0
 
 - Graduate the single-binary Go backend (`v3.0.0-beta.1`–`beta.6`) to stable `v3.0.0` with zero-downtime SQLite schema `v43` compatibility.

@@ -86,3 +86,77 @@ func TestSafePathsAndURLs(t *testing.T) {
 		t.Fatalf("unexpected relative thumb URL: %q (%v)", relThumb, ok)
 	}
 }
+
+func TestSafePathSymlinkContainment(t *testing.T) {
+	t.Parallel()
+
+	outsideDir := t.TempDir()
+	outsideImg := filepath.Join(outsideDir, "outside.png")
+	outsideThumb := filepath.Join(outsideDir, "outside.webp")
+	if err := os.WriteFile(outsideImg, []byte("png"), 0o644); err != nil {
+		t.Fatalf("write outside img: %v", err)
+	}
+	if err := os.WriteFile(outsideThumb, []byte("webp"), 0o644); err != nil {
+		t.Fatalf("write outside thumb: %v", err)
+	}
+
+	baseDir := t.TempDir()
+	imagesDir := filepath.Join(baseDir, "images")
+	thumbsDir := filepath.Join(imagesDir, "thumbs")
+	if err := os.MkdirAll(thumbsDir, 0o755); err != nil {
+		t.Fatalf("mkdir thumbs: %v", err)
+	}
+	regularImg := filepath.Join(imagesDir, "regular.png")
+	regularThumb := filepath.Join(thumbsDir, "regular.webp")
+	if err := os.WriteFile(regularImg, []byte("png"), 0o644); err != nil {
+		t.Fatalf("write regular img: %v", err)
+	}
+	if err := os.WriteFile(regularThumb, []byte("webp"), 0o644); err != nil {
+		t.Fatalf("write regular thumb: %v", err)
+	}
+
+	if err := os.Symlink(outsideImg, filepath.Join(imagesDir, "escape.png")); err != nil {
+		t.Skipf("symlinks unsupported: %v", err)
+	}
+	if err := os.Symlink(outsideThumb, filepath.Join(thumbsDir, "escape.webp")); err != nil {
+		t.Fatalf("symlink thumb escape: %v", err)
+	}
+	if err := os.Symlink(regularImg, filepath.Join(imagesDir, "alias.png")); err != nil {
+		t.Fatalf("symlink alias: %v", err)
+	}
+	if err := os.Symlink(filepath.Join(imagesDir, "nonexistent.png"), filepath.Join(imagesDir, "broken.png")); err != nil {
+		t.Fatalf("symlink broken: %v", err)
+	}
+
+	if _, ok := SafeImagePath(imagesDir, "escape.png"); ok {
+		t.Fatal("expected symlink escaping imagesDir to be rejected")
+	}
+	if _, ok := SafeThumbnailPath(thumbsDir, "escape.webp"); ok {
+		t.Fatal("expected symlink escaping thumbsDir to be rejected")
+	}
+	if _, ok := SafeImagePath(imagesDir, "broken.png"); ok {
+		t.Fatal("expected broken symlink to be rejected")
+	}
+	if _, ok := SafeImagePath(imagesDir, "alias.png"); !ok {
+		t.Fatal("expected in-directory symlink to be accepted")
+	}
+
+	resolvedImgs, ok := ResolveSafeDir(imagesDir)
+	if !ok {
+		t.Fatal("ResolveSafeDir imagesDir failed")
+	}
+	resolvedThumbs, ok := ResolveSafeDir(thumbsDir)
+	if !ok {
+		t.Fatal("ResolveSafeDir thumbsDir failed")
+	}
+
+	if _, ok, isReg := SafePathInResolvedDir(resolvedImgs, "regular.png", ImageFileExtensions); !ok || !isReg {
+		t.Fatalf("expected regular.png safe=true isReg=true, got (%v, %v)", ok, isReg)
+	}
+	if _, ok, isReg := SafePathInResolvedDir(resolvedImgs, "missing.png", ImageFileExtensions); !ok || isReg {
+		t.Fatalf("expected missing.png safe=true isReg=false, got (%v, %v)", ok, isReg)
+	}
+	if _, ok, isReg := SafeThumbnailPathInResolvedDir(resolvedThumbs, "escape.webp"); ok || isReg {
+		t.Fatalf("expected escape.webp rejected, got (%v, %v)", ok, isReg)
+	}
+}

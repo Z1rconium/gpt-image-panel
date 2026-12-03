@@ -152,8 +152,8 @@ func (s *Store) GetGallerySelectionSnapshot(ctx context.Context, filters *Filter
 			return err
 		}
 		b := &SelectionSnapshotBoundary{SortSeq: sortSeq.Int64, ID: id}
-		boundedWhere := combineWhere(whereSQL, `(sort_seq < ? OR (sort_seq = ? AND id <= ?))`)
-		boundedArgs := append(append([]any{}, params...), b.SortSeq, b.SortSeq, b.ID)
+		boundedWhere := combineWhere(whereSQL, `(sort_seq, id) <= (?, ?)`)
+		boundedArgs := append(append([]any{}, params...), b.SortSeq, b.ID)
 		var count int
 		if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM gallery_entries`+boundedWhere, boundedArgs...).Scan(&count); err != nil {
 			return err
@@ -185,12 +185,12 @@ func (s *Store) GetGalleryIDBatch(
 	}
 	whereSQL, params := BuildGalleryFilterWhere(filters, s.db.FTSAvailable())
 	if beforeOrAtSortSeq != nil && beforeOrAtID != nil && *beforeOrAtID != "" {
-		whereSQL = combineWhere(whereSQL, `(sort_seq < ? OR (sort_seq = ? AND id <= ?))`)
-		params = append(params, *beforeOrAtSortSeq, *beforeOrAtSortSeq, *beforeOrAtID)
+		whereSQL = combineWhere(whereSQL, `(sort_seq, id) <= (?, ?)`)
+		params = append(params, *beforeOrAtSortSeq, *beforeOrAtID)
 	}
 	if afterSortSeq != nil && afterID != nil && *afterID != "" {
-		whereSQL = combineWhere(whereSQL, `(sort_seq < ? OR (sort_seq = ? AND id < ?))`)
-		params = append(params, *afterSortSeq, *afterSortSeq, *afterID)
+		whereSQL = combineWhere(whereSQL, `(sort_seq, id) < (?, ?)`)
+		params = append(params, *afterSortSeq, *afterID)
 	}
 	query := fmt.Sprintf(`SELECT id, sort_seq FROM gallery_entries%s ORDER BY sort_seq DESC, id DESC LIMIT ?`, whereSQL)
 	args := append(append([]any{}, params...), limit)
