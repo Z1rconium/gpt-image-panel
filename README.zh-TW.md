@@ -48,6 +48,23 @@ GPT Image Panel 是一個用於圖片生成、編輯與圖庫管理的 Web 介�
 
 ## 快速開始
 
+### 一鍵部署 Prompt
+
+將下面的 Prompt 交給 AI Agent（如 Claude Code、Codex CLI），即可在 Linux 伺服器上自動完成 Docker 部署：
+
+```text
+請幫我在這台 Linux 伺服器上用 Docker 部署 GPT Image Panel。
+
+1. 檢查 Docker Engine 與 Compose 外掛是否已安裝；缺失則先安裝並啟動。
+2. 複製儲存庫並進入目錄：git clone https://github.com/Z1rconium/gpt-image-panel.git && cd gpt-image-panel
+3. 準備儲存目錄：sudo mkdir -p images data/logs && sudo chown -R 1001:1001 images data
+4. 從 .env.example 產生 .env 並設定強隨機 ACCESS_KEY；妥善保管，切勿提交到 git。
+5. 執行 docker-compose up -d --force-recreate，然後確認 http://127.0.0.1:9090/health 回傳 200。
+6. 部署完成後告訴我存取方式（Compose 只綁定回環位址——說明如何對外提供服務，例如反向代理），並提醒我首次登入後修改密鑰。
+
+任何一步失敗時，先展示錯誤訊息、說明原因並修復後再繼續。
+```
+
 ### 準備儲存目錄
 
 在 Linux 上使用 Docker 預設的 UID/GID 對應時，容器以 `1001:1001` 寫入掛載目錄。請在主機的專案目錄中執行：

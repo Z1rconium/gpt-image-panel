@@ -48,6 +48,23 @@ This project is only a control panel. It does not provide, proxy, resell, or mod
 
 ## Quick Start
 
+### One-click deploy prompt
+
+Paste the prompt below to an AI agent (e.g. Claude Code, Codex CLI) and it will deploy GPT Image Panel with Docker on a Linux server:
+
+```text
+Help me deploy GPT Image Panel on this Linux server using Docker.
+
+1. Check that Docker Engine and the Compose plugin are installed; install and start them if missing.
+2. Clone the repo and enter it: git clone https://github.com/Z1rconium/gpt-image-panel.git && cd gpt-image-panel
+3. Prepare the storage directories: sudo mkdir -p images data/logs && sudo chown -R 1001:1001 images data
+4. Create .env from .env.example and set a strong random ACCESS_KEY; keep it secret and never commit it.
+5. Run docker-compose up -d --force-recreate, then verify http://127.0.0.1:9090/health returns 200.
+6. Report the access URL (compose binds to loopback — explain how to expose it externally, e.g. via a reverse proxy), and remind me to change the key after first login.
+
+If any step fails, show the error, explain the cause, fix it, and retry before moving on.
+```
+
 ### Prepare storage directories
 
 On Linux with Docker's default UID/GID mapping, the container writes to its bind mounts as `1001:1001`. From the project directory on the host, run:
