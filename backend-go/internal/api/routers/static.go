@@ -66,6 +66,22 @@ type StaticHandler struct {
 	cacheMu      sync.Mutex
 	latestCache  map[string]versionCacheEntry
 	latestFlight singleflight.Group
+
+	indexMu      sync.Mutex
+	indexCache   map[string]indexCacheEntry
+	buildDirMu   sync.Mutex
+	buildDirMap  map[string]string
+	embedIdxOnce sync.Once
+	embedIdx     []byte
+	embedIdxErr  error
+}
+
+// indexCacheEntry keeps a parsed frontend index.html alongside the file
+// identity it was read from.
+type indexCacheEntry struct {
+	modTime time.Time
+	size    int64
+	raw     []byte
 }
 
 // StaticOption configures StaticHandler.
@@ -120,6 +136,8 @@ func NewStaticHandler(cfgStore *config.Store, opts ...StaticOption) *StaticHandl
 		releaseURLFmt: "https://api.github.com/repos/%s/releases/latest",
 		rawVersionFmt: "https://raw.githubusercontent.com/%s/%s/VERSION",
 		latestCache:   make(map[string]versionCacheEntry),
+		indexCache:    make(map[string]indexCacheEntry),
+		buildDirMap:   make(map[string]string),
 	}
 	s.httpClientFn = s.defaultHTTPClient
 	for _, opt := range opts {
@@ -475,22 +493,41 @@ func (s *StaticHandler) serveFrontendIndexBytes(w http.ResponseWriter, r *http.R
 		)
 		return true
 	}
-	html := middleware.AddScriptNonce(string(raw), nonce)
+	html := middleware.AddScriptNonceBytes(raw, nonce)
 	h := w.Header()
 	h.Set("Content-Type", "text/html; charset=utf-8")
 	h.Set("Content-Security-Policy", middleware.BuildContentSecurityPolicy(nonce))
 	h.Set("Cache-Control", "no-cache")
 	h.Set("Content-Length", strconv.Itoa(len(html)))
 	w.WriteHeader(http.StatusOK)
-	_, _ = io.WriteString(w, html)
+	_, _ = w.Write(html)
 	return true
 }
 
+// serveFrontendIndex serves index.html from disk, re-reading it only when the
+// file identity (mtime/size) changes: SPA navigations are frequent and the page
+// bytes are identical for every request.
 func (s *StaticHandler) serveFrontendIndex(w http.ResponseWriter, r *http.Request, indexPath string) bool {
+	info, err := os.Stat(indexPath)
+	if err != nil {
+		return false
+	}
+	s.indexMu.Lock()
+	cached, ok := s.indexCache[indexPath]
+	s.indexMu.Unlock()
+	if ok && cached.size == info.Size() && cached.modTime.Equal(info.ModTime()) {
+		return s.serveFrontendIndexBytes(w, r, cached.raw)
+	}
 	raw, err := os.ReadFile(indexPath)
 	if err != nil {
 		return false
 	}
+	s.indexMu.Lock()
+	if s.indexCache == nil {
+		s.indexCache = make(map[string]indexCacheEntry)
+	}
+	s.indexCache[indexPath] = indexCacheEntry{modTime: info.ModTime(), size: int64(len(raw)), raw: raw}
+	s.indexMu.Unlock()
 	return s.serveFrontendIndexBytes(w, r, raw)
 }
 
@@ -498,11 +535,43 @@ func (s *StaticHandler) serveEmbeddedIndex(w http.ResponseWriter, r *http.Reques
 	if s.embeddedFS == nil {
 		return false
 	}
-	raw, err := fs.ReadFile(s.embeddedFS, "index.html")
-	if err != nil {
+	s.embedIdxOnce.Do(func() {
+		s.embedIdx, s.embedIdxErr = fs.ReadFile(s.embeddedFS, "index.html")
+	})
+	if s.embedIdxErr != nil {
 		return false
 	}
-	return s.serveFrontendIndexBytes(w, r, raw)
+	return s.serveFrontendIndexBytes(w, r, s.embedIdx)
+}
+
+// resolvedBuildDir resolves FrontendBuildDir once per configured value
+// (Abs + EvalSymlinks + Stat per request is wasted work: the value only changes
+// when the config snapshot does).
+func (s *StaticHandler) resolvedBuildDir(rawDir string) (string, bool) {
+	s.buildDirMu.Lock()
+	cached, ok := s.buildDirMap[rawDir]
+	s.buildDirMu.Unlock()
+	if ok {
+		return cached, true
+	}
+	abs, err := filepath.Abs(rawDir)
+	if err != nil {
+		return "", false
+	}
+	if resolved, rerr := filepath.EvalSymlinks(abs); rerr == nil {
+		abs = resolved
+	}
+	info, serr := os.Stat(abs)
+	if serr != nil || !info.IsDir() {
+		return "", false
+	}
+	s.buildDirMu.Lock()
+	if s.buildDirMap == nil {
+		s.buildDirMap = make(map[string]string)
+	}
+	s.buildDirMap[rawDir] = abs
+	s.buildDirMu.Unlock()
+	return abs, true
 }
 
 func serveDiskFile(w http.ResponseWriter, r *http.Request, cfg *config.Config, filePath string) {
@@ -715,41 +784,35 @@ func (s *StaticHandler) ServePath(w http.ResponseWriter, r *http.Request, fullPa
 		return
 	}
 
-	buildDir, err := filepath.Abs(cfg.FrontendBuildDir)
-	if err == nil {
-		if resolvedBuild, rerr := filepath.EvalSymlinks(buildDir); rerr == nil {
-			buildDir = resolvedBuild
-		}
-		if info, serr := os.Stat(buildDir); serr == nil && info.IsDir() {
-			candidate := filepath.Join(buildDir, filepath.FromSlash(fullPath))
-			resolved, rerr := filepath.EvalSymlinks(candidate)
-			if rerr == nil {
-				rel, relErr := filepath.Rel(buildDir, resolved)
-				if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-					writeNotFound(w, r, "Not found")
-					return
-				}
-				if finfo, ferr := os.Stat(resolved); ferr == nil && !finfo.IsDir() {
-					if strings.HasPrefix(filepath.ToSlash(rel), "_app/immutable/") {
-						w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-					}
-					serveDiskFile(w, r, cfg, resolved)
-					return
-				}
-			} else {
-				// Reject explicit path traversal even if target doesn't exist
-				cleaned := filepath.Clean(candidate)
-				rel, relErr := filepath.Rel(buildDir, cleaned)
-				if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-					writeNotFound(w, r, "Not found")
-					return
-				}
-			}
-
-			indexPath := filepath.Join(buildDir, "index.html")
-			if s.serveFrontendIndex(w, r, indexPath) {
+	if buildDir, ok := s.resolvedBuildDir(cfg.FrontendBuildDir); ok {
+		candidate := filepath.Join(buildDir, filepath.FromSlash(fullPath))
+		resolved, rerr := filepath.EvalSymlinks(candidate)
+		if rerr == nil {
+			rel, relErr := filepath.Rel(buildDir, resolved)
+			if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				writeNotFound(w, r, "Not found")
 				return
 			}
+			if finfo, ferr := os.Stat(resolved); ferr == nil && !finfo.IsDir() {
+				if strings.HasPrefix(filepath.ToSlash(rel), "_app/immutable/") {
+					w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+				}
+				serveDiskFile(w, r, cfg, resolved)
+				return
+			}
+		} else {
+			// Reject explicit path traversal even if target doesn't exist
+			cleaned := filepath.Clean(candidate)
+			rel, relErr := filepath.Rel(buildDir, cleaned)
+			if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				writeNotFound(w, r, "Not found")
+				return
+			}
+		}
+
+		indexPath := filepath.Join(buildDir, "index.html")
+		if s.serveFrontendIndex(w, r, indexPath) {
+			return
 		}
 	}
 

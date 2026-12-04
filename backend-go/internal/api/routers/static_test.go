@@ -393,3 +393,86 @@ func TestCompareVersionsSemVer(t *testing.T) {
 		t.Errorf("compareVersions with build metadata = %d, want zero", got)
 	}
 }
+
+func TestStaticIndexCacheFollowsFileIdentity(t *testing.T) {
+	t.Parallel()
+
+	buildDir := t.TempDir()
+	indexPath := filepath.Join(buildDir, "index.html")
+	if err := os.WriteFile(indexPath, []byte(`<!doctype html><script>old()</script>`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, _ := config.Load(func(string) (string, bool) { return "", false })
+	cfg.FrontendBuildDir = buildDir
+	store := config.NewStore(cfg)
+	h := NewStaticHandler(store)
+
+	body := func() string {
+		rec := httptest.NewRecorder()
+		h.Index(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("index code=%d body=%s", rec.Code, rec.Body.String())
+		}
+		return rec.Body.String()
+	}
+
+	if first := body(); !strings.Contains(first, "old()") {
+		t.Fatalf("unexpected first body: %s", first)
+	}
+
+	// Rewriting the file must invalidate the cached bytes (mtime/size identity).
+	if err := os.WriteFile(indexPath, []byte(`<!doctype html><script>new()</script>`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	future := time.Now().Add(2 * time.Minute)
+	if err := os.Chtimes(indexPath, future, future); err != nil {
+		t.Fatal(err)
+	}
+	if second := body(); !strings.Contains(second, "new()") {
+		t.Fatalf("stale index served after rewrite: %s", second)
+	}
+
+	// Cached bytes must not freeze the per-request CSP nonce.
+	nonceRe := regexp.MustCompile(`<script nonce="([^"]+)"`)
+	n1 := nonceRe.FindStringSubmatch(body())
+	n2 := nonceRe.FindStringSubmatch(body())
+	if len(n1) != 2 || len(n2) != 2 || n1[1] == n2[1] {
+		t.Fatalf("nonce must be unique per request: %v / %v", n1, n2)
+	}
+}
+
+func TestStaticBuildDirResolutionFollowsConfigSwap(t *testing.T) {
+	t.Parallel()
+
+	dirA := t.TempDir()
+	dirB := t.TempDir()
+	for dir, marker := range map[string]string{dirA: "page-a", dirB: "page-b"} {
+		if err := os.WriteFile(filepath.Join(dir, "index.html"), []byte(`<script>window.page="`+marker+`"</script>`), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cfg, _ := config.Load(func(string) (string, bool) { return "", false })
+	cfg.FrontendBuildDir = dirA
+	store := config.NewStore(cfg)
+	h := NewStaticHandler(store)
+
+	body := func() string {
+		rec := httptest.NewRecorder()
+		h.Index(rec, httptest.NewRequest(http.MethodGet, "/", nil))
+		if rec.Code != http.StatusOK {
+			t.Fatalf("index code=%d", rec.Code)
+		}
+		return rec.Body.String()
+	}
+	if got := body(); !strings.Contains(got, "page-a") {
+		t.Fatalf("expected dir A page, got %s", got)
+	}
+
+	next, _ := config.Load(func(string) (string, bool) { return "", false })
+	next.FrontendBuildDir = dirB
+	store.Swap(next)
+	if got := body(); !strings.Contains(got, "page-b") {
+		t.Fatalf("expected dir B page after config swap, got %s", got)
+	}
+}

@@ -182,6 +182,22 @@ type readChunk struct {
 	err  error
 }
 
+// bufferedJSONBodyKey carries the body-limit middleware's fully buffered JSON
+// request body down to the handler.
+type bufferedJSONBodyKey struct{}
+
+// WithBufferedJSONBody records the already-read JSON request body on ctx so the
+// handler can decode it without copying the stream a second time.
+func WithBufferedJSONBody(ctx context.Context, body []byte) context.Context {
+	return context.WithValue(ctx, bufferedJSONBodyKey{}, body)
+}
+
+// BufferedJSONBody returns the body buffered by the body-limit middleware.
+func BufferedJSONBody(ctx context.Context) ([]byte, bool) {
+	body, ok := ctx.Value(bufferedJSONBodyKey{}).([]byte)
+	return body, ok
+}
+
 func readBoundedJSONBody(
 	ctx context.Context,
 	w http.ResponseWriter,
@@ -358,6 +374,7 @@ func BodyLimit(cfgStore *config.Store, opts ...AccessControlOption) func(http.Ha
 				_ = r.Body.Close()
 				r.Body = io.NopCloser(bytes.NewReader(buffered))
 				r.ContentLength = int64(len(buffered))
+				r = r.WithContext(WithBufferedJSONBody(r.Context(), buffered))
 				next.ServeHTTP(w, r)
 				return
 			}

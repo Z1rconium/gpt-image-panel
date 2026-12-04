@@ -2,6 +2,7 @@ package observability
 
 import (
 	"strings"
+	"sync"
 	"testing"
 )
 
@@ -73,5 +74,59 @@ func TestMetricsStoreAndPrometheusFormatting(t *testing.T) {
 	m.Reset()
 	if len(m.Snapshot().Counters) != 0 {
 		t.Fatal("expected reset to clear counters")
+	}
+}
+
+func TestMetricsStoreConcurrentIncrementsAndShards(t *testing.T) {
+	t.Parallel()
+
+	m := NewMetricsStore(100)
+	const (
+		workers = 16
+		perWork = 200
+	)
+	names := []string{"sse.publish", "db.write", "gallery.list", "http.request"}
+
+	var wg sync.WaitGroup
+	for w := range workers {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := range perWork {
+				m.Increment(names[(w+i)%len(names)], 1)
+				m.ObserveMs(names[(w+i)%len(names)], float64(i%50))
+			}
+		}()
+	}
+	// Snapshot must stay consistent while writers run.
+	snapshotDone := make(chan struct{})
+	go func() {
+		defer close(snapshotDone)
+		for range 50 {
+			_ = m.Snapshot()
+		}
+	}()
+	wg.Wait()
+	<-snapshotDone
+
+	snap := m.Snapshot()
+	var total int64
+	for _, name := range names {
+		total += snap.Counters[name]
+	}
+	if want := int64(workers * perWork); total != want {
+		t.Fatalf("expected %d increments total, got %d", want, total)
+	}
+	// The ring keeps at most maxSamples (100 here) samples per metric.
+	wantSamples := min(perWork*workers/len(names), 100)
+	for _, name := range names {
+		if s := snap.TimingsMs[name]; s.Count != wantSamples {
+			t.Fatalf("metric %q samples: want %d, got %d", name, wantSamples, s.Count)
+		}
+	}
+
+	m.Reset()
+	if got := m.Snapshot(); len(got.Counters) != 0 || len(got.TimingsMs) != 0 {
+		t.Fatalf("reset left state: %+v", got)
 	}
 }

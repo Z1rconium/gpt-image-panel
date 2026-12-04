@@ -188,3 +188,21 @@ func TestHSTSAndCSPNonceAndCachePreservation(t *testing.T) {
 		t.Fatalf("existing nonce modified: %s", out)
 	}
 }
+
+func TestAddScriptNonceBytesMatchesStringVersion(t *testing.T) {
+	t.Parallel()
+
+	pages := []string{
+		`<html><script>a()</script><script nonce="keep">b()</script></html>`,
+		`<html><script src="/x.js"></script><script type="module" src="/y.js"></script></html>`,
+		`<html><body>no scripts</body></html>`,
+		``,
+	}
+	for _, page := range pages {
+		want := AddScriptNonce(page, "n0nce")
+		got := string(AddScriptNonceBytes([]byte(page), "n0nce"))
+		if got != want {
+			t.Fatalf("byte/string nonce mismatch:\n want %q\n  got %q", want, got)
+		}
+	}
+}

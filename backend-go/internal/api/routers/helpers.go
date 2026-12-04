@@ -41,6 +41,11 @@ func writeRouteError(
 }
 
 func readJSONBody(w http.ResponseWriter, r *http.Request, cfgStore *config.Store) ([]byte, bool) {
+	// The body-limit middleware already holds the full JSON body; reuse that
+	// buffer instead of copying the whole request body a second time.
+	if buffered, ok := middleware.BufferedJSONBody(r.Context()); ok {
+		return validateJSONBody(w, r, cfgStore, buffered)
+	}
 	if r.Body == nil {
 		return nil, true
 	}
@@ -49,6 +54,13 @@ func readJSONBody(w http.ResponseWriter, r *http.Request, cfgStore *config.Store
 		writeRouteError(w, r, cfgStore, http.StatusBadRequest, "", "Failed to read request body", nil)
 		return nil, false
 	}
+	return validateJSONBody(w, r, cfgStore, raw)
+}
+
+// validateJSONBody applies the content-type and JSON pre-checks for a decoded
+// request body. The syntax scan is skipped when the body is empty, matching the
+// historical fast path.
+func validateJSONBody(w http.ResponseWriter, r *http.Request, cfgStore *config.Store, raw []byte) ([]byte, bool) {
 	if len(raw) == 0 {
 		return raw, true
 	}

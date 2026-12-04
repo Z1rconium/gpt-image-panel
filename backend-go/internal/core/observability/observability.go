@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 	"unicode"
 )
@@ -88,12 +89,35 @@ func (r *sampleRing) values() []float64 {
 	return out
 }
 
+// metricsShards spreads histogram state over independent locks so unrelated
+// metric names never serialize against each other.
+const metricsShards = 32
+
 // MetricsStore is a thread-safe in-memory counter and latency histogram store.
+//
+// Counters are per-name atomics reached through an RWMutex-guarded map, and
+// histograms are sharded by name: the hot paths (one counter bump per request,
+// per SSE event, per DB call) no longer queue behind one process-wide mutex.
 type MetricsStore struct {
-	mu         sync.Mutex
+	countersMu sync.RWMutex
 	maxSamples int
-	counters   map[string]int64
-	samplesMs  map[string]*sampleRing
+	counters   map[string]*atomic.Int64
+	shards     [metricsShards]metricsShard
+}
+
+type metricsShard struct {
+	mu    sync.Mutex
+	rings map[string]*sampleRing
+}
+
+func shardIndex(name string) uint32 {
+	// FNV-1a over the metric name; collisions only mean a shared lock.
+	var h uint32 = 2166136261
+	for i := 0; i < len(name); i++ {
+		h ^= uint32(name[i])
+		h *= 16777619
+	}
+	return h % metricsShards
 }
 
 // NewMetricsStore creates a MetricsStore retaining at most maxSamples (min 100) per metric.
@@ -104,11 +128,14 @@ func NewMetricsStore(maxSamples int) *MetricsStore {
 	if maxSamples < 100 {
 		maxSamples = 100
 	}
-	return &MetricsStore{
+	m := &MetricsStore{
 		maxSamples: maxSamples,
-		counters:   make(map[string]int64),
-		samplesMs:  make(map[string]*sampleRing),
+		counters:   make(map[string]*atomic.Int64),
 	}
+	for i := range m.shards {
+		m.shards[i].rings = make(map[string]*sampleRing)
+	}
+	return m
 }
 
 // Increment adds value to counter name when value > 0.
@@ -116,9 +143,21 @@ func (m *MetricsStore) Increment(name string, value int64) {
 	if m == nil || value <= 0 {
 		return
 	}
-	m.mu.Lock()
-	m.counters[name] += value
-	m.mu.Unlock()
+	m.countersMu.RLock()
+	c := m.counters[name]
+	m.countersMu.RUnlock()
+	if c != nil {
+		c.Add(value)
+		return
+	}
+	m.countersMu.Lock()
+	c = m.counters[name]
+	if c == nil {
+		c = &atomic.Int64{}
+		m.counters[name] = c
+	}
+	m.countersMu.Unlock()
+	c.Add(value)
 }
 
 // ObserveMs records one non-negative millisecond sample for name.
@@ -126,14 +165,15 @@ func (m *MetricsStore) ObserveMs(name string, elapsedMs float64) {
 	if m == nil || elapsedMs < 0 || math.IsNaN(elapsedMs) || math.IsInf(elapsedMs, 0) {
 		return
 	}
-	m.mu.Lock()
-	ring, ok := m.samplesMs[name]
+	shard := &m.shards[shardIndex(name)]
+	shard.mu.Lock()
+	ring, ok := shard.rings[name]
 	if !ok {
 		ring = &sampleRing{}
-		m.samplesMs[name] = ring
+		shard.rings[name] = ring
 	}
 	ring.add(elapsedMs, m.maxSamples)
-	m.mu.Unlock()
+	shard.mu.Unlock()
 }
 
 // Snapshot returns a copy of current counters and timing summaries.
@@ -144,17 +184,23 @@ func (m *MetricsStore) Snapshot() Snapshot {
 			TimingsMs: map[string]TimingSummary{},
 		}
 	}
-	m.mu.Lock()
-	counters := maps.Clone(m.counters)
-	rawSamples := make(map[string][]float64, len(m.samplesMs))
-	for name, ring := range m.samplesMs {
-		rawSamples[name] = ring.values()
+	m.countersMu.RLock()
+	counters := make(map[string]int64, len(m.counters))
+	for name, c := range m.counters {
+		counters[name] = c.Load()
 	}
-	m.mu.Unlock()
+	m.countersMu.RUnlock()
 
-	if counters == nil {
-		counters = map[string]int64{}
+	rawSamples := make(map[string][]float64, len(counters))
+	for i := range m.shards {
+		shard := &m.shards[i]
+		shard.mu.Lock()
+		for name, ring := range shard.rings {
+			rawSamples[name] = ring.values()
+		}
+		shard.mu.Unlock()
 	}
+
 	timings := make(map[string]TimingSummary, len(rawSamples))
 	for name, vals := range rawSamples {
 		timings[name] = summarizeSamples(vals)
@@ -170,10 +216,15 @@ func (m *MetricsStore) Reset() {
 	if m == nil {
 		return
 	}
-	m.mu.Lock()
+	m.countersMu.Lock()
 	clear(m.counters)
-	clear(m.samplesMs)
-	m.mu.Unlock()
+	m.countersMu.Unlock()
+	for i := range m.shards {
+		shard := &m.shards[i]
+		shard.mu.Lock()
+		clear(shard.rings)
+		shard.mu.Unlock()
+	}
 }
 
 func round2(v float64) float64 {

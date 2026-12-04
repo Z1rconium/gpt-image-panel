@@ -57,6 +57,27 @@ func NewScriptNonce() (string, error) {
 	return base64.RawURLEncoding.EncodeToString(b[:]), nil
 }
 
+// AddScriptNonceBytes is AddScriptNonce over bytes: it avoids copying the whole
+// page into a string and back on every SPA navigation.
+func AddScriptNonceBytes(html []byte, nonce string) []byte {
+	nonceAttr := []byte(` nonce="` + nonce + `"`)
+	return scriptTagRe.ReplaceAllFunc(html, func(full []byte) []byte {
+		sub := scriptTagRe.FindSubmatch(full)
+		if len(sub) < 2 {
+			return full
+		}
+		attrs := sub[1]
+		if nonceAttrRe.Match(attrs) {
+			return full
+		}
+		out := make([]byte, 0, len(full)+len(nonceAttr))
+		out = append(out, `<script`...)
+		out = append(out, nonceAttr...)
+		out = append(out, attrs...)
+		return append(out, '>')
+	})
+}
+
 // AddScriptNonce injects nonce="<nonce>" into <script> tags lacking a nonce attribute.
 func AddScriptNonce(html, nonce string) string {
 	return scriptTagRe.ReplaceAllStringFunc(html, func(full string) string {
