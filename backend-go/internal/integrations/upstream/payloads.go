@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"hash/maphash"
 	"math"
 	"regexp"
 	"strings"
@@ -360,7 +361,24 @@ func ExtractResponseImageResults(result map[string]any) []map[string]any {
 	return out
 }
 
-func appendUniqueImageResult(images *[]map[string]any, seen map[string]bool, img map[string]string) {
+// imageDigestKey identifies an extracted image without holding its payload:
+// keying on the full base64 body costs a multi-megabyte string per image and
+// keeps it resident for the lifetime of the extraction map.
+type imageDigestKey struct {
+	kind string
+	size int
+	hash uint64
+}
+
+type imageSeenSet map[imageDigestKey]struct{}
+
+var imageDigestSeed = maphash.MakeSeed()
+
+func imageDigest(kind, val string) imageDigestKey {
+	return imageDigestKey{kind: kind, size: len(val), hash: maphash.String(imageDigestSeed, val)}
+}
+
+func appendUniqueImageResult(images *[]map[string]any, seen imageSeenSet, img map[string]string) {
 	if len(img) == 0 {
 		return
 	}
@@ -372,11 +390,11 @@ func appendUniqueImageResult(images *[]map[string]any, seen map[string]bool, img
 	if keyVal == "" {
 		return
 	}
-	dedupe := keyName + ":" + keyVal
-	if seen[dedupe] {
+	dedupe := imageDigest(keyName, keyVal)
+	if _, dup := seen[dedupe]; dup {
 		return
 	}
-	seen[dedupe] = true
+	seen[dedupe] = struct{}{}
 	entry := make(map[string]any, len(img))
 	for k, v := range img {
 		entry[k] = v
@@ -400,19 +418,21 @@ func normalizeChatImageRef(val string) map[string]string {
 
 func extractChatImageRefsFromText(text string) []map[string]string {
 	var out []map[string]string
-	seen := make(map[string]bool)
+	seen := make(imageSeenSet, 4)
 	add := func(img map[string]string) {
 		if len(img) == 0 {
 			return
 		}
-		k := "b64_json:" + img["b64_json"]
+		kind, val := "b64_json", img["b64_json"]
 		if img["url"] != "" {
-			k = "url:" + img["url"]
+			kind, val = "url", img["url"]
 		}
-		if !seen[k] {
-			seen[k] = true
-			out = append(out, img)
+		k := imageDigest(kind, val)
+		if _, dup := seen[k]; dup {
+			return
 		}
+		seen[k] = struct{}{}
+		out = append(out, img)
 	}
 	for _, m := range dataImageURLRe.FindAllStringSubmatch(text, -1) {
 		add(map[string]string{"b64_json": whitespaceRe.ReplaceAllString(m[1], "")})
@@ -473,7 +493,7 @@ func collectChatCompletionText(result map[string]any) []string {
 	return out
 }
 
-func collectChatImageResults(val any, images *[]map[string]any, seen map[string]bool, keyHint string) {
+func collectChatImageResults(val any, images *[]map[string]any, seen imageSeenSet, keyHint string) {
 	switch v := val.(type) {
 	case string:
 		if keyHint == "url" || keyHint == "image_url" {
@@ -501,7 +521,7 @@ func collectChatImageResults(val any, images *[]map[string]any, seen map[string]
 // ExtractChatCompletionImageResults extracts image URLs or data URLs from /v1/chat/completions JSON or SSE events.
 func ExtractChatCompletionImageResults(result map[string]any) []map[string]any {
 	images := []map[string]any{}
-	seen := make(map[string]bool)
+	seen := make(imageSeenSet, 4)
 	for _, txt := range collectChatCompletionText(result) {
 		for _, img := range extractChatImageRefsFromText(txt) {
 			appendUniqueImageResult(&images, seen, img)

@@ -25,6 +25,23 @@ const (
 	upstreamLabel             = "Upstream API"
 )
 
+// readAllSized reads r to EOF, pre-sizing the destination from the declared
+// Content-Length when it is known and in bounds. io.ReadAll ignores any caller
+// capacity, so known-length bodies are otherwise copied through doubling growth
+// (worst case two full payload copies plus a 2x-sized final buffer).
+func readAllSized(r io.Reader, contentLength int64, maxBytes int64) ([]byte, error) {
+	limited := io.LimitReader(r, maxBytes+1)
+	if contentLength <= 0 || contentLength > maxBytes {
+		return io.ReadAll(limited)
+	}
+	var buf bytes.Buffer
+	buf.Grow(int(contentLength) + 1)
+	if _, err := buf.ReadFrom(limited); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
 // ReadLimitedBytes reads at most maxBytes from r (checking Content-Length first).
 func ReadLimitedBytes(r io.Reader, contentLength int64, maxBytes int64) ([]byte, error) {
 	if contentLength > maxBytes && contentLength > 0 {
@@ -32,8 +49,7 @@ func ReadLimitedBytes(r io.Reader, contentLength int64, maxBytes int64) ([]byte,
 			Message: fmt.Sprintf("Image too large: %d bytes (max %d)", contentLength, maxBytes),
 		}
 	}
-	lr := io.LimitReader(r, maxBytes+1)
-	buf, err := io.ReadAll(lr)
+	buf, err := readAllSized(r, contentLength, maxBytes)
 	if err != nil {
 		return nil, &UpstreamImageDownloadError{Message: fmt.Sprintf("Failed to read image response: %v", err), Err: err}
 	}
@@ -55,7 +71,7 @@ func ReadLimitedTextResponse(resp *http.Response, maxBytes int64, label string) 
 			Message: fmt.Sprintf("%s too large: %d bytes (max %d)", label, resp.ContentLength, maxBytes),
 		}
 	}
-	buf, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	buf, err := readAllSized(resp.Body, resp.ContentLength, maxBytes)
 	if err != nil {
 		return "", &UpstreamAPIError{Message: fmt.Sprintf("Failed to read %s: %v", label, err), Err: err}
 	}
@@ -76,7 +92,7 @@ func readBoundedResponse(resp *http.Response, maxBytes int64, label string) (raw
 			Message: fmt.Sprintf("%s too large: %d bytes (max %d)", label, resp.ContentLength, maxBytes),
 		}
 	}
-	raw, rerr := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	raw, rerr := readAllSized(resp.Body, resp.ContentLength, maxBytes)
 	if rerr != nil {
 		return nil, "", &UpstreamAPIError{Message: fmt.Sprintf("Failed to read %s: %v", label, rerr), Err: rerr}
 	}
