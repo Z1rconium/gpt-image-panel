@@ -6,8 +6,20 @@ name: Verify
 on:
   push:
     branches: [main]
+    # Docs-only commits exercise nothing in the suite. Path filters apply only
+    # to push/pull_request triggers, so the workflow_call gate that
+    # release-image.yml runs before publishing is unaffected.
+    paths-ignore: ["**.md", "LICENSE"]
   pull_request:
+    paths-ignore: ["**.md", "LICENSE"]
   workflow_call:
+
+# A superseded push must not keep a full suite running: a newer commit on the
+# same ref cancels the older run. Grouping by workflow keeps a release-image
+# gate (workflow_call) separate from ordinary branch pushes.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
 
 permissions:
   contents: read
