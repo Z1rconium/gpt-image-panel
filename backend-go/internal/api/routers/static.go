@@ -394,25 +394,46 @@ func (s *StaticHandler) useEmbedded(cfg *config.Config) bool {
 }
 
 func parseAcceptedEncodings(header string) (br, gzip bool) {
-	for _, part := range strings.Split(header, ",") {
+	// Single pass with sub-slicing: Accept-Encoding parsing runs for every
+	// precompressed asset request, and strings.Split allocated a slice per comma
+	// part plus one per parameter.
+	for rest := header; rest != ""; {
+		var part string
+		if idx := strings.IndexByte(rest, ','); idx >= 0 {
+			part, rest = rest[:idx], rest[idx+1:]
+		} else {
+			part, rest = rest, ""
+		}
 		part = strings.TrimSpace(part)
 		if part == "" {
 			continue
 		}
-		enc, params, hasParams := strings.Cut(part, ";")
+		enc, params := part, ""
+		hasParams := false
+		if idx := strings.IndexByte(part, ';'); idx >= 0 {
+			enc, params, hasParams = part[:idx], part[idx+1:], true
+		}
 		enc = strings.ToLower(strings.TrimSpace(enc))
 		q := 1.0
 		if hasParams {
-			for _, param := range strings.Split(params, ";") {
-				k, v, ok := strings.Cut(strings.TrimSpace(param), "=")
-				if !ok || strings.ToLower(strings.TrimSpace(k)) != "q" {
-					continue
-				}
-				parsed, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
-				if err != nil {
-					q = 0
+			for {
+				var param string
+				if idx := strings.IndexByte(params, ';'); idx >= 0 {
+					param, params = params[:idx], params[idx+1:]
 				} else {
-					q = parsed
+					param, params = params, ""
+				}
+				k, v, ok := strings.Cut(strings.TrimSpace(param), "=")
+				if ok && strings.ToLower(strings.TrimSpace(k)) == "q" {
+					parsed, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+					if err != nil {
+						q = 0
+					} else {
+						q = parsed
+					}
+				}
+				if params == "" {
+					break
 				}
 			}
 		}

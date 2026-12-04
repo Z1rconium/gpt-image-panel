@@ -1025,8 +1025,12 @@ func doStreamingMultipartPOST(ctx context.Context, client *http.Client, targetUR
 	return resp, nil
 }
 
+// quoteEscaper backs escapeQuotes: multipart part headers call it twice per
+// part, and a fresh Replacer per call rebuilds the same trie each time.
+var quoteEscaper = strings.NewReplacer(`\`, `\\`, `"`, `\"`)
+
 func escapeQuotes(s string) string {
-	return strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(s)
+	return quoteEscaper.Replace(s)
 }
 
 func intFromAny(v any, def int) int {

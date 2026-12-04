@@ -126,6 +126,9 @@ func markdownEscapeAlt(value string) string {
 	return s
 }
 
+// upperHex maps a nibble to its uppercase ASCII hex digit.
+const upperHex = "0123456789ABCDEF"
+
 func quotePreservingRFC2396(raw string) string {
 	// Match Python urllib.parse.quote(direct, safe=":/?#[]@!$&'*+,;=%-._~")
 	const safe = ":/?#[]@!$&'*+,;=%-._~"
@@ -137,7 +140,9 @@ func quotePreservingRFC2396(raw string) string {
 		if isAlphaNum || strings.IndexByte(safe, c) >= 0 {
 			b.WriteByte(c)
 		} else {
-			fmt.Fprintf(&b, "%%%02X", c)
+			b.WriteByte('%')
+			b.WriteByte(upperHex[c>>4])
+			b.WriteByte(upperHex[c&0x0f])
 		}
 	}
 	return b.String()

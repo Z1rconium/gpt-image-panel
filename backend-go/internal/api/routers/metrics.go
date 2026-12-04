@@ -1,6 +1,7 @@
 package routers
 
 import (
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -63,5 +64,6 @@ func (h *MetricsHandler) writePrometheus(w http.ResponseWriter, snap observabili
 	headers.Set("Content-Type", prometheusMediaType)
 	headers.Set("Content-Length", strconv.Itoa(len(body)))
 	w.WriteHeader(http.StatusOK)
-	_, _ = w.Write([]byte(body))
+	// Write the string directly: []byte(body) copies the whole scrape payload.
+	_, _ = io.WriteString(w, body)
 }

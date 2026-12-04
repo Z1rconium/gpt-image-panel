@@ -73,7 +73,10 @@ func Run[T any](ctx context.Context, cfg Config[T]) error {
 			if ctx.Err() != nil {
 				return nil
 			}
-			if !forceClaim && cfg.PrecheckFn != nil {
+			// After a successful claim in this burst the queue is demonstrably
+			// non-empty, so the precheck read is skipped and the claim itself is
+			// allowed to miss: N units used to cost N COUNT+CTE prechecks.
+			if !forceClaim && cfg.PrecheckFn != nil && claimed == 0 {
 				// Fail-open precheck: any error treats work as possibly claimable.
 				hasWork, perr := cfg.PrecheckFn(ctx)
 				if perr == nil && !hasWork {

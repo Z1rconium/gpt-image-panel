@@ -93,6 +93,8 @@ func (b *ProgressBatcher) Submit(ctx context.Context, item ProgressBatchItem) (*
 }
 
 func (b *ProgressBatcher) runLoop() {
+	timer := time.NewTimer(b.window)
+	defer timer.Stop()
 	for {
 		b.mu.Lock()
 		n := len(b.pending)
@@ -105,7 +107,7 @@ func (b *ProgressBatcher) runLoop() {
 		b.mu.Unlock()
 
 		if needWait {
-			timer := time.NewTimer(b.window)
+			timer.Reset(b.window)
 			select {
 			case <-timer.C:
 			case <-b.wakeCh:
@@ -121,7 +123,7 @@ func (b *ProgressBatcher) runLoop() {
 		}
 		batch := b.pending
 		b.pending = nil
-		b.index = make(map[string]int)
+		clear(b.index)
 		b.mu.Unlock()
 
 		items := make([]ProgressBatchItem, len(batch))

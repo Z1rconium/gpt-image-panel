@@ -60,26 +60,44 @@ func RemoveChromaBackground(imageBytes []byte, mode string, maxPixels int64) ([]
 	}
 
 	visited := make([]byte, w*h)
-	queue := make([][2]int, 0, len(seeds)*4)
+	// A full-screen backdrop enqueues a large share of the frame: pre-size the
+	// BFS frontier and store int32 linear indices (4B) instead of [2]int pairs
+	// (16B), which halves the worst-case copy volume from append growth.
+	pixels := w * h
+	queue := make([]int32, 0, min(pixels/4+len(seeds)*4, pixels))
 	for _, pt := range seeds {
-		visited[pt[1]*w+pt[0]] = 1
-		queue = append(queue, pt)
+		idx := pt[1]*w + pt[0]
+		visited[idx] = 1
+		queue = append(queue, int32(idx))
 	}
 
 	removed := 0
 	for head := 0; head < len(queue); head++ {
-		pt := queue[head]
+		idx := int(queue[head])
 		removed++
-		x, y := pt[0], pt[1]
-		for _, nb := range [4][2]int{{x - 1, y}, {x + 1, y}, {x, y - 1}, {x, y + 1}} {
-			nx, ny := nb[0], nb[1]
-			if nx < 0 || nx >= w || ny < 0 || ny >= h {
-				continue
+		x, y := idx%w, idx/w
+		if x > 0 {
+			if n := idx - 1; visited[n] == 0 && matches(x-1, y, false) {
+				visited[n] = 1
+				queue = append(queue, int32(n))
 			}
-			idx := ny*w + nx
-			if visited[idx] == 0 && matches(nx, ny, false) {
-				visited[idx] = 1
-				queue = append(queue, nb)
+		}
+		if x+1 < w {
+			if n := idx + 1; visited[n] == 0 && matches(x+1, y, false) {
+				visited[n] = 1
+				queue = append(queue, int32(n))
+			}
+		}
+		if y > 0 {
+			if n := idx - w; visited[n] == 0 && matches(x, y-1, false) {
+				visited[n] = 1
+				queue = append(queue, int32(n))
+			}
+		}
+		if y+1 < h {
+			if n := idx + w; visited[n] == 0 && matches(x, y+1, false) {
+				visited[n] = 1
+				queue = append(queue, int32(n))
 			}
 		}
 	}

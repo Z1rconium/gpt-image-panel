@@ -30,9 +30,12 @@ type Filters struct {
 }
 
 // LikeContainsParam escapes SQL LIKE wildcards (\, %, _) and wraps in %...%.
+// likeEscaper escapes SQL LIKE wildcards (\, %, _); hoisted so the filter hot
+// path does not rebuild the replacer trie on every request.
+var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+
 func LikeContainsParam(value string) string {
-	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
-	return "%" + r.Replace(value) + "%"
+	return "%" + likeEscaper.Replace(value) + "%"
 }
 
 // FTSPhraseQuery escapes double quotes for FTS5 phrase matching.

@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/imagecost"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/media"
@@ -345,11 +346,24 @@ func sanitizeJobText(p *string) *string {
 
 func sanitizeStrVal(s string) string {
 	clean := redaction.RedactSensitiveText(s)
-	r := []rune(clean)
-	if len(r) > MaxPersistedJobTextChars {
-		return string(r[:MaxPersistedJobTextChars])
+	if utf8.RuneCountInString(clean) <= MaxPersistedJobTextChars {
+		return clean
 	}
-	return clean
+	// Truncate at the byte offset of the limit-th rune instead of allocating a
+	// full []rune conversion on the progress hot path.
+	cut := 0
+	count := 0
+	for i := range clean {
+		if count == MaxPersistedJobTextChars {
+			cut = i
+			break
+		}
+		count++
+	}
+	if cut == 0 {
+		return clean
+	}
+	return clean[:cut]
 }
 
 func (j *JobRecord) normalize() {

@@ -93,8 +93,14 @@ type gzipResponseWriter struct {
 	mode        gzipMode
 	statusCode  int
 	wroteHeader bool
-	buf         bytes.Buffer
+	buf         *bytes.Buffer
 	gz          *gzip.Writer
+}
+
+// gzipBufferPool recycles the pre-compression staging buffer, which otherwise
+// allocates a fresh backing array for every response that reaches minimumSize.
+var gzipBufferPool = sync.Pool{
+	New: func() any { return new(bytes.Buffer) },
 }
 
 func (g *gzipResponseWriter) Header() http.Header {
@@ -226,6 +232,11 @@ func (g *gzipResponseWriter) finish() {
 			g.gz = nil
 		}
 	}
+	if g.buf != nil {
+		g.buf.Reset()
+		gzipBufferPool.Put(g.buf)
+		g.buf = nil
+	}
 }
 
 // TextOnlyGZip compresses eligible textual responses >= minimumSize while passing through SSE,
@@ -245,6 +256,7 @@ func TextOnlyGZip(minimumSize int) func(http.Handler) http.Handler {
 				w:       w,
 				minSize: minimumSize,
 				mode:    gzipModePending,
+				buf:     gzipBufferPool.Get().(*bytes.Buffer),
 			}
 			defer gw.finish()
 			next.ServeHTTP(gw, r)

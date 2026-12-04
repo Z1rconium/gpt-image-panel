@@ -76,6 +76,9 @@ func NewHTTPS3Client(eff EffectiveSettings, maxPoolConns int, customClient *http
 	}
 }
 
+// upperHex maps a nibble to its uppercase ASCII hex digit.
+const upperHex = "0123456789ABCDEF"
+
 func awsPercentEncode(s string, encodeSlash bool) string {
 	var b strings.Builder
 	b.Grow(len(s))
@@ -85,7 +88,9 @@ func awsPercentEncode(s string, encodeSlash bool) string {
 		if isUnreserved || (!encodeSlash && c == '/') {
 			b.WriteByte(c)
 		} else {
-			fmt.Fprintf(&b, "%%%02X", c)
+			b.WriteByte('%')
+			b.WriteByte(upperHex[c>>4])
+			b.WriteByte(upperHex[c&0x0f])
 		}
 	}
 	return b.String()

@@ -214,6 +214,50 @@ func SafeMaskPath(masksDir, filename string) (string, bool) {
 	return SafePath(filename, masksDir, maskSuffixes)
 }
 
+// resolvedDirOr prefers the config snapshot's pre-resolved directory and falls
+// back to resolving on demand (configs built outside Load in tests/fixtures).
+func resolvedDirOr(resolved, raw string) string {
+	if resolved != "" {
+		return resolved
+	}
+	root, ok := ResolveSafeDir(raw)
+	if !ok {
+		return ""
+	}
+	return root
+}
+
+// SafeImagePathForConfig is SafeImagePath using the snapshot's resolved images dir.
+func SafeImagePathForConfig(cfg *config.Config, filename string) (string, bool) {
+	root := resolvedDirOr(cfg.ResolvedImagesDir, cfg.ImagesDir)
+	if root == "" {
+		return "", false
+	}
+	p, ok, _ := SafePathInResolvedDir(root, filename, ImageFileExtensions)
+	return p, ok
+}
+
+// SafeThumbnailPathForConfig is SafeThumbnailPath using the snapshot's resolved
+// thumbnails dir, also reporting whether the target is a regular file so callers
+// do not need a second stat.
+func SafeThumbnailPathForConfig(cfg *config.Config, filename string) (string, bool, bool) {
+	root := resolvedDirOr(cfg.ResolvedThumbnailsDir, cfg.ThumbnailsDir)
+	if root == "" {
+		return "", false, false
+	}
+	return SafePathInResolvedDir(root, filename, thumbnailSuffixes)
+}
+
+// SafeMaskPathForConfig is SafeMaskPath using the snapshot's resolved masks dir.
+func SafeMaskPathForConfig(cfg *config.Config, filename string) (string, bool) {
+	root := resolvedDirOr(cfg.ResolvedMasksDir, cfg.MasksDir)
+	if root == "" {
+		return "", false
+	}
+	p, ok, _ := SafePathInResolvedDir(root, filename, maskSuffixes)
+	return p, ok
+}
+
 // ThumbnailFilenameForImage matches backend/app/repositories/thumbnails.py thumbnail_filename_for_image.
 func ThumbnailFilenameForImage(filename string) (string, bool) {
 	if filename == "" ||

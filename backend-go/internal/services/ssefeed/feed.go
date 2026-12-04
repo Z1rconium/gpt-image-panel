@@ -180,9 +180,12 @@ func (f *KeyedFeed) Publish(key string, ev Event) {
 		f.metrics.Increment("sse.inprocess_bus.published", 1)
 	}
 	ev = f.Prepare(ev)
+	// Fan-out targets are snapshotted under the lock; keep the common
+	// subscriber counts on the stack instead of allocating per event.
+	var inline [8]chan Event
+	targets := inline[:0]
 	f.mu.Lock()
 	set := f.subscribers[key]
-	targets := make([]chan Event, 0, len(set))
 	for ch := range set {
 		targets = append(targets, ch)
 	}
@@ -234,6 +237,17 @@ func (f *KeyedFeed) runPoller(ctx context.Context) {
 		defer unsubTopo()
 	}
 
+	timer := time.NewTimer(f.baseInterval)
+	defer timer.Stop()
+	resetTimer := func(d time.Duration) {
+		timer.Stop()
+		select {
+		case <-timer.C:
+		default:
+		}
+		timer.Reset(max(d, time.Millisecond))
+	}
+
 	for {
 		snap := f.snapshotSubscribers()
 		if len(snap) == 0 {
@@ -241,14 +255,12 @@ func (f *KeyedFeed) runPoller(ctx context.Context) {
 		}
 		if f.isInProcessBusActive() {
 			// Single-instance in-process bus active: zero SQLite edge polling while staying ready to resume if a peer joins.
-			lastEdges = make(map[string]string)
-			timer := time.NewTimer(5 * time.Second)
+			clear(lastEdges)
+			resetTimer(5 * time.Second)
 			select {
 			case <-ctx.Done():
-				timer.Stop()
 				return
 			case <-topoWake:
-				timer.Stop()
 			case <-timer.C:
 			}
 			continue
@@ -291,7 +303,8 @@ func (f *KeyedFeed) runPoller(ctx context.Context) {
 				}
 			}
 		}
-		lastEdges = make(map[string]string, len(edges))
+		// Reuse the edge map instead of rebuilding it every round.
+		clear(lastEdges)
 		for k, v := range edges {
 			lastEdges[k] = v
 		}
@@ -306,13 +319,11 @@ func (f *KeyedFeed) runPoller(ctx context.Context) {
 			f.metrics.Increment("sse.poll_idle_backoff", 1)
 		}
 
-		timer := time.NewTimer(time.Duration(delay * float64(time.Second)))
+		resetTimer(time.Duration(delay * float64(time.Second)))
 		select {
 		case <-ctx.Done():
-			timer.Stop()
 			return
 		case <-topoWake:
-			timer.Stop()
 		case <-timer.C:
 		}
 	}

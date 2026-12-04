@@ -669,75 +669,95 @@ func (s *Store) FinishTurn(
 	nowStr := utils.UTCNow(s.now())
 	var out *TurnRecord
 	err := s.db.WriteTx(ctx, func(conn *sql.Conn) error {
-		cur, err := scanTurnRow(conn.QueryRowContext(ctx, `SELECT `+turnColumnsSQL+` FROM agent_turns WHERE id = ?`, turnID))
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
-		if err != nil {
-			return err
-		}
-		if TerminalTurnStatuses[cur.Status] {
-			if expiredBefore == nil {
-				out = cur
-			}
-			return nil
-		}
-		if expiredBefore != nil && (cur.LeaseExpiresAt == nil || *cur.LeaseExpiresAt >= *expiredBefore) {
-			return nil
-		}
-		if owner != nil && (cur.LeaseOwner == nil || *cur.LeaseOwner != *owner) {
+		rec, ferr := s.finishTurnOnConn(ctx, conn, turnID, status, errorMessage, roundsUsed, expiredBefore, owner, nowStr, msgStatus)
+		out = rec
+		return ferr
+	}, db.WithMetricName("agent_finish_turn"))
+	return out, err
+}
+
+// finishTurnOnConn applies one terminal turn status on an open write connection.
+// SweepStaleTurns reuses it to interrupt all expired turns inside a single
+// transaction instead of opening one write transaction per candidate.
+func (s *Store) finishTurnOnConn(
+	ctx context.Context,
+	conn *sql.Conn,
+	turnID, status string,
+	errorMessage *string,
+	roundsUsed *int,
+	expiredBefore *string,
+	owner *string,
+	nowStr, msgStatus string,
+) (*TurnRecord, error) {
+	var out *TurnRecord
+	cur, err := scanTurnRow(conn.QueryRowContext(ctx, `SELECT `+turnColumnsSQL+` FROM agent_turns WHERE id = ?`, turnID))
+	if errors.Is(err, sql.ErrNoRows) {
+		return out, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if TerminalTurnStatuses[cur.Status] {
+		if expiredBefore == nil {
 			out = cur
-			return nil
 		}
-		if _, err := conn.ExecContext(
-			ctx,
-			`UPDATE agent_turns SET status = ?, error_message = ?, finished_at = ?, lease_owner = NULL, rounds_used = COALESCE(?, rounds_used) WHERE id = ?`,
-			status, errorMessage, nowStr, roundsUsed, turnID,
-		); err != nil {
-			return err
-		}
-		if cur.AssistantMessageID != "" {
-			var blocksJSON sql.NullString
-			if err := conn.QueryRowContext(ctx, `SELECT blocks_json FROM agent_messages WHERE id = ?`, cur.AssistantMessageID).Scan(&blocksJSON); err == nil {
-				var blocks []map[string]any
-				if json.Unmarshal([]byte(blocksJSON.String), &blocks) == nil && len(blocks) > 0 {
-					changed := false
-					for _, blk := range blocks {
-						if t, _ := blk["type"].(string); t == "search" {
-							st, _ := blk["status"].(string)
-							if st != "completed" && st != "failed" && st != "cancelled" && st != "interrupted" {
-								if status != "completed" {
-									blk["status"] = status
-								} else {
-									blk["status"] = "interrupted"
-								}
-								changed = true
+		return out, nil
+	}
+	if expiredBefore != nil && (cur.LeaseExpiresAt == nil || *cur.LeaseExpiresAt >= *expiredBefore) {
+		return out, nil
+	}
+	if owner != nil && (cur.LeaseOwner == nil || *cur.LeaseOwner != *owner) {
+		out = cur
+		return out, nil
+	}
+	if _, err := conn.ExecContext(
+		ctx,
+		`UPDATE agent_turns SET status = ?, error_message = ?, finished_at = ?, lease_owner = NULL, rounds_used = COALESCE(?, rounds_used) WHERE id = ?`,
+		status, errorMessage, nowStr, roundsUsed, turnID,
+	); err != nil {
+		return nil, err
+	}
+	if cur.AssistantMessageID != "" {
+		var blocksJSON sql.NullString
+		if err := conn.QueryRowContext(ctx, `SELECT blocks_json FROM agent_messages WHERE id = ?`, cur.AssistantMessageID).Scan(&blocksJSON); err == nil {
+			var blocks []map[string]any
+			if json.Unmarshal([]byte(blocksJSON.String), &blocks) == nil && len(blocks) > 0 {
+				changed := false
+				for _, blk := range blocks {
+					if t, _ := blk["type"].(string); t == "search" {
+						st, _ := blk["status"].(string)
+						if st != "completed" && st != "failed" && st != "cancelled" && st != "interrupted" {
+							if status != "completed" {
+								blk["status"] = status
+							} else {
+								blk["status"] = "interrupted"
 							}
-						}
-					}
-					if changed {
-						if rawB, merr := utils.MarshalNoEscapeHTML(blocks); merr == nil {
-							_, _ = conn.ExecContext(ctx, `UPDATE agent_messages SET blocks_json = ? WHERE id = ?`, string(rawB), cur.AssistantMessageID)
+							changed = true
 						}
 					}
 				}
-			}
-			if _, err := conn.ExecContext(
-				ctx,
-				`UPDATE agent_messages SET status = ?, updated_at = ? WHERE id = ?`,
-				msgStatus, nowStr, cur.AssistantMessageID,
-			); err != nil {
-				return err
+				if changed {
+					if rawB, merr := utils.MarshalNoEscapeHTML(blocks); merr == nil {
+						_, _ = conn.ExecContext(ctx, `UPDATE agent_messages SET blocks_json = ? WHERE id = ?`, string(rawB), cur.AssistantMessageID)
+					}
+				}
 			}
 		}
-		settled, err := scanTurnRow(conn.QueryRowContext(ctx, `SELECT `+turnColumnsSQL+` FROM agent_turns WHERE id = ?`, turnID))
-		if err != nil {
-			return err
+		if _, err := conn.ExecContext(
+			ctx,
+			`UPDATE agent_messages SET status = ?, updated_at = ? WHERE id = ?`,
+			msgStatus, nowStr, cur.AssistantMessageID,
+		); err != nil {
+			return nil, err
 		}
-		out = settled
-		return nil
-	}, db.WithMetricName("agent_finish_turn"))
-	return out, err
+	}
+	settled, err := scanTurnRow(conn.QueryRowContext(ctx, `SELECT `+turnColumnsSQL+` FROM agent_turns WHERE id = ?`, turnID))
+	if err != nil {
+		return nil, err
+	}
+	out = settled
+
+	return out, nil
 }
 
 // SweepStaleTurns interrupts active turns whose execution lease expired (read-first so idle checks stay lock-free).
@@ -766,13 +786,23 @@ func (s *Store) SweepStaleTurns(ctx context.Context) ([]*TurnRecord, error) {
 		return nil, err
 	}
 
+	if len(candidateIDs) == 0 {
+		return nil, nil
+	}
 	var interrupted []*TurnRecord
 	msg := "The turn was interrupted before it finished."
-	for _, id := range candidateIDs {
-		tr, err := s.FinishTurn(ctx, id, "interrupted", &msg, nil, &nowStr, nil)
-		if err == nil && tr != nil {
-			interrupted = append(interrupted, tr)
+	// One write transaction for the whole batch: the previous shape opened (and
+	// paid WAL commit for) up to 100 serial write transactions per sweep.
+	if err := s.db.WriteTx(ctx, func(conn *sql.Conn) error {
+		for _, id := range candidateIDs {
+			tr, ferr := s.finishTurnOnConn(ctx, conn, id, "interrupted", &msg, nil, &nowStr, nil, nowStr, messageStatusForTurn["interrupted"])
+			if ferr == nil && tr != nil {
+				interrupted = append(interrupted, tr)
+			}
 		}
+		return nil
+	}, db.WithMetricName("agent_sweep_stale_turns")); err != nil {
+		return nil, err
 	}
 	return interrupted, nil
 }

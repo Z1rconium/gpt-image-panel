@@ -1250,7 +1250,7 @@ func (s *Store) IsGalleryFilenameReferenced(ctx context.Context, filename string
 	if normalized == "" {
 		return false, nil
 	}
-	if _, ok := media.SafeImagePath(cfg.ImagesDir, normalized); !ok {
+	if _, ok := media.SafeImagePathForConfig(cfg, normalized); !ok {
 		return false, nil
 	}
 	var referenced bool
@@ -1276,7 +1276,7 @@ func (s *Store) IsGalleryFilenameReferenced(ctx context.Context, filename string
 // ResolveGalleryImagePath validates filename on disk and in gallery_entries.
 func (s *Store) ResolveGalleryImagePath(ctx context.Context, filename string) (string, bool, error) {
 	cfg := s.db.Config()
-	path, ok := media.SafeImagePath(cfg.ImagesDir, filename)
+	path, ok := media.SafeImagePathForConfig(cfg, filename)
 	if !ok || !isRegularFile(path) {
 		return "", false, nil
 	}
@@ -1291,7 +1291,7 @@ func (s *Store) ResolveGalleryImagePath(ctx context.Context, filename string) (s
 func (s *Store) EnqueueThumbnailJob(ctx context.Context, filename string, force bool) (bool, error) {
 	cfg := s.db.Config()
 	normalized := strings.TrimSpace(filename)
-	imgPath, ok := media.SafeImagePath(cfg.ImagesDir, normalized)
+	imgPath, ok := media.SafeImagePathForConfig(cfg, normalized)
 	if normalized == "" || !ok || !isRegularFile(imgPath) {
 		return false, nil
 	}
@@ -1350,8 +1350,8 @@ func (s *Store) ResolveGalleryThumbnailPathWithEnqueue(ctx context.Context, file
 	if !ok {
 		return "", false, false, nil
 	}
-	thumbPath, ok := media.SafeThumbnailPath(cfg.ThumbnailsDir, thumbFilename)
-	if ok && isRegularFile(thumbPath) {
+	thumbPath, ok, regular := media.SafeThumbnailPathForConfig(cfg, thumbFilename)
+	if ok && regular {
 		// Ensure gallery_entries.thumbnail_filename is populated (best-effort, matches Python ensure_thumbnail_for_image).
 		_ = s.db.BestEffortWriteTx(ctx, func(conn *sql.Conn) error {
 			_, err := conn.ExecContext(
@@ -1365,7 +1365,7 @@ func (s *Store) ResolveGalleryThumbnailPathWithEnqueue(ctx context.Context, file
 	}
 
 	// Thumbnail not on disk yet: enqueue thumbnail job if source image exists so dispatcher builds it.
-	if imgPath, ok := media.SafeImagePath(cfg.ImagesDir, filename); ok && isRegularFile(imgPath) {
+	if imgPath, ok := media.SafeImagePathForConfig(cfg, filename); ok && isRegularFile(imgPath) {
 		enqueued, err := s.EnqueueThumbnailJob(ctx, filename, true)
 		return "", false, enqueued && err == nil, nil
 	}

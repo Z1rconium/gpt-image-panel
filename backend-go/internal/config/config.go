@@ -16,6 +16,23 @@ import (
 
 var githubRepoPattern = regexp.MustCompile(`^[a-zA-Z0-9_.-]+/[a-zA-Z0-9_.-]+$`)
 
+// resolveConfiguredDir makes baseDir absolute and symlink-free. It returns ""
+// when the directory cannot be resolved, so callers fall back to resolving on
+// demand instead of rejecting the path.
+func resolveConfiguredDir(baseDir string) string {
+	if strings.TrimSpace(baseDir) == "" {
+		return ""
+	}
+	abs, err := filepath.Abs(baseDir)
+	if err != nil {
+		return ""
+	}
+	if resolved, rerr := filepath.EvalSymlinks(abs); rerr == nil {
+		abs = resolved
+	}
+	return abs
+}
+
 // Config holds an immutable snapshot of all backend and gateway runtime settings.
 type Config struct {
 	// Upstream & Provider
@@ -135,6 +152,12 @@ type Config struct {
 	ImagesDir                string
 	ThumbnailsDir            string
 	MasksDir                 string
+	// Symlink-free absolute media directories, resolved once per snapshot.
+	// /api/image, /api/thumb, and /api/download validate a filename on every
+	// request; re-resolving the directory chain per request is pure syscall tax.
+	ResolvedImagesDir     string
+	ResolvedThumbnailsDir string
+	ResolvedMasksDir      string
 	DataDir                  string
 	DatabaseFile             string
 	LogDir                   string
@@ -533,6 +556,9 @@ func LoadWithProcs(lookup func(string) (string, bool), procs int) (*Config, erro
 		ImagesDir:                imagesDir,
 		ThumbnailsDir:            thumbnailsDir,
 		MasksDir:                 masksDir,
+		ResolvedImagesDir:        resolveConfiguredDir(imagesDir),
+		ResolvedThumbnailsDir:    resolveConfiguredDir(thumbnailsDir),
+		ResolvedMasksDir:         resolveConfiguredDir(masksDir),
 		DataDir:                  dataDir,
 		DatabaseFile:             databaseFile,
 		LogDir:                   logDir,
