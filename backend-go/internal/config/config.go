@@ -158,11 +158,11 @@ type Config struct {
 	ResolvedImagesDir     string
 	ResolvedThumbnailsDir string
 	ResolvedMasksDir      string
-	DataDir                  string
-	DatabaseFile             string
-	LogDir                   string
-	LogLevel                 string
-	LogRetentionHours        int
+	DataDir               string
+	DatabaseFile          string
+	LogDir                string
+	LogLevel              string
+	LogRetentionHours     int
 
 	// SSE & Streaming
 	MaxSSESubscribersGlobal int

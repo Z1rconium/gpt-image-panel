@@ -58,10 +58,6 @@ func (c *chatToolCallState) appendArguments(delta string) {
 	c.args = append(c.args, delta...)
 }
 
-func (c *chatToolCallState) setArguments(args string) {
-	c.args = append(c.args[:0], args...)
-}
-
 // argumentsJSON returns the accumulated tool-call arguments. The conversion
 // copies once so later appends can never alias a handed-out string.
 func (c *chatToolCallState) argumentsJSON() string {
@@ -192,11 +188,11 @@ func (p *ChatStreamParser) Finish() []AgentStreamEvent {
 }
 
 type respToolCallState struct {
-	callID    string
-	name      string
-	started   bool
-	done      bool
-	args      []byte
+	callID  string
+	name    string
+	started bool
+	done    bool
+	args    []byte
 }
 
 func (c *respToolCallState) appendArguments(delta string) {
