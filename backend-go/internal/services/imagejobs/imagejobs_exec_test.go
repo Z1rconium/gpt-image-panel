@@ -164,6 +164,8 @@ func TestDispatcherEndToEndSyncStreamAsyncAndWebhook(t *testing.T) {
 	if err != nil {
 		t.Fatalf("seed presets: %v", err)
 	}
+	// Out-of-band SQL write: drop the settings cache so later loads see the seeded presets.
+	svc.settings.InvalidateCachedSettings()
 
 	dispCtx, cancelDisp := context.WithCancel(ctx)
 	dispDone := make(chan struct{})

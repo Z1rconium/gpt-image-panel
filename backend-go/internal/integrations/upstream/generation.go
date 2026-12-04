@@ -96,7 +96,6 @@ func (s *Service) UpstreamTaskMemoryWeight(responseFormat *string) int64 {
 
 func (s *Service) prepareUpstreamRequest(ctx context.Context, apiURL, apiKey, apiPath, socks5Proxy string, jsonCT bool) (targetURL string, client *http.Client, headers http.Header, err error) {
 	upstreamURL := apipaths.BuildUpstreamURL(apiURL, apiPath)
-	CheckSOCKS5LocalResolution(ctx, upstreamURL, socks5Proxy)
 	target, err := s.pool.PrepareUpstreamURL(ctx, upstreamURL, false)
 	if err != nil {
 		return "", nil, nil, err

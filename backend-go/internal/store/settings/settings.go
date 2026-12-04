@@ -7,12 +7,14 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/config"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/secrets"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/validators"
 	settingsschema "github.com/Z1rconium/gpt-image-panel/backend-go/internal/schemas/settings"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/db"
+	"golang.org/x/sync/singleflight"
 )
 
 const (
@@ -24,6 +26,20 @@ const (
 type Store struct {
 	db       *db.DB
 	cfgStore *config.Store
+
+	// LoadSettings results are cached in-process and invalidated by every
+	// successful settings write and config swap; concurrent loads share one
+	// DB roundtrip via singleflight.
+	cacheMu sync.Mutex
+	cached  *cachedSettingsPayload
+	loadSF  singleflight.Group
+}
+
+// cachedSettingsPayload pins the payload to the config snapshot it was
+// normalized under, so config reloads invalidate the cache by identity.
+type cachedSettingsPayload struct {
+	cfg     *config.Config
+	payload *SettingsPayload
 }
 
 // NewStore creates a settings Store.

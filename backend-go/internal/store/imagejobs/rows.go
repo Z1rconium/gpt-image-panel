@@ -487,7 +487,10 @@ func scanJobRecord(scanner interface{ Scan(...any) error }) (*JobRecord, error) 
 	return &j, nil
 }
 
-func (u *UnitRecord) sqlValues() []any {
+// sqlValues returns the INSERT column values for one unit. The two shared
+// JSON columns (request_json, edit_sources_json) are pre-encoded by the
+// caller, so batch inserts of identical units encode them only once.
+func (u *UnitRecord) sqlValues(requestJSON, editSourcesJSON string) []any {
 	cp := 0
 	if u.Checkpointed {
 		cp = 1
@@ -499,7 +502,7 @@ func (u *UnitRecord) sqlValues() []any {
 		marshalOptionalJSON(u.Result), marshalOptionalJSON(u.StageTimings),
 		marshalOptionalJSON(u.Usage), marshalOptionalJSON(u.Cost), nullStrPtrVal(u.Duration),
 		u.CreatedAt, nullStrPtrVal(u.StartedAt), nullStrPtrVal(u.CompletedAt), u.UpdatedAt,
-		marshalJSONDefault(u.Request, "{}"), marshalJSONDefault(u.EditSources, "[]"),
+		requestJSON, editSourcesJSON,
 		nullStrPtrVal(u.APIPresetID), nullStrPtrVal(u.APIPresetName), nullStrPtrVal(u.APIPath),
 		nullStrPtrVal(u.ClaimToken), u.Attempts, marshalOptionalJSON(u.Remote), cp,
 		u.RecoveryCount, marshalOptionalJSON(u.Diagnostics),

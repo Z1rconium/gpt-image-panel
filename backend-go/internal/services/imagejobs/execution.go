@@ -127,10 +127,11 @@ func RebuildRequest(operation string, payload map[string]any) (*generation.Gener
 }
 
 // GetPresetForUnit resolves the live preset record for unit by id, name, or active fallback.
-func (s *Service) GetPresetForUnit(ctx context.Context, unit *ijstore.UnitRecord) (*settings.PresetRecord, error) {
+// It also returns the loaded settings payload so callers can reuse it without a second load.
+func (s *Service) GetPresetForUnit(ctx context.Context, unit *ijstore.UnitRecord) (*settings.PresetRecord, *settings.SettingsPayload, error) {
 	st, err := s.settings.LoadSettings(ctx)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	var presetID, presetName string
 	if unit.APIPresetID != nil {
@@ -143,7 +144,7 @@ func (s *Service) GetPresetForUnit(ctx context.Context, unit *ijstore.UnitRecord
 		for i := range st.Presets {
 			if st.Presets[i].ID == presetID {
 				p := st.Presets[i]
-				return &p, nil
+				return &p, st, nil
 			}
 		}
 	}
@@ -151,21 +152,21 @@ func (s *Service) GetPresetForUnit(ctx context.Context, unit *ijstore.UnitRecord
 		for i := range st.Presets {
 			if st.Presets[i].Name == presetName {
 				p := st.Presets[i]
-				return &p, nil
+				return &p, st, nil
 			}
 		}
 	}
 	for i := range st.Presets {
 		if st.Presets[i].ID == st.ActivePresetID {
 			p := st.Presets[i]
-			return &p, nil
+			return &p, st, nil
 		}
 	}
 	if len(st.Presets) > 0 {
 		p := st.Presets[0]
-		return &p, nil
+		return &p, st, nil
 	}
-	return nil, nil
+	return nil, st, nil
 }
 
 type unitExecution struct {
@@ -358,7 +359,7 @@ func (e *unitExecution) prepare(ctx context.Context) error {
 		e.apiPresetName = *parent.APIPresetName
 	}
 
-	preset, err := e.svc.GetPresetForUnit(ctx, e.unit)
+	preset, st, err := e.svc.GetPresetForUnit(ctx, e.unit)
 	if err != nil {
 		return err
 	}
@@ -376,10 +377,6 @@ func (e *unitExecution) prepare(ctx context.Context) error {
 	}
 	e.preset = &copied
 
-	st, err := e.svc.settings.LoadSettings(ctx)
-	if err != nil {
-		return err
-	}
 	resolved, err := settings.ResolveExecutablePreset(e.svc.cfgStore.Load(), copied, st.UpstreamSocks5Proxy, settings.PresetResolveOptions{
 		APIKeyLabel:    "API key",
 		APIURLRequired: true,
@@ -665,6 +662,18 @@ func (e *unitExecution) start(ctx context.Context) error {
 	return nil
 }
 
+// buildPreviewDataURL constructs a data: URL for one streamed partial frame in
+// a single pre-sized buffer (prefix + base64 payload appended in place),
+// instead of base64-encoding and then re-copying the result through Sprintf.
+func buildPreviewDataURL(mimeType string, imgBytes []byte) string {
+	buf := make([]byte, 0, len("data:")+len(mimeType)+len(";base64,")+base64.StdEncoding.EncodedLen(len(imgBytes)))
+	buf = append(buf, "data:"...)
+	buf = append(buf, mimeType...)
+	buf = append(buf, ";base64,"...)
+	buf = base64.StdEncoding.AppendEncode(buf, imgBytes)
+	return string(buf)
+}
+
 func (e *unitExecution) runUpstream(callCtx context.Context) ([]upstream.RawImageArtifact, error) {
 	var previewFn upstream.PreviewFunc
 	if e.genReq.Stream {
@@ -673,7 +682,6 @@ func (e *unitExecution) runUpstream(callCtx context.Context) ([]upstream.RawImag
 		unitIndex := e.unit.UnitIndex
 		previewFn = func(partialIdx int, mimeType string, imgBytes []byte, callIdx int) {
 			previewSeq++
-			dataURL := fmt.Sprintf("data:%s;base64,%s", mimeType, base64.StdEncoding.EncodeToString(imgBytes))
 			e.svc.PublishPreview(PreviewFrame{
 				JobID:             e.parentJobID,
 				UnitIndex:         unitIndex,
@@ -681,7 +689,7 @@ func (e *unitExecution) runUpstream(callCtx context.Context) ([]upstream.RawImag
 				PartialImageIndex: partialIdx,
 				Sequence:          previewSeq,
 				MimeType:          mimeType,
-				DataURL:           dataURL,
+				DataURL:           buildPreviewDataURL(mimeType, imgBytes),
 			})
 		}
 	}

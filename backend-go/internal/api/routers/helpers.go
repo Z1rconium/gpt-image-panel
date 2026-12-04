@@ -13,7 +13,6 @@ import (
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/api/middleware"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/config"
 	coreerrors "github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/errors"
-	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/security"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/services/gallery_archive"
 )
 
@@ -27,8 +26,8 @@ func writeRouteError(
 	extraHeaders http.Header,
 ) {
 	cfg := cfgStore.Load()
-	nets := security.ParseTrustedProxyNetworks(cfg.TrustedProxyIPs)
-	hsts := middleware.RequestIsHTTPS(r, cfg, nets)
+	d := middleware.RequestConfigFor(cfg)
+	hsts := middleware.RequestIsHTTPS(r, d)
 	middleware.WriteError(
 		w,
 		middleware.CorrelationIDFromContext(r.Context()),
@@ -37,7 +36,7 @@ func writeRouteError(
 		detail,
 		extraHeaders,
 		hsts,
-		cfg.ActiveSecretValues()...,
+		d.Secrets...,
 	)
 }
 

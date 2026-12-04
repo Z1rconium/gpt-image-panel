@@ -684,7 +684,6 @@ func (s *Service) RunAsyncProvider(
 		if err != nil {
 			return nil, "", err
 		}
-		CheckSOCKS5LocalResolution(ctx, targetSubURL, socks5Proxy)
 
 		if hooks.Progress != nil {
 			hooks.Progress("submitting_provider_task", "Submitting task to provider")
@@ -901,14 +900,19 @@ func (s *Service) pollUntilDone(
 	lastStatus := ""
 	diag := hooks.Diagnostics
 
+	// The status URL is immutable for this task's lifetime: validate it once
+	// before polling instead of resolving DNS on every tick. The transport's
+	// dial layer still blocks private/internal IPs on every connection, so
+	// DNS-rebinding protection is unchanged.
+	targetStatusURL, err := s.validatedProviderURL(ctx, task.statusURL, secretVals...)
+	if err != nil {
+		return nil, err
+	}
+
 	for {
 		remaining := time.Until(task.deadline)
 		if remaining <= 0 {
 			return nil, &pollTimeoutError{}
-		}
-		targetStatusURL, err := s.validatedProviderURL(ctx, task.statusURL, secretVals...)
-		if err != nil {
-			return nil, err
 		}
 		pollCtx, pcancel := context.WithTimeout(ctx, remaining)
 		pollRes, pollStatus, perr := s.pollJSON(pollCtx, client, pollMethod, targetStatusURL, headers, secretVals...)

@@ -25,6 +25,10 @@ const (
 	MaxGenerateJobs                   = 100
 	GenerateJobPersistIntervalSecs    = 0.75
 	previewCacheEntryFallbackMaxBytes = 4 * 1024 * 1024
+	// previewCacheMaxTotalBytes bounds the total resident bytes of cached
+	// preview data URLs (LRU eviction beyond it), so the entry-count ×
+	// entry-size worst case cannot balloon the process.
+	previewCacheMaxTotalBytes = 64 * 1024 * 1024
 )
 
 // PreviewFrame holds one cached or live streamed partial image preview.
@@ -76,11 +80,12 @@ type Service struct {
 
 	kickCh chan struct{}
 
-	mu            sync.Mutex
-	jobs          map[string]generation.GenerateJobStatus
-	lastPersistAt map[string]time.Time
-	previews      map[string]map[previewSlotKey]PreviewFrame
-	previewOrder  []previewSlotKeyWithJob
+	mu              sync.Mutex
+	jobs            map[string]generation.GenerateJobStatus
+	lastPersistAt   map[string]time.Time
+	previews        map[string]map[previewSlotKey]PreviewFrame
+	previewOrder    []previewSlotKeyWithJob
+	previewBytesSum int
 
 	sseMu        sync.Mutex
 	jobFeed      *ssefeed.KeyedFeed
@@ -185,8 +190,12 @@ func (s *Service) ClearUnitPreviews(jobID string, unitIndex int) {
 	s.mu.Lock()
 	slots := s.previews[jobID]
 	if len(slots) > 0 {
-		for k := range slots {
+		for k, f := range slots {
 			if k.unitIndex == unitIndex {
+				s.previewBytesSum -= f.BytesLen
+				if s.previewBytesSum < 0 {
+					s.previewBytesSum = 0
+				}
 				delete(slots, k)
 			}
 		}
@@ -198,6 +207,14 @@ func (s *Service) ClearUnitPreviews(jobID string, unitIndex int) {
 }
 
 func (s *Service) clearJobPreviewsLocked(jobID string) {
+	if slots := s.previews[jobID]; slots != nil {
+		for _, f := range slots {
+			s.previewBytesSum -= f.BytesLen
+		}
+		if s.previewBytesSum < 0 {
+			s.previewBytesSum = 0
+		}
+	}
 	delete(s.previews, jobID)
 }
 
@@ -222,25 +239,49 @@ func (s *Service) PublishPreview(frame PreviewFrame) {
 			s.previews[frame.JobID] = slots
 		}
 		key := previewSlotKey{unitIndex: frame.UnitIndex, callIndex: frame.CallIndex}
-		if _, exists := slots[key]; !exists && maxEntries > 0 {
+		if old, exists := slots[key]; exists {
+			s.previewBytesSum -= old.BytesLen
+		} else if maxEntries > 0 {
 			for len(s.previewOrder) >= maxEntries {
 				oldest := s.previewOrder[0]
 				s.previewOrder = s.previewOrder[1:]
-				if js := s.previews[oldest.jobID]; js != nil {
-					delete(js, previewSlotKey{unitIndex: oldest.unitIndex, callIndex: oldest.callIndex})
-					if len(js) == 0 {
-						delete(s.previews, oldest.jobID)
-					}
-				}
+				s.evictPreviewSlotLocked(oldest)
 			}
 			s.previewOrder = append(s.previewOrder, previewSlotKeyWithJob{
 				jobID: frame.JobID, unitIndex: frame.UnitIndex, callIndex: frame.CallIndex,
 			})
 		}
 		slots[key] = frame
+		s.previewBytesSum += frame.BytesLen
+		// Total-bytes LRU bound; never below one entry so the new frame survives.
+		maxTotalBytes := max(previewCacheMaxTotalBytes, maxEntryBytes)
+		for s.previewBytesSum > maxTotalBytes && len(s.previewOrder) > 0 {
+			oldest := s.previewOrder[0]
+			s.previewOrder = s.previewOrder[1:]
+			s.evictPreviewSlotLocked(oldest)
+		}
 		s.mu.Unlock()
 	}
 	s.notifyPreviewSubscribers(frame)
+}
+
+// evictPreviewSlotLocked removes the slot addressed by an order entry and
+// keeps the byte budget in sync; missing slots (already cleared per-unit or
+// per-job) are a no-op.
+func (s *Service) evictPreviewSlotLocked(entry previewSlotKeyWithJob) {
+	if js := s.previews[entry.jobID]; js != nil {
+		key := previewSlotKey{unitIndex: entry.unitIndex, callIndex: entry.callIndex}
+		if f, ok := js[key]; ok {
+			s.previewBytesSum -= f.BytesLen
+			if s.previewBytesSum < 0 {
+				s.previewBytesSum = 0
+			}
+			delete(js, key)
+			if len(js) == 0 {
+				delete(s.previews, entry.jobID)
+			}
+		}
+	}
 }
 
 func (s *Service) notifyPreviewSubscribers(frame PreviewFrame) {

@@ -156,7 +156,7 @@ func (s *Store) GetSettingValue(ctx context.Context, key string) (string, bool, 
 
 // SetSettingValue writes or updates one raw key/value pair in settings_kv.
 func (s *Store) SetSettingValue(ctx context.Context, key, value string) error {
-	return s.db.WriteTx(ctx, func(conn *sql.Conn) error {
+	err := s.db.WriteTx(ctx, func(conn *sql.Conn) error {
 		_, err := conn.ExecContext(
 			ctx,
 			`INSERT INTO settings_kv (key, value) VALUES (?, ?)
@@ -165,6 +165,10 @@ func (s *Store) SetSettingValue(ctx context.Context, key, value string) error {
 		)
 		return err
 	}, db.WithMetricName("write_setting_kv"))
+	if err == nil {
+		s.InvalidateCachedSettings()
+	}
+	return err
 }
 
 func normalizeStoredSecret(reg *secrets.Registry, rawVal, fieldName string, normalizer func(string) (string, error)) string {
@@ -326,7 +330,84 @@ func normalizePresetRecord(cfg *config.Config, raw PresetRecord) PresetRecord {
 }
 
 // LoadSettings reads settings_kv and api_presets (falling back to Config defaults if api_presets is empty).
+// Results are cached in-process: concurrent callers share a single DB load via singleflight, and every
+// successful settings write or config swap invalidates the cache. The returned payload is a private deep
+// copy, so callers may freely mutate it without corrupting the shared cache.
 func (s *Store) LoadSettings(ctx context.Context) (*SettingsPayload, error) {
+	if payload := s.cachedSettingsForCfg(); payload != nil {
+		return payload.Clone(), nil
+	}
+	v, err, _ := s.loadSF.Do("load-settings", func() (any, error) {
+		if payload := s.cachedSettingsForCfg(); payload != nil {
+			return payload, nil
+		}
+		payload, err := s.loadSettingsFromDB(ctx)
+		if err != nil {
+			return nil, err
+		}
+		s.cacheMu.Lock()
+		s.cached = &cachedSettingsPayload{cfg: s.cfgStore.Load(), payload: payload}
+		s.cacheMu.Unlock()
+		return payload, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	return v.(*SettingsPayload).Clone(), nil
+}
+
+func (s *Store) cachedSettingsForCfg() *SettingsPayload {
+	s.cacheMu.Lock()
+	c := s.cached
+	s.cacheMu.Unlock()
+	if c == nil || c.cfg != s.cfgStore.Load() {
+		return nil
+	}
+	return c.payload
+}
+
+// InvalidateCachedSettings drops the cached LoadSettings payload.
+// Settings Store writes call it automatically; callers that mutate api_presets
+// or settings_kv out-of-band (e.g. raw SQL) must invoke it to keep subsequent
+// LoadSettings calls coherent.
+func (s *Store) InvalidateCachedSettings() {
+	s.cacheMu.Lock()
+	s.cached = nil
+	s.cacheMu.Unlock()
+}
+
+// Clone returns a private deep copy of the payload (ProviderConfig maps are
+// shallow-copied; all other fields are value or string copies).
+func (p *SettingsPayload) Clone() *SettingsPayload {
+	if p == nil {
+		return nil
+	}
+	out := &SettingsPayload{
+		ActivePresetID:      p.ActivePresetID,
+		UpstreamSocks5Proxy: p.UpstreamSocks5Proxy,
+		WebhookURL:          p.WebhookURL,
+		PromptOptimizer:     p.PromptOptimizer,
+		AIAssistant:         p.AIAssistant,
+		R2Backup:            p.R2Backup,
+		NodeImage:           p.NodeImage,
+	}
+	if p.Presets != nil {
+		out.Presets = make([]PresetRecord, len(p.Presets))
+		for i := range p.Presets {
+			out.Presets[i] = p.Presets[i]
+			if pc := p.Presets[i].ProviderConfig; pc != nil {
+				clone := make(map[string]any, len(pc))
+				for k, v := range pc {
+					clone[k] = v
+				}
+				out.Presets[i].ProviderConfig = clone
+			}
+		}
+	}
+	return out
+}
+
+func (s *Store) loadSettingsFromDB(ctx context.Context) (*SettingsPayload, error) {
 	cfg := s.cfgStore.Load()
 	reg, _ := secrets.NewRegistry(cfg, nil)
 

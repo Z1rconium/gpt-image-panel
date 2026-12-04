@@ -143,8 +143,9 @@ func AccessControl(cfgStore *config.Store, logger *slog.Logger, opts ...AccessCo
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			started := time.Now()
 			cfg := cfgStore.Load()
-			networks := security.ParseTrustedProxyNetworks(cfg.TrustedProxyIPs)
-			secrets := cfg.ActiveSecretValues()
+			d := RequestConfigFor(cfg)
+			networks := d.Networks
+			secrets := d.Secrets
 
 			corrID := CorrelationIDFromContext(r.Context())
 			if corrID == "" {
@@ -160,9 +161,9 @@ func AccessControl(cfgStore *config.Store, logger *slog.Logger, opts ...AccessCo
 				networks,
 			)
 			trustedProxy := security.IsTrustedProxy(peerIP, cfg.TrustProxyHeaders, networks)
-			hsts := RequestIsHTTPS(r, cfg, networks)
+			hsts := RequestIsHTTPS(r, d)
 
-			if ok, detail := RequestHostAllowed(r, cfg, networks); !ok {
+			if ok, detail := RequestHostAllowed(r, d); !ok {
 				if logger != nil {
 					logger.Warn("Rejected request: host check failed",
 						slog.String("path", r.URL.Path),
@@ -185,7 +186,7 @@ func AccessControl(cfgStore *config.Store, logger *slog.Logger, opts ...AccessCo
 				return
 			}
 
-			if !CSRFOriginAllowed(r, cfg, networks) {
+			if !CSRFOriginAllowed(r, d) {
 				if logger != nil {
 					logger.Warn("Rejected request: csrf check failed",
 						slog.String("path", r.URL.Path),

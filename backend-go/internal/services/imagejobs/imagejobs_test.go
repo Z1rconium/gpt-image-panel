@@ -3,7 +3,9 @@ package imagejobs
 import (
 	"context"
 	"database/sql"
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -392,6 +394,8 @@ func TestSessionAndExecutionRecoveryAndFencing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("insert async preset: %v", err)
 	}
+	// Out-of-band SQL write: drop the settings cache so later loads see the seeded preset.
+	svc.settings.InvalidateCachedSettings()
 
 	// 1. results_ready checkpoint replay completes without touching upstream
 	jobReady := &ijstore.JobRecord{JobID: "j-ready", Status: "queued", Operation: &op, N: &nVal, APIPresetID: &pID, CreatedAt: now, UpdatedAt: now}
@@ -469,5 +473,76 @@ func TestSessionAndExecutionRecoveryAndFencing(t *testing.T) {
 	err = ex.writeRemoteCheckpoint(ctx, map[string]any{"phase": "submitted"})
 	if err != ErrUnitLeaseLost || !ex.session.IsLeaseLost() {
 		t.Fatalf("expected ErrUnitLeaseLost on stale token, got err=%v lost=%v", err, ex.session.IsLeaseLost())
+	}
+}
+
+func TestBuildPreviewDataURLMatchesLegacyFormat(t *testing.T) {
+	t.Parallel()
+	payload := []byte("streaming partial frame bytes")
+	got := buildPreviewDataURL("image/jpeg", payload)
+	want := fmt.Sprintf("data:%s;base64,%s", "image/jpeg", base64.StdEncoding.EncodeToString(payload))
+	if got != want {
+		t.Fatalf("data URL mismatch:\n got=%q\nwant=%q", got, want)
+	}
+	if got != "data:image/jpeg;base64,"+base64.StdEncoding.EncodeToString(payload) {
+		t.Fatal("unexpected base64 encoding")
+	}
+}
+
+func TestPreviewCacheByteBudgetEviction(t *testing.T) {
+	t.Parallel()
+	svc, _, _, _ := newTestImageJobsService(t, nil)
+
+	// Two 4-byte data URLs per frame: publish enough distinct slots to exceed
+	// a byte budget far below the entry cap.
+	frameBytes := 1_000_000
+	for i := 0; i < 80; i++ {
+		svc.PublishPreview(PreviewFrame{
+			JobID:     "job-budget",
+			UnitIndex: i,
+			CallIndex: 0,
+			Sequence:  i + 1,
+			MimeType:  "image/png",
+			DataURL:   strings.Repeat("x", frameBytes),
+		})
+	}
+	svc.mu.Lock()
+	cachedBytes := svc.previewBytesSum
+	slots := len(svc.previews["job-budget"])
+	orderLen := len(svc.previewOrder)
+	svc.mu.Unlock()
+
+	if cachedBytes > previewCacheMaxTotalBytes {
+		t.Fatalf("cache bytes %d exceeds budget %d", cachedBytes, previewCacheMaxTotalBytes)
+	}
+	// Eviction drops the oldest slots: roughly budget/frameBytes entries remain.
+	if slots != orderLen {
+		t.Fatalf("order entries %d diverged from cached slots %d", orderLen, slots)
+	}
+
+	// Replacing an existing (retained) key must not double-count bytes: use the
+	// newest slot, which byte-budget eviction cannot have dropped yet.
+	svc.PublishPreview(PreviewFrame{
+		JobID:     "job-budget",
+		UnitIndex: 79,
+		CallIndex: 0,
+		Sequence:  999,
+		MimeType:  "image/png",
+		DataURL:   strings.Repeat("y", 100),
+	})
+	svc.mu.Lock()
+	afterReplace := svc.previewBytesSum
+	svc.mu.Unlock()
+	if afterReplace != cachedBytes-1_000_000+100 {
+		t.Fatalf("replacement misaccounted bytes: %d (want %d)", afterReplace, cachedBytes-1_000_000+100)
+	}
+
+	// Clearing a job must zero its contribution.
+	svc.dropJobMemory("job-budget")
+	svc.mu.Lock()
+	afterClear := svc.previewBytesSum
+	svc.mu.Unlock()
+	if afterClear != 0 {
+		t.Fatalf("expected zero cached preview bytes after dropJobMemory, got %d", afterClear)
 	}
 }

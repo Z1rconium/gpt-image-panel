@@ -227,22 +227,27 @@ func (c *Connection) HeartbeatWithIdle(ctx context.Context, idle bool) string {
 	now := c.limiter.nowFn()
 	if now.Sub(lastRefresh) >= c.limiter.refreshInterval() {
 		exp := now.Add(time.Duration(c.limiter.leaseSeconds()) * time.Second)
-		ok, err := c.limiter.coord.RefreshSSESlot(ctx, lease.ConnectionID, exp, now)
+		res, err := c.limiter.coord.RefreshSSESlot(ctx, lease.ConnectionID, exp, now)
 		if c.limiter.metrics != nil {
-			if err != nil {
+			switch {
+			case err != nil:
 				c.limiter.metrics.Increment("sse.refresh.sqlite_errors", 1)
-			} else if ok {
+			case res == coordination.SSESlotRefreshed:
 				c.limiter.metrics.Increment("sse.refreshed", 1)
-			} else {
+			case res == coordination.SSESlotMissing:
 				c.limiter.metrics.Increment("sse.refresh_missed", 1)
 			}
 		}
-		if err != nil || !ok {
+		if err != nil || res == coordination.SSESlotMissing {
 			return "stop"
 		}
-		c.mu.Lock()
-		c.lastRefresh = now
-		c.mu.Unlock()
+		// SSESlotRefreshBusy: the global write lock was held; leave lastRefresh
+		// untouched so the next heartbeat retries within the lease window.
+		if res == coordination.SSESlotRefreshed {
+			c.mu.Lock()
+			c.lastRefresh = now
+			c.mu.Unlock()
+		}
 	}
 
 	if !idle {

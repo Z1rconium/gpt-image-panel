@@ -10,16 +10,21 @@ import (
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/db"
 )
 
-func cleanupExpiredSSESlotsOnConn(ctx context.Context, conn *sql.Conn, nowStr string) (int64, error) {
-	res, err := conn.ExecContext(ctx, `DELETE FROM sse_slots WHERE lease_expires_at <= ?`, nowStr)
-	if err != nil {
-		return 0, err
-	}
-	n, _ := res.RowsAffected()
-	return n, nil
-}
+// SSESlotRefreshResult reports the outcome of a best-effort SSE slot refresh.
+type SSESlotRefreshResult int
+
+const (
+	// SSESlotRefreshed means the lease was extended.
+	SSESlotRefreshed SSESlotRefreshResult = iota
+	// SSESlotMissing means the slot row is gone or already expired: the connection should stop.
+	SSESlotMissing
+	// SSESlotRefreshBusy means the global write lock was held: retry on the next heartbeat.
+	SSESlotRefreshBusy
+)
 
 // AcquireSSESlot enforces global and per-IP SSE slot quotas in SQLite.
+// Expired rows are reaped by RefreshRuntimeCoordinationMetrics; quota counts
+// filter on lease_expires_at so stale rows never block new connections.
 func (s *Store) AcquireSSESlot(
 	ctx context.Context,
 	clientIP, connectionID string,
@@ -45,11 +50,8 @@ func (s *Store) AcquireSSESlot(
 	var acquired bool
 	var reason string
 	err := s.db.WriteTx(ctx, func(conn *sql.Conn) error {
-		if _, err := cleanupExpiredSSESlotsOnConn(ctx, conn, nowStr); err != nil {
-			return err
-		}
 		var globalCount int
-		if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM sse_slots`).Scan(&globalCount); err != nil {
+		if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM sse_slots WHERE lease_expires_at > ?`, nowStr).Scan(&globalCount); err != nil {
 			return err
 		}
 		if globalCount >= globalLimit {
@@ -59,7 +61,7 @@ func (s *Store) AcquireSSESlot(
 		}
 
 		var perIPCount int
-		if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM sse_slots WHERE client_ip = ?`, normIP).Scan(&perIPCount); err != nil {
+		if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM sse_slots WHERE client_ip = ? AND lease_expires_at > ?`, normIP, nowStr).Scan(&perIPCount); err != nil {
 			return err
 		}
 		if perIPCount >= ipLimit {
@@ -68,9 +70,17 @@ func (s *Store) AcquireSSESlot(
 			return nil
 		}
 
+		// connection_id is the primary key: an expired remnant of the same
+		// connection may still exist until the periodic reaper runs, so
+		// upsert over it instead of failing on the conflict.
 		if _, err := conn.ExecContext(
 			ctx,
-			`INSERT INTO sse_slots (connection_id, client_ip, acquired_at, lease_expires_at) VALUES (?, ?, ?, ?)`,
+			`INSERT INTO sse_slots (connection_id, client_ip, acquired_at, lease_expires_at)
+			 VALUES (?, ?, ?, ?)
+			 ON CONFLICT(connection_id) DO UPDATE SET
+			   client_ip = excluded.client_ip,
+			   acquired_at = excluded.acquired_at,
+			   lease_expires_at = excluded.lease_expires_at`,
 			normConn, normIP, nowStr, expStr,
 		); err != nil {
 			return err
@@ -83,31 +93,34 @@ func (s *Store) AcquireSSESlot(
 }
 
 // RefreshSSESlot extends the lease on an active SSE connection row.
-func (s *Store) RefreshSSESlot(ctx context.Context, connectionID string, leaseExpiresAt, now time.Time) (bool, error) {
+// It is best-effort: when the global write lock is busy the refresh is
+// deferred (SSESlotRefreshBusy) and the caller retries on its next heartbeat.
+func (s *Store) RefreshSSESlot(ctx context.Context, connectionID string, leaseExpiresAt, now time.Time) (SSESlotRefreshResult, error) {
 	normConn := strings.TrimSpace(connectionID)
 	if normConn == "" {
-		return false, nil
+		return SSESlotMissing, nil
 	}
 	nowStr := utils.UTCNow(now)
 	expStr := utils.UTCNow(leaseExpiresAt)
-	var refreshed bool
-	err := s.db.WriteTx(ctx, func(conn *sql.Conn) error {
-		if _, err := cleanupExpiredSSESlotsOnConn(ctx, conn, nowStr); err != nil {
-			return err
-		}
+	result := SSESlotRefreshBusy
+	err := s.db.BestEffortWriteTx(ctx, func(conn *sql.Conn) error {
 		res, err := conn.ExecContext(
 			ctx,
-			`UPDATE sse_slots SET lease_expires_at = ? WHERE connection_id = ?`,
-			expStr, normConn,
+			`UPDATE sse_slots SET lease_expires_at = ? WHERE connection_id = ? AND lease_expires_at > ?`,
+			expStr, normConn, nowStr,
 		)
 		if err != nil {
 			return err
 		}
 		n, _ := res.RowsAffected()
-		refreshed = n > 0
+		if n > 0 {
+			result = SSESlotRefreshed
+		} else {
+			result = SSESlotMissing
+		}
 		return nil
-	}, db.WithMetricName("refresh_sse_slot"))
-	return refreshed, err
+	})
+	return result, err
 }
 
 // ReleaseSSESlot deletes the SSE connection lease row.
@@ -116,12 +129,8 @@ func (s *Store) ReleaseSSESlot(ctx context.Context, connectionID string, now tim
 	if normConn == "" {
 		return false, nil
 	}
-	nowStr := utils.UTCNow(now)
 	var released bool
 	err := s.db.WriteTx(ctx, func(conn *sql.Conn) error {
-		if _, err := cleanupExpiredSSESlotsOnConn(ctx, conn, nowStr); err != nil {
-			return err
-		}
 		res, err := conn.ExecContext(ctx, `DELETE FROM sse_slots WHERE connection_id = ?`, normConn)
 		if err != nil {
 			return err
@@ -137,14 +146,11 @@ func (s *Store) ReleaseSSESlot(ctx context.Context, connectionID string, now tim
 func (s *Store) CountActiveSSESlots(ctx context.Context, clientIP string, now time.Time) (int, error) {
 	nowStr := utils.UTCNow(now)
 	var count int
-	err := s.db.WriteTx(ctx, func(conn *sql.Conn) error {
-		if _, err := cleanupExpiredSSESlotsOnConn(ctx, conn, nowStr); err != nil {
-			return err
-		}
+	err := s.db.Read(ctx, func(conn *sql.Conn) error {
 		if clientIP == "" {
 			return conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM sse_slots WHERE lease_expires_at > ?`, nowStr).Scan(&count)
 		}
 		return conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM sse_slots WHERE client_ip = ? AND lease_expires_at > ?`, clientIP, nowStr).Scan(&count)
-	}, db.WithMetricName("count_active_sse_slots"))
+	})
 	return count, err
 }

@@ -88,7 +88,7 @@ func (s *Store) ReplaceSettings(ctx context.Context, payload *SettingsPayload, n
 		activeID = presets[0].ID
 	}
 
-	return s.db.WriteTx(ctx, func(conn *sql.Conn) error {
+	err := s.db.WriteTx(ctx, func(conn *sql.Conn) error {
 		if _, err := conn.ExecContext(ctx, `DELETE FROM api_presets`); err != nil {
 			return err
 		}
@@ -141,6 +141,10 @@ func (s *Store) ReplaceSettings(ctx context.Context, payload *SettingsPayload, n
 		}
 		return nil
 	}, db.WithMetricName("replace_settings"))
+	if err == nil {
+		s.InvalidateCachedSettings()
+	}
+	return err
 }
 
 // SaveAIAssistantSettings normalizes and persists ai_assistant_settings into settings_kv.

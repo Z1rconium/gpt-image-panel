@@ -56,19 +56,89 @@ type LoadedPreview struct {
 	Bytes   int
 }
 
+// weightSemaphore is an event-driven weighted semaphore: waiters block on a
+// notification channel that every release closes, so waiting costs no extra
+// goroutines or tickers and context cancellation takes effect immediately.
+// Capacity is re-evaluated on every wakeup, so runtime config changes apply
+// without a dedicated broadcaster.
+type weightSemaphore struct {
+	mu     sync.Mutex
+	used   int64
+	notify chan struct{}
+}
+
+type semResult int
+
+const (
+	semAcquired semResult = iota
+	semCancelled
+	semTooHeavy
+)
+
+// acquire reserves weight units out of the capacity reported by capacity().
+// It reports whether the caller had to wait for the reservation.
+func (s *weightSemaphore) acquire(ctx context.Context, weight int64, capacity func() int64) (semResult, bool) {
+	waited := false
+	s.mu.Lock()
+	for {
+		if ctx.Err() != nil {
+			s.mu.Unlock()
+			return semCancelled, waited
+		}
+		capBytes := capacity()
+		if weight > capBytes {
+			s.mu.Unlock()
+			return semTooHeavy, waited
+		}
+		if s.used+weight <= capBytes {
+			s.used += weight
+			s.mu.Unlock()
+			return semAcquired, waited
+		}
+		waited = true
+		if s.notify == nil {
+			s.notify = make(chan struct{})
+		}
+		wait := s.notify
+		s.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return semCancelled, waited
+		case <-wait:
+			s.mu.Lock()
+		}
+	}
+}
+
+// release returns weight units and wakes every pending waiter.
+func (s *weightSemaphore) release(weight int64) {
+	s.mu.Lock()
+	s.used -= weight
+	if s.used < 0 {
+		s.used = 0
+	}
+	if s.notify != nil {
+		close(s.notify)
+		s.notify = nil
+	}
+	s.mu.Unlock()
+}
+
+func (s *weightSemaphore) usedNow() int64 {
+	s.mu.Lock()
+	used := s.used
+	s.mu.Unlock()
+	return used
+}
+
 // Service provides shared, budgeted vision preview decoding with bounded LRU+TTL caching.
 type Service struct {
 	cfgStore *config.Store
 	metrics  *observability.MetricsStore
 	nowFn    func() time.Time
 
-	budgetMu   sync.Mutex
-	budgetCond *sync.Cond
-	budgetUsed int64
-
-	cpuMu     sync.Mutex
-	cpuCond   *sync.Cond
-	cpuActive int
+	budget weightSemaphore
+	cpu    weightSemaphore
 
 	cacheMu     sync.Mutex
 	generation  uint64
@@ -82,7 +152,7 @@ type Service struct {
 
 // NewService constructs a visionpreviews Service.
 func NewService(cfgStore *config.Store, metrics *observability.MetricsStore) *Service {
-	s := &Service{
+	return &Service{
 		cfgStore: cfgStore,
 		metrics:  metrics,
 		nowFn:    func() time.Time { return time.Now().UTC() },
@@ -90,9 +160,6 @@ func NewService(cfgStore *config.Store, metrics *observability.MetricsStore) *Se
 		items:    make(map[cacheKey]*list.Element),
 		flights:  make(map[flightKey]*inflightCall),
 	}
-	s.budgetCond = sync.NewCond(&s.budgetMu)
-	s.cpuCond = sync.NewCond(&s.cpuMu)
-	return s
 }
 
 func (s *Service) incMetric(name string, delta int64) {
@@ -159,9 +226,7 @@ func (s *Service) Gauges() map[string]float64 {
 	inflight := len(s.flights)
 	s.cacheMu.Unlock()
 
-	s.budgetMu.Lock()
-	used := s.budgetUsed
-	s.budgetMu.Unlock()
+	used := s.budget.usedNow()
 
 	return map[string]float64{
 		"vision_preview.cache_bytes":           float64(size),
@@ -174,122 +239,43 @@ func (s *Service) Gauges() map[string]float64 {
 
 func (s *Service) acquireBudget(ctx context.Context, weight int64) bool {
 	started := time.Now()
-	waited := false
-
-	stopWake := make(chan struct{})
-	defer close(stopWake)
-	go func() {
-		ticker := time.NewTicker(250 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-stopWake:
-				return
-			case <-ctx.Done():
-				s.budgetMu.Lock()
-				s.budgetCond.Broadcast()
-				s.budgetMu.Unlock()
-				return
-			case <-ticker.C:
-				s.budgetMu.Lock()
-				s.budgetCond.Broadcast()
-				s.budgetMu.Unlock()
-			}
-		}
-	}()
-
-	s.budgetMu.Lock()
-	for {
-		capBytes := s.capacityBytes()
-		if weight > capBytes {
-			s.budgetMu.Unlock()
-			s.incMetric("vision_preview.budget_skips", 1)
-			return false
-		}
-		if s.budgetUsed+weight <= capBytes {
-			s.budgetUsed += weight
-			s.budgetMu.Unlock()
-			if s.metrics != nil {
-				s.metrics.ObserveMs("vision_preview.budget_wait", float64(time.Since(started).Milliseconds()))
-			}
-			return true
-		}
-		if ctx.Err() != nil {
-			s.budgetMu.Unlock()
-			return false
-		}
-		if !waited {
-			s.incMetric("vision_preview.budget_waits", 1)
-			waited = true
-		}
-		s.budgetCond.Wait()
+	res, waited := s.budget.acquire(ctx, weight, s.capacityBytes)
+	switch res {
+	case semTooHeavy:
+		s.incMetric("vision_preview.budget_skips", 1)
+		return false
+	case semCancelled:
+		return false
 	}
+	if waited {
+		s.incMetric("vision_preview.budget_waits", 1)
+	}
+	if s.metrics != nil {
+		s.metrics.ObserveMs("vision_preview.budget_wait", float64(time.Since(started).Milliseconds()))
+	}
+	return true
 }
 
 func (s *Service) releaseBudget(weight int64) {
-	s.budgetMu.Lock()
-	s.budgetUsed -= weight
-	if s.budgetUsed < 0 {
-		s.budgetUsed = 0
-	}
-	s.budgetCond.Broadcast()
-	s.budgetMu.Unlock()
-}
-
-func (s *Service) cpuConcurrencyLimit() int {
-	if s.cfgStore != nil {
-		if cfg := s.cfgStore.Load(); cfg != nil && cfg.ImageCPUConcurrency > 0 {
-			return cfg.ImageCPUConcurrency
-		}
-	}
-	return 2
+	s.budget.release(weight)
 }
 
 func (s *Service) acquireCPU(ctx context.Context) bool {
-	stopWake := make(chan struct{})
-	defer close(stopWake)
-	go func() {
-		ticker := time.NewTicker(250 * time.Millisecond)
-		defer ticker.Stop()
-		for {
-			select {
-			case <-stopWake:
-				return
-			case <-ctx.Done():
-				s.cpuMu.Lock()
-				s.cpuCond.Broadcast()
-				s.cpuMu.Unlock()
-				return
-			case <-ticker.C:
-				s.cpuMu.Lock()
-				s.cpuCond.Broadcast()
-				s.cpuMu.Unlock()
-			}
-		}
-	}()
-
-	s.cpuMu.Lock()
-	for {
-		if ctx.Err() != nil {
-			s.cpuMu.Unlock()
-			return false
-		}
-		if s.cpuActive < s.cpuConcurrencyLimit() {
-			s.cpuActive++
-			s.cpuMu.Unlock()
-			return true
-		}
-		s.cpuCond.Wait()
-	}
+	res, _ := s.cpu.acquire(ctx, 1, s.cpuLimitBytes)
+	return res == semAcquired
 }
 
 func (s *Service) releaseCPU() {
-	s.cpuMu.Lock()
-	if s.cpuActive > 0 {
-		s.cpuActive--
+	s.cpu.release(1)
+}
+
+func (s *Service) cpuLimitBytes() int64 {
+	if s.cfgStore != nil {
+		if cfg := s.cfgStore.Load(); cfg != nil && cfg.ImageCPUConcurrency > 0 {
+			return int64(cfg.ImageCPUConcurrency)
+		}
 	}
-	s.cpuCond.Broadcast()
-	s.cpuMu.Unlock()
+	return 2
 }
 
 // estimateWeight probes the image once and returns its decode weight plus the probe result,
@@ -353,7 +339,7 @@ func (s *Service) LoadPreviewDataURL(ctx context.Context, path string) (*LoadedP
 			defer s.directWg.Done()
 			defer close(call.done)
 
-			res, decErr := s.decodeForCache(absPath, key, gen)
+			res, decErr := s.decodeForCache(ctx, absPath, key, gen)
 			call.res = res
 			call.err = decErr
 
@@ -374,7 +360,7 @@ func (s *Service) LoadPreviewDataURL(ctx context.Context, path string) (*LoadedP
 	}
 }
 
-func (s *Service) decodeForCache(absPath string, key cacheKey, gen uint64) (*LoadedPreview, error) {
+func (s *Service) decodeForCache(ctx context.Context, absPath string, key cacheKey, gen uint64) (*LoadedPreview, error) {
 	raw, err := os.ReadFile(absPath)
 	if err != nil {
 		return nil, &coreerrors.DomainError{Status: http.StatusBadRequest, Detail: "Gallery image could not be decoded for AI analysis", Err: err}
@@ -387,11 +373,11 @@ func (s *Service) decodeForCache(absPath string, key cacheKey, gen uint64) (*Loa
 		}
 		return nil, &coreerrors.DomainError{Status: http.StatusBadRequest, Detail: msg, Err: err}
 	}
-	if !s.acquireBudget(context.Background(), weight) {
+	if !s.acquireBudget(ctx, weight) {
 		return nil, nil
 	}
 	defer s.releaseBudget(weight)
-	if !s.acquireCPU(context.Background()) {
+	if !s.acquireCPU(ctx) {
 		return nil, nil
 	}
 	defer s.releaseCPU()
@@ -495,7 +481,7 @@ func (s *Service) preparePreview(ctx context.Context, raw []byte, filename, cont
 	go func() {
 		defer s.directWg.Done()
 		defer s.releaseBudget(weight)
-		if !s.acquireCPU(context.Background()) {
+		if !s.acquireCPU(ctx) {
 			ch <- result{err: errors.New("vision preview cpu slot unavailable")}
 			return
 		}

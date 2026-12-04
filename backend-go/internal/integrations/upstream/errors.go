@@ -1,16 +1,12 @@
 package upstream
 
 import (
-	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
-	"net/url"
 	"strings"
 
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/redaction"
-	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/validators"
 )
 
 const MaxPersistableUpstreamErrorChars = 2000
@@ -91,30 +87,4 @@ func RaiseUpstreamError(status int, responseText string, isJSONResponse bool, ap
 		}
 	}
 	return &UpstreamAPIError{Message: fmt.Sprintf("Upstream API error (%d): %s", status, errorMsg)}
-}
-
-// CheckSOCKS5LocalResolution checks if an upstream hostname resolves locally to private IPs when SOCKS5 is used (best-effort visibility).
-func CheckSOCKS5LocalResolution(ctx context.Context, upstreamURL, socks5Proxy string) []string {
-	if strings.TrimSpace(socks5Proxy) == "" {
-		return nil
-	}
-	u, err := url.Parse(upstreamURL)
-	if err != nil {
-		return nil
-	}
-	host := strings.ToLower(u.Hostname())
-	if host == "" {
-		return nil
-	}
-	addrs, err := net.DefaultResolver.LookupIPAddr(ctx, host)
-	if err != nil {
-		return nil
-	}
-	var priv []string
-	for _, a := range addrs {
-		if validators.IsPrivateIP(a.IP.String()) {
-			priv = append(priv, a.IP.String())
-		}
-	}
-	return priv
 }

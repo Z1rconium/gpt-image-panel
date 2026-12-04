@@ -161,18 +161,16 @@ func configuredAllowedHosts(cfg *config.Config) map[string]bool {
 	return allowed
 }
 
-func hostAllowed(host string, cfg *config.Config) bool {
-	allowed := configuredAllowedHosts(cfg)
-	hasConfigured := len(validators.SplitAllowlist(cfg.AllowedHosts, ",")) > 0
-	if len(allowed) == 0 && hasConfigured {
+func hostAllowed(host string, d *RequestConfig) bool {
+	if len(d.allowedHosts) == 0 && d.allowedHostsEntries > 0 {
 		return false
 	}
-	return len(allowed) == 0 || allowed[host]
+	return len(d.allowedHosts) == 0 || d.allowedHosts[host]
 }
 
-func isTrustedProxyRequest(r *http.Request, cfg *config.Config, networks []netip.Prefix) bool {
+func isTrustedProxyRequest(r *http.Request, d *RequestConfig) bool {
 	peer := security.ExtractRemoteIP(r.RemoteAddr)
-	return security.IsTrustedProxy(peer, cfg.TrustProxyHeaders, networks)
+	return security.IsTrustedProxy(peer, d.cfg.TrustProxyHeaders, d.Networks)
 }
 
 func firstForwardedHost(r *http.Request) string {
@@ -204,21 +202,21 @@ func requestRawHost(r *http.Request) string {
 }
 
 // RequestHostAllowed validates Host and optional trusted X-Forwarded-Host against ALLOWED_HOSTS and PUBLIC_ORIGIN.
-func RequestHostAllowed(r *http.Request, cfg *config.Config, networks []netip.Prefix) (bool, string) {
-	if hasInvalidPublicOrigin(cfg) {
+func RequestHostAllowed(r *http.Request, d *RequestConfig) (bool, string) {
+	if d.invalidPublicOrigin {
 		return false, "PUBLIC_ORIGIN is invalid"
 	}
 	if isLoopbackHealthProbe(r) {
 		return true, ""
 	}
 	host := NormalizeHost(requestRawHost(r))
-	if host == "" || !hostAllowed(host, cfg) {
+	if host == "" || !hostAllowed(host, d) {
 		return false, "Host is not allowed"
 	}
-	if isTrustedProxyRequest(r, cfg, networks) {
+	if isTrustedProxyRequest(r, d) {
 		if fwdHost := firstForwardedHost(r); fwdHost != "" {
 			normFwd := NormalizeHost(fwdHost)
-			if normFwd == "" || !hostAllowed(normFwd, cfg) {
+			if normFwd == "" || !hostAllowed(normFwd, d) {
 				return false, "Forwarded host is not allowed"
 			}
 		}
@@ -237,16 +235,16 @@ func requestScheme(r *http.Request) string {
 }
 
 // GetRequestOrigin resolves the canonical origin of the request.
-func GetRequestOrigin(r *http.Request, cfg *config.Config, networks []netip.Prefix) string {
-	if pub := configuredPublicOrigin(cfg); pub != "" {
-		return pub
+func GetRequestOrigin(r *http.Request, d *RequestConfig) string {
+	if d.publicOrigin != "" {
+		return d.publicOrigin
 	}
 	scheme := requestScheme(r)
 	host := NormalizeHost(requestRawHost(r))
 	if host == "" {
 		return ""
 	}
-	if isTrustedProxyRequest(r, cfg, networks) {
+	if isTrustedProxyRequest(r, d) {
 		if fwdProto := r.Header.Get("X-Forwarded-Proto"); fwdProto != "" {
 			first, _, _ := strings.Cut(fwdProto, ",")
 			trustedScheme := strings.ToLower(strings.TrimSpace(first))
@@ -266,20 +264,20 @@ func GetRequestOrigin(r *http.Request, cfg *config.Config, networks []netip.Pref
 }
 
 // RequestIsHTTPS returns true if the client reached the service over HTTPS.
-func RequestIsHTTPS(r *http.Request, cfg *config.Config, networks []netip.Prefix) bool {
-	origin := GetRequestOrigin(r, cfg, networks)
+func RequestIsHTTPS(r *http.Request, d *RequestConfig) bool {
+	origin := GetRequestOrigin(r, d)
 	return strings.HasPrefix(origin, "https://")
 }
 
 // CSRFOriginAllowed enforces CSRF validation on unsafe HTTP methods.
-func CSRFOriginAllowed(r *http.Request, cfg *config.Config, networks []netip.Prefix) bool {
-	if !cfg.CSRFOriginCheckEnabled || isCSRFSafeMethod(r.Method) {
+func CSRFOriginAllowed(r *http.Request, d *RequestConfig) bool {
+	if !d.cfg.CSRFOriginCheckEnabled || isCSRFSafeMethod(r.Method) {
 		return true
 	}
-	if ok, _ := RequestHostAllowed(r, cfg, networks); !ok {
+	if ok, _ := RequestHostAllowed(r, d); !ok {
 		return false
 	}
-	expectedOrigin := GetRequestOrigin(r, cfg, networks)
+	expectedOrigin := GetRequestOrigin(r, d)
 	if expectedOrigin == "" {
 		return false
 	}

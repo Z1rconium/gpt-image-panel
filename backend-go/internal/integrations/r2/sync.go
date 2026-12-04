@@ -287,33 +287,41 @@ func SyncGalleryToR2(
 	res := SyncResult{TotalCount: knownTotal}
 	var errorsList []string
 
-	publish := func(stage, message, lastFilename string) {
+	// publishSnapshot reports progress from a snapshot of the counters, so
+	// concurrent upload workers can publish outside the result mutex: the
+	// callback chain may run DB updates and SSE broadcasts and must never
+	// stall other workers holding the lock.
+	publishSnapshot := func(vals SyncResult, stage, message, lastFilename string) {
 		if opts.ProgressCB == nil {
 			return
 		}
 		progress := 100
-		if res.TotalCount > 0 {
-			ratio := float64(min(res.ComparedCount, res.TotalCount)) / float64(res.TotalCount)
+		if vals.TotalCount > 0 {
+			ratio := float64(min(vals.ComparedCount, vals.TotalCount)) / float64(vals.TotalCount)
 			progress = int(math.RoundToEven(ratio * 100.0))
 		}
 		updates := map[string]any{
 			"stage":                  stage,
 			"message":                message,
 			"progress":               progress,
-			"total_count":            res.TotalCount,
-			"compared_count":         res.ComparedCount,
-			"uploaded_count":         res.UploadedCount,
-			"pending_upload_count":   res.PendingUploadCount,
-			"skipped_existing_count": res.SkippedExistingCount,
-			"missing_local_count":    res.MissingLocalCount,
-			"failed_count":           res.FailedCount,
-			"bytes_total":            res.BytesTotal,
-			"bytes_uploaded":         res.BytesUploaded,
+			"total_count":            vals.TotalCount,
+			"compared_count":         vals.ComparedCount,
+			"uploaded_count":         vals.UploadedCount,
+			"pending_upload_count":   vals.PendingUploadCount,
+			"skipped_existing_count": vals.SkippedExistingCount,
+			"missing_local_count":    vals.MissingLocalCount,
+			"failed_count":           vals.FailedCount,
+			"bytes_total":            vals.BytesTotal,
+			"bytes_uploaded":         vals.BytesUploaded,
 		}
 		if lastFilename != "" {
 			updates["last_filename"] = lastFilename
 		}
 		opts.ProgressCB(updates)
+	}
+
+	publish := func(stage, message, lastFilename string) {
+		publishSnapshot(res, stage, message, lastFilename)
 	}
 
 	publish("preparing", "Preparing local gallery candidates", "")
@@ -408,8 +416,9 @@ func SyncGalleryToR2(
 					errorsList = append(errorsList, outcome.candidate.filename+": "+outcome.errMsg)
 				}
 				res.ComparedCount++
-				publish("uploading", fmt.Sprintf("Compared %d gallery image(s)", res.ComparedCount), "")
+				snap := res
 				mu.Unlock()
+				publishSnapshot(snap, "uploading", fmt.Sprintf("Compared %d gallery image(s)", snap.ComparedCount), "")
 				return nil
 			})
 		}

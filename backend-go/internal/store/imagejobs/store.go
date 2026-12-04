@@ -553,13 +553,19 @@ func (s *Store) EnqueueImageJob(
 		editSources = []map[string]any{}
 	}
 
+	// All units carry identical request content (n forced to 1) and edit
+	// sources: build the map once and pre-encode the two shared JSON columns
+	// a single time instead of cloning and marshalling per unit.
+	unitReq := make(map[string]any, len(request)+1)
+	for k, v := range request {
+		unitReq[k] = v
+	}
+	unitReq["n"] = 1
+	reqJSON := marshalJSONDefault(unitReq, "{}")
+	editJSON := marshalJSONDefault(editSources, "[]")
+
 	units := make([]*UnitRecord, 0, imageUnits)
 	for i := 0; i < imageUnits; i++ {
-		unitReq := make(map[string]any, len(request)+1)
-		for k, v := range request {
-			unitReq[k] = v
-		}
-		unitReq["n"] = 1
 		pid, pname, ap := apiPresetID, apiPresetName, apiPath
 		st, msg := "queued", "Queued image unit"
 		units = append(units, &UnitRecord{
@@ -632,7 +638,7 @@ func (s *Store) EnqueueImageJob(
 		}
 		defer stmt.Close()
 		for _, u := range units {
-			if _, err := stmt.ExecContext(ctx, u.sqlValues()...); err != nil {
+			if _, err := stmt.ExecContext(ctx, u.sqlValues(reqJSON, editJSON)...); err != nil {
 				return err
 			}
 		}

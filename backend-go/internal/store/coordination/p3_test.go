@@ -101,3 +101,37 @@ func TestLeasesSSESlotsGalleryJobsAndReservations(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestSSESlotExpiryAndBestEffortRefresh(t *testing.T) {
+	t.Parallel()
+	ctx := context.Background()
+	store, _ := openTestCoordStore(t)
+	now := time.Now().UTC()
+
+	// Expired rows must not count toward quotas and must be replaceable on re-acquire.
+	if ok, reason, err := store.AcquireSSESlot(ctx, "5.6.7.8", "exp-1", now.Add(-time.Minute), now, 2, 2); err != nil || !ok || reason != "acquired" {
+		t.Fatalf("AcquireSSESlot expired-lease c1=(%v,%s,%v)", ok, reason, err)
+	}
+	if ok, reason, err := store.AcquireSSESlot(ctx, "5.6.7.8", "exp-1", now.Add(time.Minute), now, 2, 2); err != nil || !ok || reason != "acquired" {
+		t.Fatalf("expected re-acquire over expired row to succeed, got (%v,%s,%v)", ok, reason, err)
+	}
+	if ok, reason, err := store.AcquireSSESlot(ctx, "5.6.7.8", "live-2", now.Add(time.Minute), now, 2, 2); err != nil || !ok || reason != "acquired" {
+		t.Fatalf("expected live slot despite one expired row (quota 2), got (%v,%s,%v)", ok, reason, err)
+	}
+	if ok, reason, err := store.AcquireSSESlot(ctx, "5.6.7.8", "live-3", now.Add(time.Minute), now, 2, 2); err != nil || ok || reason != "global_limit" {
+		t.Fatalf("expected global_limit with 2 active slots, got (%v,%s,%v)", ok, reason, err)
+	}
+
+	// Refreshing an already-expired slot reports missing (lease cannot resurrect).
+	if res, err := store.RefreshSSESlot(ctx, "gone", now.Add(time.Minute), now); err != nil || res != SSESlotMissing {
+		t.Fatalf("expected SSESlotMissing for absent row, got (%v,%v)", res, err)
+	}
+
+	// CountActiveSSESlots only counts unexpired rows.
+	if n, err := store.CountActiveSSESlots(ctx, "", now); err != nil || n != 2 {
+		t.Fatalf("expected 2 active slots, got %d err=%v", n, err)
+	}
+	if n, err := store.CountActiveSSESlots(ctx, "5.6.7.8", now.Add(2*time.Minute)); err != nil || n != 0 {
+		t.Fatalf("expected 0 active slots at later now, got %d err=%v", n, err)
+	}
+}

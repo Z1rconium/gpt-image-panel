@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/config"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/observability"
@@ -58,5 +59,75 @@ func TestVisionPreviewCacheAndBudget(t *testing.T) {
 	}
 	if _, err := svc.PreparePreviewFromPath(context.Background(), path); err == nil {
 		t.Fatal("expected PreparePreviewFromPath to fail on budget exceed")
+	}
+}
+
+func TestWeightSemaphoreCancellationAndWake(t *testing.T) {
+	t.Parallel()
+
+	// Cancellation propagates without consuming a slot.
+	ctx, cancel := context.WithCancel(context.Background())
+	sem := &weightSemaphore{}
+	cancel()
+	if res, _ := sem.acquire(ctx, 1, func() int64 { return 2 }); res != semCancelled {
+		t.Fatalf("expected semCancelled, got %v", res)
+	}
+	if sem.usedNow() != 0 {
+		t.Fatalf("cancelled acquire must not hold units, got %d", sem.usedNow())
+	}
+
+	// Too-heavy weights are rejected instead of blocking.
+	if res, _ := sem.acquire(context.Background(), 3, func() int64 { return 2 }); res != semTooHeavy {
+		t.Fatalf("expected semTooHeavy, got %v", res)
+	}
+
+	// Waiters wake on release and capacity changes apply on wakeup.
+	if res, _ := sem.acquire(context.Background(), 2, func() int64 { return 2 }); res != semAcquired {
+		t.Fatalf("expected semAcquired, got %v", res)
+	}
+	waitCtx, waitCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer waitCancel()
+	go func() {
+		sem.release(2)
+	}()
+	if res, waited := sem.acquire(waitCtx, 1, func() int64 { return 2 }); res != semAcquired || !waited {
+		t.Fatalf("expected woken semAcquired, got %v waited=%v", res, waited)
+	}
+	sem.release(1)
+	if sem.usedNow() != 0 {
+		t.Fatalf("expected zero used units after release, got %d", sem.usedNow())
+	}
+}
+
+func TestVisionPreviewCPUSlotsHonourContext(t *testing.T) {
+	t.Parallel()
+	cfg, _ := config.Load(func(string) (string, bool) { return "", false })
+	cfgStore := config.NewStore(cfg)
+	svc := NewService(cfgStore, observability.NewMetricsStore(64))
+
+	// Cancelled contexts never take a CPU slot, even when one is free.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if svc.acquireCPU(ctx) {
+		t.Fatal("expected acquireCPU to fail for cancelled context")
+	}
+	if svc.cpu.usedNow() != 0 {
+		t.Fatalf("expected zero held CPU slots, got %d", svc.cpu.usedNow())
+	}
+
+	// Exhaust slots, then confirm cancellation returns promptly instead of queueing.
+	if !svc.acquireCPU(context.Background()) {
+		t.Fatal("expected first background acquireCPU to succeed")
+	}
+	start := time.Now()
+	if svc.acquireCPU(ctx) {
+		t.Fatal("expected queued acquireCPU on cancelled context to fail")
+	}
+	if time.Since(start) > time.Second {
+		t.Fatalf("cancellation took too long: %s", time.Since(start))
+	}
+	svc.releaseCPU()
+	if svc.cpu.usedNow() != 0 {
+		t.Fatalf("expected zero held CPU slots after release, got %d", svc.cpu.usedNow())
 	}
 }
