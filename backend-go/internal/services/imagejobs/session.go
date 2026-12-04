@@ -75,6 +75,7 @@ type ImageUnitSession struct {
 	progressPending *progressUpdate
 	progressRunning bool
 	progressDone    chan struct{}
+	progressFlush   chan struct{}
 	lastPersistAt   time.Time
 	lastAggregateAt time.Time
 }
@@ -89,14 +90,15 @@ func NewImageUnitSession(svc *Service, unitID, parentJobID, operation, claimToke
 	}
 	leaseDur := time.Duration(leaseSec) * time.Second
 	return &ImageUnitSession{
-		svc:         svc,
-		unitID:      unitID,
-		parentJobID: parentJobID,
-		operation:   operation,
-		claimToken:  claimToken,
-		workerID:    workerID,
-		leaseDur:    leaseDur,
-		deadline:    time.Now().Add(leaseDur),
+		svc:           svc,
+		unitID:        unitID,
+		parentJobID:   parentJobID,
+		operation:     operation,
+		claimToken:    claimToken,
+		workerID:      workerID,
+		leaseDur:      leaseDur,
+		deadline:      time.Now().Add(leaseDur),
+		progressFlush: make(chan struct{}, 1),
 	}
 }
 
@@ -299,7 +301,12 @@ func (s *ImageUnitSession) persistProgressLoop(done chan struct{}) {
 		if !lastPersist.IsZero() {
 			if wait := persistInterval - time.Since(lastPersist); wait > 0 {
 				t := time.NewTimer(wait)
-				<-t.C
+				select {
+				case <-t.C:
+				case <-s.progressFlush:
+					// Flush requested: skip the throttle and persist pending now.
+					t.Stop()
+				}
 			}
 		}
 
@@ -359,7 +366,8 @@ func (s *ImageUnitSession) persistProgressLoop(done chan struct{}) {
 	}
 }
 
-// FlushProgressUpdates waits until all queued progress writes finish.
+// FlushProgressUpdates waits until all queued progress writes finish, waking the
+// persist loop early so it skips its throttle instead of blocking unit completion.
 func (s *ImageUnitSession) FlushProgressUpdates(ctx context.Context) error {
 	for {
 		s.progressMu.Lock()
@@ -368,6 +376,10 @@ func (s *ImageUnitSession) FlushProgressUpdates(ctx context.Context) error {
 		s.progressMu.Unlock()
 		if !running || done == nil {
 			return nil
+		}
+		select {
+		case s.progressFlush <- struct{}{}:
+		default:
 		}
 		select {
 		case <-done:

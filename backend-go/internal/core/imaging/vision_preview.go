@@ -25,6 +25,8 @@ type VisionProbeResult struct {
 	DraftHeight  int
 	HasAlpha     bool
 	IsAnimated   bool
+	// Orientation is the EXIF orientation (1..8); SourceWidth/SourceHeight are pre-rotation.
+	Orientation int
 }
 
 // VisionPreviewResult mirrors assistant_client._prepare_vision_preview output.
@@ -37,6 +39,14 @@ type VisionPreviewResult struct {
 	SourceWidth    int    `json:"source_width"`
 	SourceHeight   int    `json:"source_height"`
 	SourceHasAlpha bool   `json:"source_has_alpha"`
+}
+
+// UprightSize returns the source dimensions after EXIF autorotation.
+func (p VisionProbeResult) UprightSize() (int, int) {
+	if p.Orientation >= 5 && p.Orientation <= 8 {
+		return p.SourceHeight, p.SourceWidth
+	}
+	return p.SourceWidth, p.SourceHeight
 }
 
 // IsAnimatedPNG returns true if PNG bytes contain an acTL chunk before the first IDAT chunk.
@@ -82,11 +92,12 @@ func ProbeVisionImage(raw []byte, filename, contentType string, maxSide int, max
 	if err != nil {
 		return VisionProbeResult{}, err
 	}
-	w, h, nPages, hasAlpha, err := ProbeHeader(raw, maxPixels)
+	header, err := ProbeHeader(raw, maxPixels)
 	if err != nil {
 		return VisionProbeResult{}, ErrInvalidVisionImage
 	}
-	isAnimated := nPages > 1 || (detected == "png" && IsAnimatedPNG(raw))
+	w, h := header.W, header.H
+	isAnimated := header.Pages > 1 || (detected == "png" && IsAnimatedPNG(raw))
 	dw, dh := w, h
 	if detected == "jpeg" {
 		dw, dh = jpegDraftDimensions(w, h, maxSide)
@@ -97,15 +108,32 @@ func ProbeVisionImage(raw []byte, filename, contentType string, maxSide int, max
 		SourceHeight: h,
 		DraftWidth:   dw,
 		DraftHeight:  dh,
-		HasAlpha:     hasAlpha,
+		HasAlpha:     header.HasAlpha,
 		IsAnimated:   isAnimated,
+		Orientation:  header.Orientation,
 	}, nil
 }
 
-// EncodeVisionPreview decodes, EXIF-autorotates, downscales, and encodes a bounded PNG/JPEG preview.
+// EncodeVisionPreview probes, decodes, EXIF-autorotates, downscales, and encodes a bounded PNG/JPEG preview.
 func EncodeVisionPreview(
 	raw []byte,
 	filename, contentType string,
+	maxSide, maxBytes int,
+	maxPixels int64,
+	byteLimitErrMsg string,
+) (VisionPreviewResult, error) {
+	probe, err := ProbeVisionImage(raw, filename, contentType, maxSide, maxPixels)
+	if err != nil {
+		return VisionPreviewResult{}, err
+	}
+	return EncodeVisionPreviewProbed(raw, probe, maxSide, maxBytes, maxPixels, byteLimitErrMsg)
+}
+
+// EncodeVisionPreviewProbed renders the preview for an already probed image, so the container
+// header is parsed once per image even when the caller needed the probe for admission first.
+func EncodeVisionPreviewProbed(
+	raw []byte,
+	probe VisionProbeResult,
 	maxSide, maxBytes int,
 	maxPixels int64,
 	byteLimitErrMsg string,
@@ -119,38 +147,54 @@ func EncodeVisionPreview(
 	if byteLimitErrMsg == "" {
 		byteLimitErrMsg = "Image preview could not fit within the size limit"
 	}
-
-	probe, err := ProbeVisionImage(raw, filename, contentType, maxSide, maxPixels)
-	if err != nil {
-		return VisionPreviewResult{}, err
-	}
 	if probe.IsAnimated {
 		return VisionPreviewResult{}, ErrAnimatedImageRejected
 	}
 
-	decoded, err := AutorotateDecodeRGBA(raw, maxPixels)
-	if err != nil {
-		return VisionPreviewResult{}, ErrInvalidVisionImage
-	}
-	srcW, srcH := decoded.W, decoded.H
-	hasAlpha := decoded.HasAlpha
+	// The probe already knows the upright size, so an oversized source can be decoded
+	// straight to the fitted size instead of decoding full resolution and throwing it away.
+	srcW, srcH := probe.UprightSize()
+	hasAlpha := probe.HasAlpha
 
 	fitW, fitH := srcW, srcH
-	pixels := decoded.RGBA
 	if srcW > maxSide || srcH > maxSide {
 		ratio := min(float64(maxSide)/float64(srcW), float64(maxSide)/float64(srcH))
 		fitW = max(1, int(math.Round(float64(srcW)*ratio)))
 		fitH = max(1, int(math.Round(float64(srcH)*ratio)))
-		resized, rerr := DecodeRGBAScaled(raw, maxPixels, fitW, fitH, true)
-		if rerr != nil {
-			resizedPixels, rerr2 := ResizeRGBA(pixels, srcW, srcH, fitW, fitH)
-			if rerr2 != nil {
+	}
+
+	var pixels []byte
+	if fitW != srcW || fitH != srcH {
+		scaled, serr := DecodeRGBAScaled(raw, maxPixels, fitW, fitH, true)
+		if serr == nil {
+			pixels = scaled.RGBA
+			fitW, fitH = scaled.W, scaled.H
+		}
+	}
+	if pixels == nil {
+		// Not oversized, or the scaled decode failed: fall back to a full decode.
+		decoded, derr := AutorotateDecodeRGBA(raw, maxPixels)
+		if derr != nil {
+			return VisionPreviewResult{}, ErrInvalidVisionImage
+		}
+		pixels = decoded.RGBA
+		hasAlpha = decoded.HasAlpha
+		if srcW != decoded.W || srcH != decoded.H {
+			// Header dimensions disagreed with the decoded image: recompute the fit box.
+			srcW, srcH = decoded.W, decoded.H
+			fitW, fitH = srcW, srcH
+			if srcW > maxSide || srcH > maxSide {
+				ratio := min(float64(maxSide)/float64(srcW), float64(maxSide)/float64(srcH))
+				fitW = max(1, int(math.Round(float64(srcW)*ratio)))
+				fitH = max(1, int(math.Round(float64(srcH)*ratio)))
+			}
+		}
+		if fitW != srcW || fitH != srcH {
+			resizedPixels, rerr := ResizeRGBA(pixels, srcW, srcH, fitW, fitH)
+			if rerr != nil {
 				return VisionPreviewResult{}, ErrInvalidVisionImage
 			}
 			pixels = resizedPixels
-		} else {
-			pixels = resized.RGBA
-			fitW, fitH = resized.W, resized.H
 		}
 	}
 

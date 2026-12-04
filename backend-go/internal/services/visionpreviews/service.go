@@ -292,15 +292,17 @@ func (s *Service) releaseCPU() {
 	s.cpuMu.Unlock()
 }
 
-func estimateWeight(raw []byte, filename, contentType string, maxSide, maxBytes int, maxPixels int64) (int64, error) {
+// estimateWeight probes the image once and returns its decode weight plus the probe result,
+// so the caller can reuse the header instead of parsing it again for the preview.
+func estimateWeight(raw []byte, filename, contentType string, maxSide, maxBytes int, maxPixels int64) (int64, imaging.VisionProbeResult, error) {
 	probe, err := imaging.ProbeVisionImage(raw, filename, contentType, maxSide, maxPixels)
 	if err != nil {
-		return 0, err
+		return 0, imaging.VisionProbeResult{}, err
 	}
 	if probe.IsAnimated {
-		return 0, imaging.ErrAnimatedImageRejected
+		return 0, probe, imaging.ErrAnimatedImageRejected
 	}
-	return int64(probe.DraftWidth)*int64(probe.DraftHeight)*16 + int64(maxBytes)*3, nil
+	return int64(probe.DraftWidth)*int64(probe.DraftHeight)*16 + int64(maxBytes)*3, probe, nil
 }
 
 // LoadPreviewDataURL returns a cached or singleflight-decoded vision preview data URL.
@@ -377,7 +379,7 @@ func (s *Service) decodeForCache(absPath string, key cacheKey, gen uint64) (*Loa
 	if err != nil {
 		return nil, &coreerrors.DomainError{Status: http.StatusBadRequest, Detail: "Gallery image could not be decoded for AI analysis", Err: err}
 	}
-	weight, err := estimateWeight(raw, absPath, "", key.maxSide, key.maxBytes, key.maxPixels)
+	weight, probe, err := estimateWeight(raw, absPath, "", key.maxSide, key.maxBytes, key.maxPixels)
 	if err != nil {
 		msg := "Gallery image could not be decoded for AI analysis"
 		if errors.Is(err, imaging.ErrAnimatedImageRejected) {
@@ -395,7 +397,7 @@ func (s *Service) decodeForCache(absPath string, key cacheKey, gen uint64) (*Loa
 	defer s.releaseCPU()
 
 	s.incMetric("vision_preview.decodes", 1)
-	preview, err := imaging.EncodeVisionPreview(raw, absPath, "", key.maxSide, key.maxBytes, key.maxPixels, "Gallery image preview could not fit within the size limit")
+	preview, err := imaging.EncodeVisionPreviewProbed(raw, probe, key.maxSide, key.maxBytes, key.maxPixels, "Gallery image preview could not fit within the size limit")
 	if err != nil {
 		msg := "Gallery image could not be decoded for AI analysis"
 		if errors.Is(err, imaging.ErrAnimatedImageRejected) {
@@ -462,7 +464,7 @@ func (s *Service) PreparePreviewFromBytes(ctx context.Context, raw []byte, filen
 
 func (s *Service) preparePreview(ctx context.Context, raw []byte, filename, contentType, fallbackDecodeMsg string) (imaging.VisionPreviewResult, error) {
 	maxSide, maxBytes, maxPixels := s.limits()
-	weight, err := estimateWeight(raw, filename, contentType, maxSide, maxBytes, maxPixels)
+	weight, probe, err := estimateWeight(raw, filename, contentType, maxSide, maxBytes, maxPixels)
 	if err != nil {
 		msg := err.Error()
 		if errors.Is(err, imaging.ErrInvalidVisionImage) {
@@ -498,7 +500,7 @@ func (s *Service) preparePreview(ctx context.Context, raw []byte, filename, cont
 			return
 		}
 		defer s.releaseCPU()
-		res, e := imaging.EncodeVisionPreview(raw, filename, contentType, maxSide, maxBytes, maxPixels, "Image preview could not fit within the size limit")
+		res, e := imaging.EncodeVisionPreviewProbed(raw, probe, maxSide, maxBytes, maxPixels, "Image preview could not fit within the size limit")
 		ch <- result{res: res, err: e}
 	}()
 

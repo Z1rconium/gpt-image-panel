@@ -541,7 +541,7 @@ func (s *Service) StreamJobSSE(ctx context.Context, kind, jobID, clientIP string
 			if ev.Missing {
 				return nil
 			}
-			frame, err := ssefeed.SerializeSSEEvent(ev.Event, ev.Data, nil)
+			frame, err := ssefeed.SerializeEventFrame(ev)
 			if err != nil {
 				return err
 			}

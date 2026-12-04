@@ -3,6 +3,7 @@ package imagejobs
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"strings"
 	"time"
@@ -311,18 +312,19 @@ type ProgressBatchItem struct {
 }
 
 // UpdateImageJobUnitProgress updates stage/message under the claim_token fence.
-func (s *Store) UpdateImageJobUnitProgress(ctx context.Context, unitID, claimToken, stage, message string, claimExpiresAt *string) (*UnitRecord, error) {
+// It returns only the light lease projection; callers use it to detect claim loss.
+func (s *Store) UpdateImageJobUnitProgress(ctx context.Context, unitID, claimToken, stage, message string, claimExpiresAt *string) (*UnitLeaseState, error) {
 	now := utils.UTCNow(time.Now().UTC())
-	var out *UnitRecord
+	var out *UnitLeaseState
 	err := s.db.WriteTx(ctx, func(conn *sql.Conn) error {
 		row := conn.QueryRowContext(ctx, `
 			UPDATE image_job_units
 			SET stage = ?, message = ?, claim_expires_at = COALESCE(?, claim_expires_at), updated_at = ?
 			WHERE unit_id = ? AND status = 'running' AND claim_token = ?
-			RETURNING `+imageJobUnitColumnsSQL,
+			RETURNING `+imageJobUnitLeaseColumnsSQL,
 			stage, sanitizeStrVal(message), nullStrPtrVal(claimExpiresAt), now, unitID, claimToken,
 		)
-		rec, err := scanUnitRecord(row)
+		rec, err := scanUnitLeaseState(row)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
@@ -334,18 +336,18 @@ func (s *Store) UpdateImageJobUnitProgress(ctx context.Context, unitID, claimTok
 
 // BatchUpdateImageJobUnitProgress applies multiple fenced progress updates in a single SQLite write transaction.
 // Any unit whose claim_token no longer owns the row yields nil in its result slot without aborting siblings.
-func (s *Store) BatchUpdateImageJobUnitProgress(ctx context.Context, items []ProgressBatchItem) ([]*UnitRecord, error) {
+func (s *Store) BatchUpdateImageJobUnitProgress(ctx context.Context, items []ProgressBatchItem) ([]*UnitLeaseState, error) {
 	if len(items) == 0 {
 		return nil, nil
 	}
 	now := utils.UTCNow(time.Now().UTC())
-	results := make([]*UnitRecord, len(items))
+	results := make([]*UnitLeaseState, len(items))
 	err := s.db.WriteTx(ctx, func(conn *sql.Conn) error {
 		stmt, err := conn.PrepareContext(ctx, `
 			UPDATE image_job_units
 			SET stage = ?, message = ?, claim_expires_at = COALESCE(?, claim_expires_at), updated_at = ?
 			WHERE unit_id = ? AND status = 'running' AND claim_token = ?
-			RETURNING `+imageJobUnitColumnsSQL)
+			RETURNING `+imageJobUnitLeaseColumnsSQL)
 		if err != nil {
 			return err
 		}
@@ -356,7 +358,7 @@ func (s *Store) BatchUpdateImageJobUnitProgress(ctx context.Context, items []Pro
 				ctx,
 				item.Stage, sanitizeStrVal(item.Message), nullStrPtrVal(item.ClaimExpiresAt), now, item.UnitID, item.ClaimToken,
 			)
-			rec, rerr := scanUnitRecord(row)
+			rec, rerr := scanUnitLeaseState(row)
 			if errors.Is(rerr, sql.ErrNoRows) {
 				results[i] = nil
 				continue
@@ -373,7 +375,7 @@ func (s *Store) BatchUpdateImageJobUnitProgress(ctx context.Context, items []Pro
 
 // UpdateImageJobUnitProgressBatched coalesces concurrent progress updates into a group-commit transaction
 // unless GO_PROGRESS_GROUP_COMMIT is disabled.
-func (s *Store) UpdateImageJobUnitProgressBatched(ctx context.Context, unitID, claimToken, stage, message string, claimExpiresAt *string) (*UnitRecord, error) {
+func (s *Store) UpdateImageJobUnitProgressBatched(ctx context.Context, unitID, claimToken, stage, message string, claimExpiresAt *string) (*UnitLeaseState, error) {
 	if s.db != nil {
 		if cfg := s.db.Config(); cfg != nil && !cfg.GoProgressGroupCommit {
 			return s.UpdateImageJobUnitProgress(ctx, unitID, claimToken, stage, message, claimExpiresAt)
@@ -520,16 +522,210 @@ func aggregateUnits(units []*UnitRecord) *UnitAggregate {
 	return agg
 }
 
+// aggregateUnitsForParentOnConn reads only the columns parent aggregation consumes: the
+// per-unit counters, failure detail, timing/usage columns, and result_json for units that
+// actually produced images. Claim bookkeeping, request_json, edit_sources_json, remote_json
+// and diagnostics_json stay out of every aggregation read.
+func aggregateUnitsForParentOnConn(ctx context.Context, conn *sql.Conn, parentJobID string) (*UnitAggregate, error) {
+	rows, err := conn.QueryContext(
+		ctx,
+		`SELECT unit_index, status, error, message, duration, started_at, completed_at,
+			CASE WHEN status = 'success' THEN result_json END,
+			CASE WHEN status = 'success' THEN stage_timings_json END,
+			usage_json, cost_json
+		FROM image_job_units WHERE parent_job_id = ? ORDER BY unit_index ASC`,
+		parentJobID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	units := make([]*UnitRecord, 0, 8)
+	for rows.Next() {
+		var (
+			u                                    UnitRecord
+			errCol, msgCol, duration             sql.NullString
+			startedAt, completedAt               sql.NullString
+			resJSON, stJSON, usageJSON, costJSON sql.NullString
+		)
+		if serr := rows.Scan(
+			&u.UnitIndex, &u.Status, &errCol, &msgCol, &duration, &startedAt, &completedAt,
+			&resJSON, &stJSON, &usageJSON, &costJSON,
+		); serr != nil {
+			return nil, serr
+		}
+		u.Error = nullStrPtr(errCol)
+		u.Message = nullStrPtr(msgCol)
+		u.Duration = nullStrPtr(duration)
+		u.StartedAt = nullStrPtr(startedAt)
+		u.CompletedAt = nullStrPtr(completedAt)
+		if resJSON.Valid && resJSON.String != "" {
+			_ = json.Unmarshal([]byte(resJSON.String), &u.Result)
+		}
+		if u.Result == nil {
+			u.Result = map[string]any{}
+		}
+		if stJSON.Valid && stJSON.String != "" {
+			_ = json.Unmarshal([]byte(stJSON.String), &u.StageTimings)
+		}
+		if u.StageTimings == nil {
+			u.StageTimings = map[string]float64{}
+		}
+		if usageJSON.Valid && usageJSON.String != "" {
+			var usg imagecost.NormalizedUsage
+			if json.Unmarshal([]byte(usageJSON.String), &usg) == nil {
+				u.Usage = &usg
+			}
+		}
+		if costJSON.Valid && costJSON.String != "" {
+			var c imagecost.CostEstimate
+			if json.Unmarshal([]byte(costJSON.String), &c) == nil {
+				u.Cost = &c
+			}
+		}
+		units = append(units, &u)
+	}
+	if rerr := rows.Err(); rerr != nil {
+		return nil, rerr
+	}
+	return aggregateUnits(units), nil
+}
+
+// UnitEditSources holds one unit's decoded edit_sources_json.
+type UnitEditSources struct {
+	UnitIndex int
+	Sources   []map[string]any
+}
+
+// ImageJobUnitEditSources reads only edit_sources_json for parentJobID's units, letting mask
+// coverage and restore verification answer their questions without a full unit aggregation.
+func (s *Store) ImageJobUnitEditSources(ctx context.Context, parentJobID string) ([]UnitEditSources, error) {
+	var out []UnitEditSources
+	err := s.db.Read(ctx, func(conn *sql.Conn) error {
+		rows, qerr := conn.QueryContext(
+			ctx,
+			`SELECT unit_index, edit_sources_json FROM image_job_units WHERE parent_job_id = ? ORDER BY unit_index ASC`,
+			parentJobID,
+		)
+		if qerr != nil {
+			return qerr
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var (
+				idx int
+				raw sql.NullString
+			)
+			if serr := rows.Scan(&idx, &raw); serr != nil {
+				return serr
+			}
+			var sources []map[string]any
+			if raw.Valid && raw.String != "" {
+				_ = json.Unmarshal([]byte(raw.String), &sources)
+			}
+			out = append(out, UnitEditSources{UnitIndex: idx, Sources: sources})
+		}
+		return rows.Err()
+	}, db.WithMetricName("image_job_unit_edit_sources"))
+	return out, err
+}
+
+// GetImageJobUnitDiagnostics reads the units of parentJobID that recorded diagnostics or
+// remote checkpoint state, which is all the diagnostics endpoint needs to render.
+func (s *Store) GetImageJobUnitDiagnostics(ctx context.Context, parentJobID string) ([]*UnitRecord, error) {
+	var out []*UnitRecord
+	err := s.db.Read(ctx, func(conn *sql.Conn) error {
+		rows, qerr := conn.QueryContext(ctx,
+			`SELECT unit_id, unit_index, status, stage, message, error, attempts, recovery_count,
+				diagnostics_json, remote_json
+			FROM image_job_units
+			WHERE parent_job_id = ?
+			  AND ((diagnostics_json IS NOT NULL AND diagnostics_json != '')
+			    OR (remote_json IS NOT NULL AND remote_json != ''))
+			ORDER BY unit_index ASC`,
+			parentJobID,
+		)
+		if qerr != nil {
+			return qerr
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var (
+				u                    UnitRecord
+				stage, msg, errStr   sql.NullString
+				diagJSON, remoteJSON sql.NullString
+			)
+			if serr := rows.Scan(
+				&u.UnitID, &u.UnitIndex, &u.Status, &stage, &msg, &errStr, &u.Attempts,
+				&u.RecoveryCount, &diagJSON, &remoteJSON,
+			); serr != nil {
+				return serr
+			}
+			u.Stage = nullStrPtr(stage)
+			u.Message = nullStrPtr(msg)
+			u.Error = nullStrPtr(errStr)
+			if diagJSON.Valid && diagJSON.String != "" {
+				_ = json.Unmarshal([]byte(diagJSON.String), &u.Diagnostics)
+			}
+			if remoteJSON.Valid && remoteJSON.String != "" {
+				_ = json.Unmarshal([]byte(remoteJSON.String), &u.Remote)
+			}
+			out = append(out, &u)
+		}
+		return rows.Err()
+	}, db.WithMetricName("get_image_job_unit_diagnostics"))
+	return out, err
+}
+
+// HasActiveImageJobUnits reports whether any unit of parentJobID is still queued or running,
+// so a finishing unit can leave the parent aggregation to the last one that lands.
+func (s *Store) HasActiveImageJobUnits(ctx context.Context, parentJobID string) (bool, error) {
+	var found bool
+	err := s.db.Read(ctx, func(conn *sql.Conn) error {
+		var one int
+		qerr := conn.QueryRowContext(
+			ctx,
+			`SELECT 1 FROM image_job_units WHERE parent_job_id = ? AND status IN ('queued', 'running') LIMIT 1`,
+			parentJobID,
+		).Scan(&one)
+		if errors.Is(qerr, sql.ErrNoRows) {
+			return nil
+		}
+		if qerr != nil {
+			return qerr
+		}
+		found = true
+		return nil
+	}, db.WithMetricName("has_active_image_job_units"))
+	return found, err
+}
+
+// GetGenerateJobWithUnitAggregate reads the parent row and its unit aggregate in one read
+// transaction, which is what every parent aggregation needs and previously fetched as two.
+func (s *Store) GetGenerateJobWithUnitAggregate(ctx context.Context, parentJobID string) (*JobRecord, *UnitAggregate, error) {
+	var parent *JobRecord
+	var agg *UnitAggregate
+	err := s.db.Read(ctx, func(conn *sql.Conn) error {
+		row, err := getGenerateJobOnConn(ctx, conn, parentJobID)
+		if err != nil || row == nil {
+			parent = row
+			return err
+		}
+		parent = row
+		agg, err = aggregateUnitsForParentOnConn(ctx, conn, parentJobID)
+		return err
+	}, db.WithMetricName("get_generate_job_with_unit_aggregate"))
+	return parent, agg, err
+}
+
 // AggregateImageJobUnits reads and summarizes unit state for parentJobID.
 func (s *Store) AggregateImageJobUnits(ctx context.Context, parentJobID string) (*UnitAggregate, error) {
 	var agg *UnitAggregate
 	err := s.db.Read(ctx, func(conn *sql.Conn) error {
-		units, err := getUnitsForParentOnConn(ctx, conn, parentJobID)
-		if err != nil {
-			return err
-		}
-		agg = aggregateUnits(units)
-		return nil
+		var err error
+		agg, err = aggregateUnitsForParentOnConn(ctx, conn, parentJobID)
+		return err
 	}, db.WithMetricName("aggregate_image_job_units"))
 	return agg, err
 }
@@ -554,18 +750,17 @@ func (s *Store) FinalizeParentJobFromUnits(
 			out = cur
 			return nil
 		}
-		units, err := getUnitsForParentOnConn(ctx, conn, parentJobID)
+		agg, err := aggregateUnitsForParentOnConn(ctx, conn, parentJobID)
 		if err != nil {
 			return err
 		}
-		agg := aggregateUnits(units)
 		next := derive(cur, agg)
 		if next == nil {
 			out = cur
 			return nil
 		}
 		next.UpdatedAt = utils.UTCNow(time.Now().UTC())
-		updated, aff, err := updateGenerateJobOnConn(ctx, conn, next)
+		updated, aff, err := writeParentUpdate(ctx, conn, next, cur)
 		if err != nil {
 			return err
 		}
@@ -609,7 +804,7 @@ func (s *Store) TransitionGenerateJobToTerminal(
 			return nil
 		}
 		next.UpdatedAt = utils.UTCNow(time.Now().UTC())
-		updated, aff, err := updateGenerateJobOnConn(ctx, conn, next)
+		updated, aff, err := writeParentUpdate(ctx, conn, next, cur)
 		if err != nil {
 			return err
 		}
@@ -664,7 +859,7 @@ func (s *Store) CancelGenerateJobWithCountsTx(ctx context.Context, jobID, messag
 		next.Error = &message
 		next.CompletedAt = &now
 		next.UpdatedAt = now
-		updated, aff, uerr := updateGenerateJobOnConn(ctx, conn, &next)
+		updated, aff, uerr := writeParentUpdate(ctx, conn, &next, cur)
 		if uerr != nil {
 			return uerr
 		}

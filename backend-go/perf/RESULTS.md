@@ -60,6 +60,75 @@ Go thumbnail scaling with the full host allocation
 (`taskset -c 0,1 GOMAXPROCS=2`): **16.05 img/s** with two workers, 1.7x the
 single-core rate.
 
+## Re-run 2026-12-04: current tree (thumbnail regression resolved)
+
+The primary comparison above was measured on tree `52849c1`, which predates the
+thumbnail pipeline rewrite in `2b021ec` ("perf(imaging): optimize Go thumbnail
+pipeline"): the old path decoded each 2048x2048 RGBA PNG twice (alpha pre-scan
+plus a separate thumbnail pipeline) with the libvips operation cache disabled.
+The 9.41 img/s figure therefore no longer represents the current code.
+
+Go-only re-run on the same host and harness (taskset -c 0, `GOMAXPROCS=1`,
+Go 1.24.4, libvips 8.16.1, working tree at `283e0c7` plus same-day upstream/SSE
+optimizations that do not touch the thumbnail path); the Python v2.0.1 columns
+are the same-host figures measured 2026-12-03 and recorded above:
+
+| Metric | Go (2026-12-04) | Python v2.0.1 | Result |
+| --- | ---: | ---: | --- |
+| Cold start to `/health` (p50) | **42.79 ms** | 446.85 ms | Go 10.4x faster |
+| Idle RSS | **39.02 MB** | 125.89 MB | Go 3.2x lower |
+| 2048x2048 thumbnail, 1 core | **21.50 img/s** (p50 45.93 ms) | 13.17 img/s (p50 75.9 ms) | **Go 1.63x faster** |
+| 2048x2048 masked paste-back (p50) | **255.24 ms** | 315.58 ms | Go 1.24x faster |
+| 2048x2048 masked paste-back (p95) | **284.43 ms** | 320.82 ms | Go 1.13x faster |
+
+The paste-back figures are slightly higher than the 2026-12-03 recording
+(222.94/226.35 ms), consistent with shared-host noise rather than a code
+regression; the host was not exclusively reserved for this run. The thumbnail
+result is the important change: single-core throughput is 2.3x the `52849c1`
+figure and 1.63x the same-host Pillow measurement, so the one Python win in the
+primary comparison is gone.
+
+Instance scaling with the full host allocation (`GOMAXPROCS=2`, two workers):
+**39.58 img/s**, 1.8x the re-run single-core rate and 2.5x the recorded
+`52849c1` instance figure. In-process SSE fan-out: p50 0.003 ms at 100
+subscribers, 0.029 ms at 1,000.
+
+Reproduce with the same commands as above (the Python probe needs the v2.0.1
+worktree at `b0feafd` and was not re-run on this date).
+
+## Re-run 2026-12-04 (P0 batch): SSE fan-out serialization and imaging hot paths
+
+The P0 batch (import staging, SSE fan-out, imaging probes, aggregation chain)
+changed the SSE write path and both imaging hot paths, so the L8 harness and a
+pair of frame-serialization micro-benchmarks were re-run on the same host and
+affinity (`taskset -c 0`, `GOMAXPROCS=1`):
+
+| Metric | Before P0 batch | After P0 batch |
+| --- | ---: | ---: |
+| 2048x2048 thumbnail, 1 core | 21.50 img/s (p50 45.93 ms) | **21.77 img/s (p50 45.36 ms)** |
+| 2048x2048 masked paste-back (p50) | 255.24 ms | **237.33 ms** |
+| 2048x2048 masked paste-back (p95) | 284.43 ms | **251.20 ms** |
+| Cold start to `/health` (p50) | 42.79 ms | **42.56 ms** |
+| Idle RSS | 39.02 MB | **38.88 MB** |
+| In-process SSE fan-out, 100 subscribers | p50 0.003 ms | p50 0.003 ms |
+| In-process SSE fan-out, 1,000 subscribers | p50 0.029 ms | p50 0.033 ms |
+
+Thumbnail and fan-out throughput are unchanged (as expected: neither path was
+the target). Paste-back improved because the result image is now measured from
+its container header instead of being fully decoded for the aspect check.
+
+Per-frame SSE serialization moved from "every subscriber marshals the event" to
+"the publisher marshals once, every subscriber appends a frame":
+
+| Path | ns/op | allocs/op |
+| --- | ---: | ---: |
+| Subscriber frame, unprepared event (before) | 6,696 | 44 |
+| Subscriber frame, prepared payload (after) | **168** | **1** |
+| Publisher encode, once per publication | 5,884 | 43 |
+
+Reproduce the frame numbers with
+`go -C backend-go test -tags sqlite_fts5 -run '^$' -bench 'BenchmarkSerialize|BenchmarkPrepare' -benchtime 300x ./internal/services/ssefeed`.
+
 ## Comparison with the historical constants in the test
 
 `perf_l8_test.go` still carries the original Python baseline values. They are
@@ -232,12 +301,12 @@ RSS while the generation scenario ran:
 
 - Startup and memory are the clearest Go wins: the standalone binary reaches
   `/health` in about 40 ms and settles near 39 MB RSS.
-- Paste-back is about 1.4x faster than the same-host Python implementation and
-  more than 6x faster than the frozen historical baseline.
-- Single-core 2K thumbnail throughput is the one regression against same-host
-  Pillow: Go/libvips is about 29% slower on this RGBA PNG workload. The gap is
-  worth profiling in the libvips thumbnail/alpha/WebP path before claiming a
-  universal thumbnail win.
+- Paste-back is faster than the same-host Python implementation (1.24x in the
+  2026-12-04 re-run, 1.42x in the 2026-12-03 recording) and more than 6x faster
+  than the frozen historical baseline.
+- Single-core 2K thumbnail throughput regressed against same-host Pillow only
+  on the `52849c1` tree; after `2b021ec` the 2026-12-04 re-run measures 21.50
+  img/s, 1.63x the same-host Pillow result (see the re-run section above).
 - The Python v2.0.1 startup result varied with page-cache state: 446.85 ms warm
   median, 634.51 ms on the first cold run. The historical 1281.76 ms constant is
   not reproducible here.

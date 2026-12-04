@@ -490,12 +490,12 @@ func (s *Service) GetJobDiagnostics(ctx context.Context, jobID string) (*generat
 	if job == nil {
 		return nil, &domainerr.DomainError{Status: http.StatusNotFound, Detail: "Generation job not found"}
 	}
-	agg, err := s.store.AggregateImageJobUnits(ctx, jobID)
+	units, err := s.store.GetImageJobUnitDiagnostics(ctx, jobID)
 	if err != nil {
 		return nil, err
 	}
 	entries := make([]generation.JobUnitDiagnostics, 0)
-	for _, u := range agg.Units {
+	for _, u := range units {
 		if len(u.Diagnostics) == 0 && len(u.Remote) == 0 {
 			continue
 		}
@@ -606,12 +606,12 @@ func (s *Service) LoadJobLayerPath(ctx context.Context, jobID string, isMarkup b
 }
 
 func (s *Service) jobMaskCoverage(ctx context.Context, jobID string) (*float64, error) {
-	agg, err := s.store.AggregateImageJobUnits(ctx, jobID)
+	units, err := s.store.ImageJobUnitEditSources(ctx, jobID)
 	if err != nil {
 		return nil, err
 	}
-	for _, u := range agg.Units {
-		for _, src := range u.EditSources {
+	for _, u := range units {
+		for _, src := range u.Sources {
 			if role, _ := src["role"].(string); role == "mask" {
 				if cov, ok := src["coverage"].(float64); ok {
 					v := cov
@@ -628,13 +628,13 @@ func (s *Service) VerifyRestoreLayerSource(ctx context.Context, jobID, sourceSHA
 	if (sourceSHA256 != "") == (galleryImageID != "") {
 		return &domainerr.DomainError{Status: http.StatusBadRequest, Detail: "Provide exactly one edit source identity"}
 	}
-	agg, err := s.store.AggregateImageJobUnits(ctx, jobID)
+	units, err := s.store.ImageJobUnitEditSources(ctx, jobID)
 	if err != nil {
 		return err
 	}
 	var allSources []map[string]any
-	for _, u := range agg.Units {
-		allSources = append(allSources, u.EditSources...)
+	for _, u := range units {
+		allSources = append(allSources, u.Sources...)
 	}
 	var primary map[string]any
 	for _, src := range allSources {

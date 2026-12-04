@@ -1,6 +1,7 @@
 package upstream
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"math"
@@ -217,22 +218,22 @@ func LooksLikeJSONBody(text string) bool {
 }
 
 // ParseSSEEvents parses complete SSE text into JSON objects.
-func ParseSSEEvents(text string) ([]map[string]any, error) {
+func ParseSSEEvents(raw []byte) ([]map[string]any, error) {
 	var events []map[string]any
-	var dataLines []string
+	var data []byte
 
 	flush := func() error {
-		if len(dataLines) == 0 {
+		if len(data) == 0 {
 			return nil
 		}
-		data := strings.TrimSpace(strings.Join(dataLines, "\n"))
-		dataLines = dataLines[:0]
-		if data == "" || data == "[DONE]" {
+		payload := bytes.TrimSpace(data)
+		data = data[:0]
+		if len(payload) == 0 || bytes.Equal(payload, sseDoneMarker) {
 			return nil
 		}
 		var obj map[string]any
-		if err := json.Unmarshal([]byte(data), &obj); err != nil {
-			preview := data
+		if err := json.Unmarshal(payload, &obj); err != nil {
+			preview := payload
 			if len(preview) > 200 {
 				preview = preview[:200]
 			}
@@ -244,16 +245,24 @@ func ParseSSEEvents(text string) ([]map[string]any, error) {
 		return nil
 	}
 
-	for _, rawLine := range strings.Split(text, "\n") {
-		line := strings.TrimRight(rawLine, "\r")
-		if line == "" {
+	for len(raw) > 0 {
+		line := raw
+		if idx := bytes.IndexByte(raw, '\n'); idx >= 0 {
+			line, raw = raw[:idx], raw[idx+1:]
+		} else {
+			raw = nil
+		}
+		if len(line) > 0 && line[len(line)-1] == '\r' {
+			line = line[:len(line)-1]
+		}
+		if len(line) == 0 {
 			if err := flush(); err != nil {
 				return nil, err
 			}
 			continue
 		}
-		if strings.HasPrefix(line, "data:") {
-			dataLines = append(dataLines, strings.TrimSpace(line[5:]))
+		if bytes.HasPrefix(line, sseDataPrefix) {
+			data = appendSSEDataLine(data, line)
 		}
 	}
 	if err := flush(); err != nil {

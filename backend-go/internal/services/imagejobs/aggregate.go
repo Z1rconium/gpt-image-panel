@@ -265,12 +265,8 @@ func DeriveParentUpdate(parent *ijstore.JobRecord, agg *ijstore.UnitAggregate, o
 
 // AggregateParentImageJob inspects unit state and settles or updates the parent job row.
 func (s *Service) AggregateParentImageJob(ctx context.Context, parentJobID string, forcePublish bool) (*ijstore.JobRecord, error) {
-	parent, err := s.store.GetGenerateJob(ctx, parentJobID)
+	parent, agg, err := s.store.GetGenerateJobWithUnitAggregate(ctx, parentJobID)
 	if err != nil || parent == nil {
-		return nil, err
-	}
-	agg, err := s.store.AggregateImageJobUnits(ctx, parentJobID)
-	if err != nil {
 		return nil, err
 	}
 	for _, u := range agg.Units {

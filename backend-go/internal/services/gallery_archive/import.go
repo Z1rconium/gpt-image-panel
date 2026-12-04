@@ -3,6 +3,7 @@ package galleryarchive
 import (
 	"archive/zip"
 	"bufio"
+	"bytes"
 	"crypto/rand"
 	"encoding/json"
 	"errors"
@@ -255,10 +256,10 @@ func iterNDJSONRecords(manifest ImportZipManifest, cfg *config.Config, fn func(m
 			if len(line) > lineLimit+1 || (len(line) > lineLimit && line[len(line)-1] != '\n') {
 				return &ImportValidationError{Message: "metadata.ndjson line is too large"}
 			}
-			trimmed := strings.TrimSpace(string(line))
-			if trimmed != "" {
+			trimmed := bytes.TrimSpace(line)
+			if len(trimmed) > 0 {
 				var rec map[string]any
-				if jerr := json.Unmarshal([]byte(trimmed), &rec); jerr != nil {
+				if jerr := json.Unmarshal(trimmed, &rec); jerr != nil {
 					return &ImportValidationError{Message: "metadata.ndjson is invalid"}
 				}
 				if rec != nil {
@@ -286,173 +287,104 @@ func metadataEntryZipName(entry map[string]any, files map[string]*zip.File) stri
 	return "images/" + exported
 }
 
-func extractRawImagesFromZip(manifest ImportZipManifest, cfg *config.Config) ([]map[string]any, error) {
-	maxEntries := max(0, cfg.ImportMaxEntries)
-	if manifest.UseNDJSON {
-		var out []map[string]any
-		err := iterNDJSONRecords(manifest, cfg, func(rec map[string]any) error {
-			typ, _ := rec["type"].(string)
-			if typ != "image" {
-				return nil
-			}
-			img, ok := rec["image"].(map[string]any)
-			if !ok || img == nil {
-				return nil
-			}
-			out = append(out, img)
-			if len(out) > maxEntries {
-				return &ImportValidationError{Message: "Import metadata contains too many entries"}
-			}
-			return nil
-		})
-		return out, err
-	}
-
-	meta, err := readMetadataJSON(manifest, cfg)
-	if err != nil {
-		return nil, err
-	}
-	rawList, ok := meta["images"].([]any)
-	if !ok {
-		return nil, &ImportValidationError{Message: "metadata.json images must be a list"}
-	}
-	if len(rawList) > maxEntries {
-		return nil, &ImportValidationError{Message: "Import metadata contains too many entries"}
-	}
-	out := make([]map[string]any, 0, len(rawList))
-	for _, item := range rawList {
-		if m, ok := item.(map[string]any); ok && m != nil {
-			out = append(out, m)
-		}
-	}
-	return out, nil
+// ImportArchive is one opened and validated import ZIP. The validated manifest is reused for
+// every metadata pass so a single import never re-opens or re-validates the archive.
+type ImportArchive struct {
+	readCloser *zip.ReadCloser
+	manifest   ImportZipManifest
 }
 
-// CountImportGalleryEntries validates zipPath and counts importable images matching count_import_gallery_entries.
-func CountImportGalleryEntries(zipPath string, cfg *config.Config) (int, error) {
-	zr, err := zip.OpenReader(zipPath)
-	if err != nil {
-		return 0, &ImportValidationError{Message: "Import file must be a valid ZIP"}
-	}
-	defer func() { _ = zr.Close() }()
-
-	manifest, err := ValidateImportZip(&zr.Reader, cfg)
-	if err != nil {
-		return 0, err
-	}
-	rawImages, err := extractRawImagesFromZip(manifest, cfg)
-	if err != nil {
-		return 0, err
-	}
-
-	maxUpload := uint64(max(0, cfg.MaxFileSizeMB)) * 1024 * 1024
-	maxEntries := max(0, cfg.ImportMaxEntries)
-	maxPixels := int64(cfg.MaxImagePixels)
-	if maxPixels <= 0 {
-		maxPixels = 100_000_000
-	}
-
-	count := 0
-	seen := make(map[string]bool)
-	for _, rawEntry := range rawImages {
-		zipName := metadataEntryZipName(rawEntry, manifest.FilesByName)
-		zf, exists := manifest.FilesByName[zipName]
-		if !exists {
-			continue
-		}
-		ext := strings.ToLower(path.Ext(zipName))
-		if !media.ImageFileExtensions[ext] {
-			continue
-		}
-		if seen[zipName] {
-			return 0, &ImportValidationError{Message: "Import metadata references an image more than once"}
-		}
-		seen[zipName] = true
-		if ext == ".svg" {
-			data, err := readMemberBounded(zf, maxUpload, "Imported image is too large")
-			if err != nil {
-				return 0, err
-			}
-			if _, _, _, err := imaging.ValidateGeneratedImageBytes(data, path.Base(zipName), "image/svg+xml", int(maxUpload), maxPixels); err != nil {
-				continue
-			}
-		}
-		count++
-		if count > maxEntries {
-			return 0, &ImportValidationError{Message: "Import metadata contains too many entries"}
-		}
-	}
-	return count, nil
-}
-
-// ReadArchiveCollections reads and validates collection metadata inside zipPath.
-func ReadArchiveCollections(zipPath string, cfg *config.Config) ([]gallerystore.ExportedCollection, error) {
+// OpenImportArchive opens zipPath once and validates ZIP bomb, path, and metadata limits.
+func OpenImportArchive(zipPath string, cfg *config.Config) (*ImportArchive, error) {
 	zr, err := zip.OpenReader(zipPath)
 	if err != nil {
 		return nil, &ImportValidationError{Message: "Import file must be a valid ZIP"}
 	}
-	defer func() { _ = zr.Close() }()
-
 	manifest, err := ValidateImportZip(&zr.Reader, cfg)
 	if err != nil {
+		_ = zr.Close()
 		return nil, err
 	}
+	return &ImportArchive{readCloser: zr, manifest: manifest}, nil
+}
 
-	maxCols := max(0, cfg.ImportMaxCollections)
-	maxEntries := max(0, cfg.ImportMaxEntries)
+// Close releases the underlying ZIP reader.
+func (a *ImportArchive) Close() error {
+	return a.readCloser.Close()
+}
 
-	var rawCols []any
-	var sourceIDs []string
-	if manifest.UseNDJSON {
-		err := iterNDJSONRecords(manifest, cfg, func(rec map[string]any) error {
-			switch rec["type"] {
-			case "collection":
-				if len(rawCols) >= maxCols {
-					return &ImportValidationError{Message: "Import metadata contains too many collections"}
-				}
-				rawCols = append(rawCols, rec["collection"])
-			case "image":
-				if img, ok := rec["image"].(map[string]any); ok && img != nil {
-					if len(sourceIDs) >= maxEntries {
-						return &ImportValidationError{Message: "Import metadata contains too many entries"}
-					}
-					id, _ := img["id"].(string)
-					sourceIDs = append(sourceIDs, id)
-				}
+// iterMetadataEntries visits metadata entries in archive order for both metadata formats.
+// metadata.json is flattened into the same {"type": "collection"|"image"} record stream as
+// metadata.ndjson, and collections are visited first so invalid collection metadata still
+// fails an import before any image is staged, matching the previous two-pass behavior.
+func (a *ImportArchive) iterMetadataEntries(cfg *config.Config, fn func(rec map[string]any) error) error {
+	if a.manifest.UseNDJSON {
+		return iterNDJSONRecords(a.manifest, cfg, fn)
+	}
+	meta, err := readMetadataJSON(a.manifest, cfg)
+	if err != nil {
+		return err
+	}
+	if cVal, exists := meta["collections"]; exists && cVal != nil {
+		arr, ok := cVal.([]any)
+		if !ok {
+			return &ImportValidationError{Message: "Import collections must be a list"}
+		}
+		for _, item := range arr {
+			if err := fn(map[string]any{"type": "collection", "collection": item}); err != nil {
+				return err
 			}
-			return nil
-		})
-		if err != nil {
-			return nil, err
 		}
-	} else {
-		meta, err := readMetadataJSON(manifest, cfg)
-		if err != nil {
-			return nil, err
-		}
-		if cVal, exists := meta["collections"]; exists && cVal != nil {
-			arr, ok := cVal.([]any)
-			if !ok {
-				return nil, &ImportValidationError{Message: "Import collections must be a list"}
-			}
-			rawCols = arr
-		}
-		if imgs, ok := meta["images"].([]any); ok {
-			for _, item := range imgs {
-				if m, ok := item.(map[string]any); ok && m != nil {
-					id, _ := m["id"].(string)
-					sourceIDs = append(sourceIDs, id)
+	}
+	if imgs, ok := meta["images"].([]any); ok {
+		for _, item := range imgs {
+			if m, ok := item.(map[string]any); ok && m != nil {
+				if err := fn(map[string]any{"type": "image", "image": m}); err != nil {
+					return err
 				}
 			}
 		}
 	}
+	return nil
+}
 
-	if len(rawCols) > maxCols {
-		return nil, &ImportValidationError{Message: "Import metadata contains too many collections"}
+// importCollectionSet accumulates collection metadata and image source IDs during one pass.
+type importCollectionSet struct {
+	maxCols    int
+	maxEntries int
+	raw        []any
+	sourceIDs  []string
+}
+
+func newImportCollectionSet(cfg *config.Config) *importCollectionSet {
+	return &importCollectionSet{
+		maxCols:    max(0, cfg.ImportMaxCollections),
+		maxEntries: max(0, cfg.ImportMaxEntries),
 	}
-	if len(rawCols) > 0 {
+}
+
+func (c *importCollectionSet) addCollection(raw any) error {
+	if len(c.raw) >= c.maxCols {
+		return &ImportValidationError{Message: "Import metadata contains too many collections"}
+	}
+	c.raw = append(c.raw, raw)
+	return nil
+}
+
+func (c *importCollectionSet) addImageRecord(img map[string]any) error {
+	if len(c.sourceIDs) >= c.maxEntries {
+		return &ImportValidationError{Message: "Import metadata contains too many entries"}
+	}
+	id, _ := img["id"].(string)
+	c.sourceIDs = append(c.sourceIDs, id)
+	return nil
+}
+
+// finish validates the accumulated collections and normalizes them for restoration.
+func (c *importCollectionSet) finish() ([]gallerystore.ExportedCollection, error) {
+	if len(c.raw) > 0 {
 		seenSrc := make(map[string]bool)
-		for _, id := range sourceIDs {
+		for _, id := range c.sourceIDs {
 			if id == "" {
 				continue
 			}
@@ -463,9 +395,10 @@ func ReadArchiveCollections(zipPath string, cfg *config.Config) ([]gallerystore.
 		}
 	}
 
-	cols := make([]gallerystore.ExportedCollection, 0, len(rawCols))
+	maxEntries := c.maxEntries
+	cols := make([]gallerystore.ExportedCollection, 0, len(c.raw))
 	hasDefault := false
-	for _, rawItem := range rawCols {
+	for _, rawItem := range c.raw {
 		item, ok := rawItem.(map[string]any)
 		if !ok || item == nil {
 			return nil, &ImportValidationError{Message: "Import collection is invalid"}
@@ -529,27 +462,96 @@ func ReadArchiveCollections(zipPath string, cfg *config.Config) ([]gallerystore.
 	return cols, nil
 }
 
-// ParseImportRecords validates and materializes import records from zipPath, invoking progress updates as validation advances.
-func ParseImportRecords(
-	zipPath string,
-	cfg *config.Config,
-	progress ProgressCallback,
-) ([]gallerystore.ImportRecord, int64, int64, error) {
-	zr, err := zip.OpenReader(zipPath)
+func (a *ImportArchive) collectCollections(cfg *config.Config) (*importCollectionSet, error) {
+	set := newImportCollectionSet(cfg)
+	err := a.iterMetadataEntries(cfg, func(rec map[string]any) error {
+		switch rec["type"] {
+		case "collection":
+			return set.addCollection(rec["collection"])
+		case "image":
+			if img, ok := rec["image"].(map[string]any); ok && img != nil {
+				return set.addImageRecord(img)
+			}
+		}
+		return nil
+	})
 	if err != nil {
-		return nil, 0, 0, &ImportValidationError{Message: "Import file must be a valid ZIP"}
+		return nil, err
 	}
-	defer func() { _ = zr.Close() }()
+	return set, nil
+}
 
-	manifest, err := ValidateImportZip(&zr.Reader, cfg)
-	if err != nil {
-		return nil, 0, 0, err
-	}
-	rawImages, err := extractRawImagesFromZip(manifest, cfg)
-	if err != nil {
-		return nil, 0, 0, err
+// CountEntries counts importable images matching count_import_gallery_entries.
+func (a *ImportArchive) CountEntries(cfg *config.Config) (int, error) {
+	maxUpload := uint64(max(0, cfg.MaxFileSizeMB)) * 1024 * 1024
+	maxEntries := max(0, cfg.ImportMaxEntries)
+	maxPixels := int64(cfg.MaxImagePixels)
+	if maxPixels <= 0 {
+		maxPixels = 100_000_000
 	}
 
+	count := 0
+	seen := make(map[string]bool)
+	err := a.iterMetadataEntries(cfg, func(rec map[string]any) error {
+		img, ok := rec["image"].(map[string]any)
+		if !ok || img == nil {
+			return nil
+		}
+		zipName := metadataEntryZipName(img, a.manifest.FilesByName)
+		zf, exists := a.manifest.FilesByName[zipName]
+		if !exists {
+			return nil
+		}
+		ext := strings.ToLower(path.Ext(zipName))
+		if !media.ImageFileExtensions[ext] {
+			return nil
+		}
+		if seen[zipName] {
+			return &ImportValidationError{Message: "Import metadata references an image more than once"}
+		}
+		seen[zipName] = true
+		if ext == ".svg" {
+			data, err := readMemberBounded(zf, maxUpload, "Imported image is too large")
+			if err != nil {
+				return err
+			}
+			if _, _, _, err := imaging.ValidateGeneratedImageBytes(data, path.Base(zipName), "image/svg+xml", int(maxUpload), maxPixels); err != nil {
+				return nil
+			}
+		}
+		count++
+		if count > maxEntries {
+			return &ImportValidationError{Message: "Import metadata contains too many entries"}
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return count, nil
+}
+
+// Collections reads and validates collection metadata in one metadata pass.
+func (a *ImportArchive) Collections(cfg *config.Config) ([]gallerystore.ExportedCollection, error) {
+	set, err := a.collectCollections(cfg)
+	if err != nil {
+		return nil, err
+	}
+	return set.finish()
+}
+
+// ParsedImport holds everything one validated archive pass produced.
+type ParsedImport struct {
+	Records     []gallerystore.ImportRecord
+	Collections []gallerystore.ExportedCollection
+	Processed   int64
+	Skipped     int64
+}
+
+// Parse validates and stages every importable archive image to disk while collecting
+// collection metadata, in one metadata pass and with one image resident in memory at a time.
+// On error every staged temp file is removed again.
+func (a *ImportArchive) Parse(cfg *config.Config, progress ProgressCallback) (*ParsedImport, error) {
 	maxUpload := uint64(max(0, cfg.MaxFileSizeMB)) * 1024 * 1024
 	maxOutput := uint64(max(0, cfg.ImportMaxOutputMB)) * 1024 * 1024
 	maxEntries := max(0, cfg.ImportMaxEntries)
@@ -558,13 +560,13 @@ func ParseImportRecords(
 		maxPixels = 100_000_000
 	}
 
-	var records []gallerystore.ImportRecord
+	out := &ParsedImport{}
+	collections := newImportCollectionSet(cfg)
 	usedNames := make(map[string]bool)
 	usedIDs := make(map[string]bool)
 	seenMembers := make(map[string]bool)
 	nextSuffix := make(map[string]int)
 
-	var processedCount, importableCount, skippedCount int64
 	var outputBytes uint64
 
 	emit := func() {
@@ -573,49 +575,64 @@ func ParseImportRecords(
 				"status":          "running",
 				"stage":           "validating",
 				"message":         "Validating import archive entries",
-				"processed_count": processedCount,
-				"exported_count":  importableCount,
-				"missing_count":   skippedCount,
+				"processed_count": out.Processed,
+				"exported_count":  int64(len(out.Records)),
+				"missing_count":   out.Skipped,
 			})
 		}
 	}
 
-	for _, rawEntry := range rawImages {
-		processedCount++
-		if int(processedCount) > maxEntries {
-			return nil, 0, 0, &ImportValidationError{Message: "Import metadata contains too many entries"}
+	skip := func() error {
+		out.Skipped++
+		emit()
+		return nil
+	}
+
+	err := a.iterMetadataEntries(cfg, func(rec map[string]any) error {
+		switch rec["type"] {
+		case "collection":
+			return collections.addCollection(rec["collection"])
+		case "image":
+		default:
+			return nil
+		}
+		rawEntry, ok := rec["image"].(map[string]any)
+		if !ok || rawEntry == nil {
+			return nil
+		}
+		if err := collections.addImageRecord(rawEntry); err != nil {
+			return err
+		}
+
+		out.Processed++
+		if int(out.Processed) > maxEntries {
+			return &ImportValidationError{Message: "Import metadata contains too many entries"}
 		}
 		exportedFilename, _ := rawEntry["filename"].(string)
-		zipName := metadataEntryZipName(rawEntry, manifest.FilesByName)
-		zf, ok := manifest.FilesByName[zipName]
-		if !ok {
-			skippedCount++
-			emit()
-			continue
+		zipName := metadataEntryZipName(rawEntry, a.manifest.FilesByName)
+		zf, exists := a.manifest.FilesByName[zipName]
+		if !exists {
+			return skip()
 		}
 		ext := strings.ToLower(path.Ext(zipName))
 		if !media.ImageFileExtensions[ext] {
-			skippedCount++
-			emit()
-			continue
+			return skip()
 		}
 		if seenMembers[zipName] {
-			return nil, 0, 0, &ImportValidationError{Message: "Import metadata references an image more than once"}
+			return &ImportValidationError{Message: "Import metadata references an image more than once"}
 		}
 		seenMembers[zipName] = true
 
 		imgBytes, rerr := readMemberBounded(zf, maxUpload, "Imported image is too large")
 		if rerr != nil {
-			return nil, 0, 0, rerr
+			return rerr
 		}
 		if len(imgBytes) == 0 {
-			skippedCount++
-			emit()
-			continue
+			return skip()
 		}
 		outputBytes += uint64(len(imgBytes))
 		if outputBytes > maxOutput {
-			return nil, 0, 0, &ImportValidationError{Message: "Imported image output size exceeds limit"}
+			return &ImportValidationError{Message: "Imported image output size exceeds limit"}
 		}
 
 		checkName := exportedFilename
@@ -623,10 +640,9 @@ func ParseImportRecords(
 			checkName = zipName
 		}
 		ct := media.ImageContentTypeForFilename(zipName)
-		if _, _, _, verr := imaging.ValidateGeneratedImageBytes(imgBytes, path.Base(checkName), ct, int(maxUpload), maxPixels); verr != nil {
-			skippedCount++
-			emit()
-			continue
+		_, width, height, verr := imaging.ValidateGeneratedImageBytes(imgBytes, path.Base(checkName), ct, int(maxUpload), maxPixels)
+		if verr != nil {
+			return skip()
 		}
 
 		origBase := path.Base(strings.ReplaceAll(checkName, `\`, "/"))
@@ -657,16 +673,58 @@ func ParseImportRecords(
 		}
 		entryCopy["id"] = imageID
 		entryCopy["filename"] = fn
-		importableCount++
-		emit()
 
-		records = append(records, gallerystore.ImportRecord{
-			SourceID:   rawID,
-			Entry:      entryCopy,
-			ImageBytes: imgBytes,
-		})
+		record, serr := gallerystore.StageImportRecord(cfg, rawID, entryCopy, fn, imgBytes, width, height)
+		if serr != nil {
+			return serr
+		}
+		out.Records = append(out.Records, record)
+		emit()
+		return nil
+	})
+	if err != nil {
+		gallerystore.CleanupImportRecords(out.Records)
+		return nil, err
 	}
-	return records, processedCount, skippedCount, nil
+
+	cols, cerr := collections.finish()
+	if cerr != nil {
+		gallerystore.CleanupImportRecords(out.Records)
+		return nil, cerr
+	}
+	out.Collections = cols
+	return out, nil
+}
+
+// CountImportGalleryEntries validates zipPath and counts importable images matching count_import_gallery_entries.
+func CountImportGalleryEntries(zipPath string, cfg *config.Config) (int, error) {
+	archive, err := OpenImportArchive(zipPath, cfg)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = archive.Close() }()
+	return archive.CountEntries(cfg)
+}
+
+// ReadArchiveCollections reads and validates collection metadata inside zipPath.
+func ReadArchiveCollections(zipPath string, cfg *config.Config) ([]gallerystore.ExportedCollection, error) {
+	archive, err := OpenImportArchive(zipPath, cfg)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = archive.Close() }()
+	return archive.Collections(cfg)
+}
+
+// ParseImportArchive validates and stages one import archive in a single pass, returning both
+// the staged image records and the collection metadata the archive restores.
+func ParseImportArchive(zipPath string, cfg *config.Config, progress ProgressCallback) (*ParsedImport, error) {
+	archive, err := OpenImportArchive(zipPath, cfg)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = archive.Close() }()
+	return archive.Parse(cfg, progress)
 }
 
 // StreamUploadToTempfile writes multipart archive bytes into dir bounded by maxBytes.

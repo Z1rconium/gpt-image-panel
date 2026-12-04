@@ -69,7 +69,7 @@ func TestSSEAndChatExtraction(t *testing.T) {
 		"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\" and data:image/png;base64," + pngB64 + "\"}}],\"usage\":{\"total_tokens\":42}}\n\n" +
 		"data: [DONE]\n\n"
 
-	events, err := ParseSSEEvents(sseRaw)
+	events, err := ParseSSEEvents([]byte(sseRaw))
 	if err != nil {
 		t.Fatalf("parse sse: %v", err)
 	}
@@ -94,6 +94,39 @@ func TestSSEAndChatExtraction(t *testing.T) {
 	err = IterBoundedSSEJSONEvents(strings.NewReader(overFrame), 50, 1024, "test", func(map[string]any) error { return nil })
 	if err == nil || !strings.Contains(err.Error(), "exceeded max size") {
 		t.Fatalf("expected total size exceeded error, got %v", err)
+	}
+
+	// Incremental framing: CRLF endings, multi-line data, [DONE], EOF without trailing newline.
+	crlfStream := "event: x\r\ndata: {\"a\":\r\ndata: 1}\r\n\r\ndata: [DONE]\r\n\r\ndata: {\"b\":2}"
+	var got []map[string]any
+	err = IterBoundedSSEJSONEvents(strings.NewReader(crlfStream), 1024*1024, 1024*1024, "test", func(ev map[string]any) error {
+		got = append(got, ev)
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("crlf stream: %v", err)
+	}
+	if len(got) != 2 || got[0]["a"] != float64(1) || got[1]["b"] != float64(2) {
+		t.Fatalf("crlf stream events mismatch: %+v", got)
+	}
+
+	// Line longer than the 64KB read buffer exercises the ErrBufferFull accumulation path.
+	longPayload := strings.Repeat("x", 200*1024)
+	longFrame := "data: {\"p\":\"" + longPayload + "\"}\n\n"
+	err = IterBoundedSSEJSONEvents(strings.NewReader(longFrame), 1024*1024, 1024*1024, "test", func(ev map[string]any) error {
+		if p, _ := ev["p"].(string); p != longPayload {
+			t.Fatalf("long line payload mismatch: got %d bytes", len(p))
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("long line stream: %v", err)
+	}
+
+	// ParseSSEEvents multi-line data join and CRLF endings.
+	events, err = ParseSSEEvents([]byte("data: {\"c\":\r\ndata: 3}\r\n\r\n"))
+	if err != nil || len(events) != 1 || events[0]["c"] != float64(3) {
+		t.Fatalf("multiline data mismatch: events=%+v err=%v", events, err)
 	}
 
 	_ = base64.StdEncoding

@@ -150,7 +150,7 @@ func TestProgressBatcherPreservesPerUnitLeaseFencing(t *testing.T) {
 
 	type outcome struct {
 		idx int
-		rec *UnitRecord
+		rec *UnitLeaseState
 		err error
 	}
 	ch := make(chan outcome, 3)

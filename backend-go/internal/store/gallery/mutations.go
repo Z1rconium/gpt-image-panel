@@ -31,11 +31,17 @@ type ExportRow struct {
 	SHA256 *string
 }
 
-// ImportRecord represents one validated archive image awaiting disk promotion and DB insertion.
+// ImportRecord represents one validated archive image already staged on disk, awaiting
+// promotion to its final filename and DB insertion. TempPath ownership transfers to the
+// import batch; records that fail to import keep their TempPath for CleanupImportRecords.
 type ImportRecord struct {
-	SourceID   string
-	Entry      map[string]any
-	ImageBytes []byte
+	SourceID string
+	Entry    map[string]any
+	TempPath string
+	Bytes    int64
+	SHA256   string
+	Width    int
+	Height   int
 }
 
 func newUUIDv4() string {
@@ -832,6 +838,93 @@ func dedupeFilename(fn string, used map[string]bool, nextSuffix map[string]int) 
 	}
 }
 
+// ImportStagingDirName is the ImagesDir subdirectory where archive members are staged before
+// being renamed into place, so an interrupted import never leaves files in the gallery itself.
+const ImportStagingDirName = ".import-staging"
+
+// StaleImportStagingTTL bounds how long a staged member may survive without an import job.
+const StaleImportStagingTTL = 6 * time.Hour
+
+// ImportStagingDir returns the directory shared by import jobs for one data directory.
+func ImportStagingDir(cfg *config.Config) string {
+	return filepath.Join(cfg.ImagesDir, ImportStagingDirName)
+}
+
+// SweepStaleImportStaging removes members staged by an import that never completed and
+// returns how many files it deleted.
+func SweepStaleImportStaging(cfg *config.Config, now time.Time) int {
+	dir := ImportStagingDir(cfg)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0
+	}
+	removed := 0
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		info, ierr := entry.Info()
+		if ierr != nil || now.Sub(info.ModTime()) < StaleImportStagingTTL {
+			continue
+		}
+		if os.Remove(filepath.Join(dir, entry.Name())) == nil {
+			removed++
+		}
+	}
+	return removed
+}
+
+// StageImportRecord writes one already validated archive image into a temporary file in the
+// import staging directory and returns the record an import batch consumes. Callers must keep
+// the returned TempPath alive until ImportGalleryEntries runs and call CleanupImportRecords on
+// failure, so an import never holds whole archives in memory.
+func StageImportRecord(cfg *config.Config, sourceID string, entry map[string]any, filename string, imgBytes []byte, width, height int) (ImportRecord, error) {
+	target, ok := media.SafeImagePath(cfg.ImagesDir, filename)
+	if !ok {
+		return ImportRecord{}, fmt.Errorf("invalid image filename: %s", filename)
+	}
+	stagingDir := ImportStagingDir(cfg)
+	if err := os.MkdirAll(stagingDir, 0o755); err != nil {
+		return ImportRecord{}, err
+	}
+	ext := filepath.Ext(target)
+	stem := strings.TrimSuffix(filepath.Base(target), ext)
+	f, err := os.CreateTemp(stagingDir, "."+stem+"-*"+ext+".tmp")
+	if err != nil {
+		return ImportRecord{}, err
+	}
+	tmpName := f.Name()
+	hasher := sha256.New()
+	if _, err := f.Write(imgBytes); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpName)
+		return ImportRecord{}, err
+	}
+	hasher.Write(imgBytes)
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return ImportRecord{}, err
+	}
+	return ImportRecord{
+		SourceID: sourceID,
+		Entry:    entry,
+		TempPath: tmpName,
+		Bytes:    int64(len(imgBytes)),
+		SHA256:   hex.EncodeToString(hasher.Sum(nil)),
+		Width:    width,
+		Height:   height,
+	}, nil
+}
+
+// CleanupImportRecords removes every staged temp file the import batch did not consume.
+func CleanupImportRecords(records []ImportRecord) {
+	for _, rec := range records {
+		if rec.TempPath != "" {
+			_ = os.Remove(rec.TempPath)
+		}
+	}
+}
+
 func saveImportTempImage(cfg *config.Config, imgBytes []byte, filename string) (tmpPath, outFmt string, w, h int, err error) {
 	maxSVGBytes := max(1, cfg.MaxFileSizeMB) * 1024 * 1024
 	maxPixels := int64(cfg.MaxImagePixels)
@@ -904,7 +997,7 @@ func (s *Store) importGalleryBatch(ctx context.Context, batch []ImportRecord, im
 	}
 
 	nowStr := utils.UTCNow(time.Now().UTC())
-	for _, rec := range batch {
+	for recIdx, rec := range batch {
 		if rec.Entry == nil {
 			continue
 		}
@@ -928,26 +1021,25 @@ func (s *Store) importGalleryBatch(ctx context.Context, batch []ImportRecord, im
 		if ca, _ := norm["created_at"].(string); ca == "" {
 			norm["created_at"] = nowStr
 		}
-		sum := sha256.Sum256(rec.ImageBytes)
-		norm["bytes"] = len(rec.ImageBytes)
-		norm["sha256"] = hex.EncodeToString(sum[:])
+		if rec.TempPath == "" {
+			cleanup()
+			return 0, fmt.Errorf("import record %q has no staged image", fnVal)
+		}
+		norm["bytes"] = rec.Bytes
+		norm["sha256"] = rec.SHA256
 		delete(norm, "thumbnail_filename")
 
-		tmpPath, _, w, h, err := saveImportTempImage(cfg, rec.ImageBytes, fnVal)
-		if err != nil {
-			cleanup()
-			return 0, err
-		}
-		if w > 0 && h > 0 && norm["image_width"] == nil {
-			norm["image_width"] = w
-			norm["image_height"] = h
+		if rec.Width > 0 && rec.Height > 0 && norm["image_width"] == nil {
+			norm["image_width"] = rec.Width
+			norm["image_height"] = rec.Height
 		}
 		items = append(items, preparedItem{
 			sourceID: rec.SourceID,
 			entry:    norm,
-			tmpPath:  tmpPath,
+			tmpPath:  rec.TempPath,
 			filename: fnVal,
 		})
+		batch[recIdx].TempPath = "" // staged file ownership moved into items
 	}
 	if len(items) == 0 {
 		return 0, nil

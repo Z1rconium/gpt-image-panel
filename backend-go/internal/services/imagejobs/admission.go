@@ -194,11 +194,13 @@ func validateAsyncProviderCapabilities(
 	if apipaths.NormalizeProviderKind(preset.ProviderKind) != apipaths.ProviderKindAsyncJSON {
 		return nil
 	}
-	caps := provider.ProviderCapabilitiesFromRaw(preset.ProviderConfig)
 	resolved, err := provider.ResolveProviderConfig(preset.ProviderConfig)
 	if err != nil {
 		return &domainerr.DomainError{Status: http.StatusUnprocessableEntity, Detail: err.Error(), Err: err}
 	}
+	// ProviderCapabilitiesFromRaw would resolve the same config a second time;
+	// the resolved snapshot already carries identical capabilities.
+	caps := resolved.Capabilities
 	var activeVars map[string]bool
 	if operation == "edit" {
 		if resolved.EditSubmit != nil {

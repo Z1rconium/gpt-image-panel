@@ -411,6 +411,17 @@ static int img_vips_encode_raster(const void *pixels, size_t len, int w, int h, 
 		rc = vips_pngsave_buffer(img, out_buf, out_len, "compression", quality, NULL);
 		break;
 	case 1: // jpeg
+		if (vips_image_get_bands(img) == 4) {
+			// JPEG cannot carry alpha; drop the band in vips instead of
+			// rebuilding an RGB copy on the caller side.
+			VipsImage *rgb = NULL;
+			if (vips_extract_band(img, &rgb, 0, "n", 3, NULL) != 0) {
+				g_object_unref(img);
+				return -1;
+			}
+			g_object_unref(img);
+			img = rgb;
+		}
 		rc = vips_jpegsave_buffer(img, out_buf, out_len, "Q", quality, NULL);
 		break;
 	case 2: // webp lossy
@@ -427,7 +438,7 @@ static int img_vips_encode_raster(const void *pixels, size_t len, int w, int h, 
 	return rc;
 }
 
-static int img_vips_probe_header(const void *buf, size_t len, int64_t max_pixels, int *out_w, int *out_h, int *out_n_pages, int *out_has_alpha) {
+static int img_vips_probe_header(const void *buf, size_t len, int64_t max_pixels, int *out_w, int *out_h, int *out_n_pages, int *out_has_alpha, int *out_orientation) {
 	VipsImage *probe = vips_image_new_from_buffer(buf, len, "", "access", VIPS_ACCESS_SEQUENTIAL, NULL);
 	if (probe == NULL) {
 		return -1;
@@ -436,6 +447,12 @@ static int img_vips_probe_header(const void *buf, size_t len, int64_t max_pixels
 	int h = vips_image_get_height(probe);
 	int n_pages = vips_image_get_n_pages(probe);
 	int has_alpha = vips_image_hasalpha(probe) ? 1 : 0;
+	int orient = 1;
+	if (vips_image_get_typeof(probe, VIPS_META_ORIENTATION) != 0) {
+		if (vips_image_get_int(probe, VIPS_META_ORIENTATION, &orient) != 0 || orient < 1 || orient > 8) {
+			orient = 1;
+		}
+	}
 	g_object_unref(probe);
 	if (w <= 0 || h <= 0 || (max_pixels > 0 && (int64_t)w * (int64_t)h > max_pixels)) {
 		vips_error("imaging", "image exceeds pixel safety limit");
@@ -445,6 +462,7 @@ static int img_vips_probe_header(const void *buf, size_t len, int64_t max_pixels
 	*out_h = h;
 	*out_n_pages = n_pages > 0 ? n_pages : 1;
 	*out_has_alpha = has_alpha;
+	*out_orientation = orient;
 	return 0;
 }
 
@@ -723,17 +741,6 @@ func EncodeRaster(pixels []byte, w, h, bands int, format string, quality int, lo
 		}
 	case "jpeg":
 		fmtCode = 1
-		if bands == 4 {
-			// Strip alpha if caller explicitly passes RGBA for JPEG
-			rgb := make([]byte, w*h*3)
-			for i := 0; i < w*h; i++ {
-				rgb[i*3] = pixels[i*4]
-				rgb[i*3+1] = pixels[i*4+1]
-				rgb[i*3+2] = pixels[i*4+2]
-			}
-			pixels = rgb
-			bands = 3
-		}
 		if quality <= 0 {
 			quality = 95
 		}
@@ -792,15 +799,31 @@ func AutorotateDecodeRGBA(src []byte, maxPixels int64) (DecodedImage, error) {
 	return decodeRGBAWithOpts(src, maxPixels, true)
 }
 
-// ProbeHeader inspects image dimensions, page count, and alpha flag via libvips without full pixel decode.
-func ProbeHeader(src []byte, maxPixels int64) (w, h, nPages int, hasAlpha bool, err error) {
+// HeaderInfo describes image metadata read from the container header, without decoding pixels.
+type HeaderInfo struct {
+	W, H        int // stored (pre-EXIF-rotation) dimensions
+	Pages       int
+	HasAlpha    bool
+	Orientation int // EXIF orientation 1..8, 1 when absent
+}
+
+// UprightSize returns the dimensions after EXIF autorotation (orientations 5-8 swap axes).
+func (hi HeaderInfo) UprightSize() (int, int) {
+	if hi.Orientation >= 5 && hi.Orientation <= 8 {
+		return hi.H, hi.W
+	}
+	return hi.W, hi.H
+}
+
+// ProbeHeader inspects image dimensions, page count, alpha flag and EXIF orientation via libvips without full pixel decode.
+func ProbeHeader(src []byte, maxPixels int64) (HeaderInfo, error) {
 	if err := InitVips(); err != nil {
-		return 0, 0, 0, false, err
+		return HeaderInfo{}, err
 	}
 	if len(src) == 0 {
-		return 0, 0, 0, false, fmt.Errorf("empty image buffer")
+		return HeaderInfo{}, fmt.Errorf("empty image buffer")
 	}
-	var cw, ch, cpages, calpha C.int
+	var cw, ch, cpages, calpha, corient C.int
 	rc := C.img_vips_probe_header(
 		unsafe.Pointer(&src[0]),
 		C.size_t(len(src)),
@@ -809,13 +832,20 @@ func ProbeHeader(src []byte, maxPixels int64) (w, h, nPages int, hasAlpha bool, 
 		&ch,
 		&cpages,
 		&calpha,
+		&corient,
 	)
 	if rc != 0 {
 		msg := C.GoString(C.img_vips_last_error())
 		C.img_vips_clear_error()
-		return 0, 0, 0, false, fmt.Errorf("probe failed (%d): %s", int(rc), msg)
+		return HeaderInfo{}, fmt.Errorf("probe failed (%d): %s", int(rc), msg)
 	}
-	return int(cw), int(ch), int(cpages), calpha != 0, nil
+	return HeaderInfo{
+		W:           int(cw),
+		H:           int(ch),
+		Pages:       int(cpages),
+		HasAlpha:    calpha != 0,
+		Orientation: int(corient),
+	}, nil
 }
 
 // ResizeRGBA resizes an RGBA UCHAR pixel buffer to dstW x dstH using Lanczos3.

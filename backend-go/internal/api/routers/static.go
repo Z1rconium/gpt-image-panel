@@ -19,6 +19,7 @@ import (
 
 	"golang.org/x/mod/semver"
 	"golang.org/x/net/proxy"
+	"golang.org/x/sync/singleflight"
 
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/api/middleware"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/config"
@@ -62,8 +63,9 @@ type StaticHandler struct {
 	rawVersionFmt string
 	httpClientFn  func(cfg *config.Config) *http.Client
 
-	cacheMu     sync.Mutex
-	latestCache map[string]versionCacheEntry
+	cacheMu      sync.Mutex
+	latestCache  map[string]versionCacheEntry
+	latestFlight singleflight.Group
 }
 
 // StaticOption configures StaticHandler.
@@ -287,6 +289,8 @@ func (s *StaticHandler) fetchBranchVersionText(ctx context.Context, cfg *config.
 }
 
 // LatestVersion handles GET /api/version/latest with process-level TTL caching.
+// A singleflight collapses concurrent cache misses into one upstream fetch and
+// keeps network I/O out of the cache mutex.
 func (s *StaticHandler) LatestVersion(w http.ResponseWriter, r *http.Request) {
 	cfg := s.cfgStore.Load()
 	if !cfg.EnableVersionCheck || cfg.GitHubRepo == "" {
@@ -298,46 +302,70 @@ func (s *StaticHandler) LatestVersion(w http.ResponseWriter, r *http.Request) {
 	currentVersion := cfg.ReadAppVersion(s.getenv)
 	cacheTTL := time.Duration(cfg.VersionCheckCacheSeconds) * time.Second
 
-	s.cacheMu.Lock()
-	now := s.nowFn()
-	if entry, ok := s.latestCache[repo]; ok && now.Sub(entry.fetchedAt) < cacheTTL {
-		s.cacheMu.Unlock()
-		latest := entry.latest
-		checkedAt := entry.checkedAt
-		middleware.WriteJSON(w, http.StatusOK, LatestVersionResponse{
-			LatestVersion: &latest,
-			HasUpdate:     compareVersions(latest, currentVersion) > 0,
-			CheckedAt:     &checkedAt,
-		})
+	if entry, ok := s.cachedLatest(repo, cacheTTL); ok {
+		s.writeLatestVersion(w, entry, currentVersion)
 		return
 	}
 
-	client := s.httpClientFn(cfg)
-	latest := s.fetchLatestReleaseVersion(r.Context(), cfg, client, repo)
-	if latest == "" {
-		latest = s.fetchBranchVersionText(r.Context(), cfg, client, repo)
-	}
-	var checkedAt string
-	if latest != "" {
-		checkedAt = utils.UTCNow(s.nowFn())
-		s.latestCache[repo] = versionCacheEntry{
-			fetchedAt: s.nowFn(),
-			latest:    latest,
-			checkedAt: checkedAt,
+	// The fetch runs detached from any single request context so every caller
+	// shares one bounded flight; http.Client.Timeout bounds each hop anyway.
+	fetchCtx, cancel := context.WithTimeout(context.Background(), s.versionFetchBudget(cfg))
+	defer cancel()
+	v, _, _ := s.latestFlight.Do(repo, func() (any, error) {
+		// Another flight may have refreshed the cache while we waited.
+		if entry, ok := s.cachedLatest(repo, cacheTTL); ok {
+			return entry, nil
 		}
-	}
-	s.cacheMu.Unlock()
-
-	if latest == "" {
+		client := s.httpClientFn(cfg)
+		latest := s.fetchLatestReleaseVersion(fetchCtx, cfg, client, repo)
+		if latest == "" {
+			latest = s.fetchBranchVersionText(fetchCtx, cfg, client, repo)
+		}
+		entry := versionCacheEntry{latest: latest}
+		if latest != "" {
+			entry.checkedAt = utils.UTCNow(s.nowFn())
+			entry.fetchedAt = s.nowFn()
+			s.cacheMu.Lock()
+			s.latestCache[repo] = entry
+			s.cacheMu.Unlock()
+		}
+		return entry, nil
+	})
+	entry, _ := v.(versionCacheEntry)
+	if entry.latest == "" {
 		middleware.WriteJSON(w, http.StatusOK, LatestVersionResponse{})
 		return
 	}
+	s.writeLatestVersion(w, entry, currentVersion)
+}
 
+func (s *StaticHandler) cachedLatest(repo string, ttl time.Duration) (versionCacheEntry, bool) {
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	entry, ok := s.latestCache[repo]
+	if !ok || s.nowFn().Sub(entry.fetchedAt) >= ttl {
+		return versionCacheEntry{}, false
+	}
+	return entry, true
+}
+
+func (s *StaticHandler) writeLatestVersion(w http.ResponseWriter, entry versionCacheEntry, currentVersion string) {
+	latest := entry.latest
+	checkedAt := entry.checkedAt
 	middleware.WriteJSON(w, http.StatusOK, LatestVersionResponse{
 		LatestVersion: &latest,
 		HasUpdate:     compareVersions(latest, currentVersion) > 0,
 		CheckedAt:     &checkedAt,
 	})
+}
+
+func (s *StaticHandler) versionFetchBudget(cfg *config.Config) time.Duration {
+	timeout := time.Duration(cfg.VersionCheckTimeoutSecs * float64(time.Second))
+	if timeout <= 0 {
+		timeout = 3 * time.Second
+	}
+	// Release lookup plus the raw-VERSION fallback run sequentially.
+	return 2*timeout + time.Second
 }
 
 func (s *StaticHandler) useEmbedded(cfg *config.Config) bool {

@@ -2,12 +2,14 @@ package galleryjobs
 
 import (
 	"context"
+	"log/slog"
 	"math"
 	"strconv"
 
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/utils"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/services/gallery_archive"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/coordination"
+	gallerystore "github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/gallery"
 )
 
 // ReserveImportJob reserves capacity and inserts a queued "import" job in gallery_jobs.
@@ -86,16 +88,13 @@ func (s *Service) RunImportJob(ctx context.Context, job *coordination.GalleryJob
 		"progress": 5,
 	}, leaseOwner, "prepare_gallery_import_job")
 
-	collections, err := galleryarchive.ReadArchiveCollections(trustedPath, cfg)
-	if err != nil {
-		errMsg := s.redactError(err)
-		s.updateAndPublish(ctx, job.JobID, s.TerminalUpdate("error", "error", "Gallery import failed", &errMsg, map[string]any{
-			"requested_count": requestedCount,
-		}), leaseOwner, "fail_gallery_import_job")
-		return nil
+	// A crashed earlier import may have left staged members behind; only one import job runs
+	// at a time, so anything past the TTL is guaranteed to be abandoned.
+	if swept := gallerystore.SweepStaleImportStaging(cfg, timeNowUTC()); swept > 0 && s.logger != nil {
+		s.logger.Info("Swept stale gallery import staging files", slog.Int("count", swept))
 	}
 
-	records, _, parsedSkipped, err := galleryarchive.ParseImportRecords(trustedPath, cfg, func(u map[string]any) {
+	parsed, err := galleryarchive.ParseImportArchive(trustedPath, cfg, func(u map[string]any) {
 		if n, ok := u["processed_count"].(int64); ok {
 			processedCount = n
 		}
@@ -118,6 +117,11 @@ func (s *Service) RunImportJob(ctx context.Context, job *coordination.GalleryJob
 		}), leaseOwner, "fail_gallery_import_job")
 		return nil
 	}
+	// Any staged temp file the import does not promote must not survive the job.
+	defer gallerystore.CleanupImportRecords(parsed.Records)
+	collections := parsed.Collections
+	records := parsed.Records
+	parsedSkipped := parsed.Skipped
 
 	hasCollectionItems := false
 	for _, col := range collections {

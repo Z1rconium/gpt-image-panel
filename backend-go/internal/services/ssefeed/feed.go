@@ -4,6 +4,7 @@ import (
 	"context"
 	"log/slog"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/config"
@@ -13,10 +14,20 @@ import (
 const DefaultQueueMaxsize = 20
 
 // Event represents an internal keyed SSE message (Missing=true closes subscriber streams).
+//
+// Publishers fill Payload/Digest/Version once (see KeyedFeed.Publish) so that every
+// subscriber writes the same bytes without re-encoding Data; a zero Version means the
+// event was not produced by a feed and subscribers must encode it themselves.
 type Event struct {
 	Event   string
 	Data    any
 	Missing bool
+	// Payload is the JSON-encoded Data, produced once per publication.
+	Payload []byte
+	// Digest identifies Payload content for subscriber-side frame deduplication.
+	Digest uint64
+	// Version is the feed-wide publication sequence number.
+	Version uint64
 }
 
 // KeyedFeed manages per-process keyed subscribers and a lazy cross-worker SQLite edge poller.
@@ -35,6 +46,7 @@ type KeyedFeed struct {
 	topology      *InstanceTopology
 	pollerRunning bool
 	pollerWg      sync.WaitGroup
+	version       atomic.Uint64
 }
 
 // SetTopology attaches an InstanceTopology tracker to switch between in-process bus and SQLite polling.
@@ -143,11 +155,31 @@ func (f *KeyedFeed) Wait() {
 	f.pollerWg.Wait()
 }
 
+// Prepare encodes ev once for all subscribers: payload, content digest and sequence version.
+func (f *KeyedFeed) Prepare(ev Event) Event {
+	if ev.Missing {
+		return ev
+	}
+	if ev.Version == 0 {
+		ev.Version = f.version.Add(1)
+	}
+	if ev.Payload == nil && ev.Data != nil {
+		if payload, err := EncodeEventPayload(ev.Data); err == nil {
+			ev.Payload = payload
+		}
+	}
+	if ev.Payload != nil && ev.Digest == 0 {
+		ev.Digest = PayloadDigest(ev.Payload)
+	}
+	return ev
+}
+
 // Publish pushes an event immediately to all in-process subscribers of key.
 func (f *KeyedFeed) Publish(key string, ev Event) {
 	if f.metrics != nil {
 		f.metrics.Increment("sse.inprocess_bus.published", 1)
 	}
+	ev = f.Prepare(ev)
 	f.mu.Lock()
 	set := f.subscribers[key]
 	targets := make([]chan Event, 0, len(set))
@@ -251,6 +283,7 @@ func (f *KeyedFeed) runPoller(ctx context.Context) {
 			if prev, seen := lastEdges[k]; !seen || prev != edgeVal {
 				ev, err := f.readEvent(ctx, k)
 				if err == nil {
+					ev = f.Prepare(ev)
 					for _, ch := range snap[k] {
 						publishChan(ch, ev)
 					}

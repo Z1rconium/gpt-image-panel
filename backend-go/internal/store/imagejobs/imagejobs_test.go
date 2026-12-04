@@ -195,3 +195,111 @@ func TestClaimRenewLeaseFencingAndCheckpointRecovery(t *testing.T) {
 		t.Fatalf("terminal parent must be write-once, wroteAgain=%v err=%v", wroteAgain, err)
 	}
 }
+
+func TestAggregateProjectionMatchesFullUnitRead(t *testing.T) {
+	t.Parallel()
+	store, database := openTestImageJobsStore(t)
+	ctx := context.Background()
+
+	parent := &JobRecord{JobID: "job-agg", Status: "queued"}
+	_, units, err := store.EnqueueImageJob(ctx, parent, "edit", map[string]any{"prompt": "hi"}, 3, "p1", "Default", "/v1/images/generations", nil, 0, 10, 10, 800)
+	if err != nil || len(units) != 3 {
+		t.Fatalf("enqueue job-agg: len=%d err=%v", len(units), err)
+	}
+
+	resultJSON := `{"images":[{"image_id":"img-1","image_url":"/api/images/img-1.png","image_width":1024,"image_height":1024,"completed_at":"2026-01-01T00:00:01+00:00"}]}`
+	sourcesJSON := `[{"role":"mask","coverage":0.42}]`
+	now := "2026-01-01T00:00:02+00:00"
+	if err := database.WriteTx(ctx, func(conn *sql.Conn) error {
+		stmts := []struct {
+			sql  string
+			args []any
+		}{
+			{`UPDATE image_job_units SET status='success', stage='completed', result_json=?, stage_timings_json='{"waiting_for_api":1.5}',
+				usage_json='{"input_tokens":10,"output_tokens":20,"total_tokens":30,"available":true}', cost_json='{"currency":"usd","estimated_cost_usd":0.5,"complete":true}',
+				duration='1.20s', started_at=?, completed_at=?, edit_sources_json=?
+				WHERE unit_id=?`,
+				[]any{resultJSON, now, now, sourcesJSON, units[0].UnitID}},
+			{`UPDATE image_job_units SET status='error', error='boom', message='failed', completed_at=?, edit_sources_json=?
+				WHERE unit_id=?`,
+				[]any{now, sourcesJSON, units[1].UnitID}},
+			{`UPDATE image_job_units SET status='running', stage='waiting_for_api' WHERE unit_id=?`,
+				[]any{units[2].UnitID}},
+		}
+		for _, st := range stmts {
+			if _, err := conn.ExecContext(ctx, st.sql, st.args...); err != nil {
+				return err
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("seed units: %v", err)
+	}
+
+	projected, err := store.AggregateImageJobUnits(ctx, "job-agg")
+	if err != nil {
+		t.Fatalf("AggregateImageJobUnits: %v", err)
+	}
+	fullUnits, err := store.GetUnitsForParent(ctx, "job-agg")
+	if err != nil {
+		t.Fatalf("GetUnitsForParent: %v", err)
+	}
+	full := aggregateUnits(fullUnits)
+
+	if projected.Total != full.Total || projected.Completed != full.Completed ||
+		projected.SuccessCount != full.SuccessCount || projected.FailureCount != full.FailureCount ||
+		projected.RunningCount != full.RunningCount || projected.QueuedCount != full.QueuedCount ||
+		projected.AllTerminal != full.AllTerminal {
+		t.Fatalf("counters differ: projected=%+v full=%+v", projected, full)
+	}
+	if len(projected.Images) != len(full.Images) || projected.Images[0].ImageID != full.Images[0].ImageID {
+		t.Fatalf("images differ: projected=%+v full=%+v", projected.Images, full.Images)
+	}
+	if len(projected.Failures) != len(full.Failures) || projected.Failures[0].UnitIndex != full.Failures[0].UnitIndex {
+		t.Fatalf("failures differ: projected=%+v full=%+v", projected.Failures, full.Failures)
+	}
+	if projected.Failures[0].Error == nil || *projected.Failures[0].Error != "boom" {
+		t.Fatalf("failure error not projected: %+v", projected.Failures[0])
+	}
+	if projected.StageTimings["waiting_for_api"] != full.StageTimings["waiting_for_api"] {
+		t.Fatalf("stage timings differ: projected=%+v full=%+v", projected.StageTimings, full.StageTimings)
+	}
+	if projected.Usage == nil || full.Usage == nil || projected.Usage.TotalTokens == nil || full.Usage.TotalTokens == nil ||
+		*projected.Usage.TotalTokens != *full.Usage.TotalTokens {
+		t.Fatalf("usage differs: projected=%+v full=%+v", projected.Usage, full.Usage)
+	}
+	if projected.Cost == nil || full.Cost == nil || *projected.Cost.EstimatedCostUSD != *full.Cost.EstimatedCostUSD {
+		t.Fatalf("cost differs: projected=%+v full=%+v", projected.Cost, full.Cost)
+	}
+	for i := range full.Units {
+		if projected.Units[i].UnitIndex != full.Units[i].UnitIndex || projected.Units[i].Status != full.Units[i].Status {
+			t.Fatalf("unit %d differs: projected=%+v full=%+v", i, projected.Units[i], full.Units[i])
+		}
+	}
+
+	if active, err := store.HasActiveImageJobUnits(ctx, "job-agg"); err != nil || !active {
+		t.Fatalf("HasActiveImageJobUnits=(%v,%v) want true while one unit runs", active, err)
+	}
+	if err := database.WriteTx(ctx, func(conn *sql.Conn) error {
+		_, err := conn.ExecContext(ctx, `UPDATE image_job_units SET status='success' WHERE parent_job_id='job-agg' AND status='running'`)
+		return err
+	}); err != nil {
+		t.Fatalf("finish last unit: %v", err)
+	}
+	if active, err := store.HasActiveImageJobUnits(ctx, "job-agg"); err != nil || active {
+		t.Fatalf("HasActiveImageJobUnits=(%v,%v) want false once every unit is terminal", active, err)
+	}
+
+	parentRow, combined, err := store.GetGenerateJobWithUnitAggregate(ctx, "job-agg")
+	if err != nil || parentRow == nil || combined == nil {
+		t.Fatalf("GetGenerateJobWithUnitAggregate=(%v,%v,%v)", parentRow, combined, err)
+	}
+	// The combined read runs after the last unit landed, so it must match a fresh aggregation.
+	refreshed, err := store.AggregateImageJobUnits(ctx, "job-agg")
+	if err != nil {
+		t.Fatalf("AggregateImageJobUnits after completion: %v", err)
+	}
+	if combined.Total != refreshed.Total || combined.SuccessCount != refreshed.SuccessCount || !combined.AllTerminal {
+		t.Fatalf("combined aggregate differs: %+v vs %+v", combined, refreshed)
+	}
+}

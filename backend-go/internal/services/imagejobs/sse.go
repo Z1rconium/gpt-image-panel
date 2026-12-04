@@ -54,8 +54,12 @@ func (s *Service) StreamGenerateJobs(ctx context.Context, clientIP string, w htt
 	}
 
 	setSSEHeaders(w)
-	lastPayload := jsonPayloadKey(initialJobs)
-	frame, err := ssefeed.SerializeSSEEvent("jobs", initialJobs, nil)
+	initialPayload, err := ssefeed.EncodeEventPayload(initialJobs)
+	if err != nil {
+		return err
+	}
+	lastDigest := ssefeed.PayloadDigest(initialPayload)
+	frame, err := ssefeed.SerializeSSEEventWithPayload("jobs", initialJobs, initialPayload, nil)
 	if err != nil {
 		return err
 	}
@@ -84,8 +88,8 @@ func (s *Service) StreamGenerateJobs(ctx context.Context, clientIP string, w htt
 			}
 			switch ev.Event {
 			case "job":
-				if job, ok := ev.Data.(generation.GenerateJobStatus); ok {
-					b, serr := ssefeed.SerializeSSEEvent("job", job, nil)
+				if _, ok := ev.Data.(generation.GenerateJobStatus); ok {
+					b, serr := ssefeed.SerializeEventFrame(ev)
 					if serr != nil {
 						return serr
 					}
@@ -94,16 +98,19 @@ func (s *Service) StreamGenerateJobs(ctx context.Context, clientIP string, w htt
 					}
 				}
 			case "jobs":
-				jobs, _ := ev.Data.([]generation.GenerateJobStatus)
-				if jobs == nil {
-					jobs = []generation.GenerateJobStatus{}
+				if jobs, ok := ev.Data.([]generation.GenerateJobStatus); !ok || jobs == nil {
+					ev.Data = []generation.GenerateJobStatus{}
+					ev.Payload = nil
 				}
-				key := jsonPayloadKey(jobs)
-				if key == lastPayload {
+				digest, derr := ev.FrameDigest()
+				if derr != nil {
+					return derr
+				}
+				if digest == lastDigest {
 					continue
 				}
-				lastPayload = key
-				b, serr := ssefeed.SerializeSSEEvent("jobs", jobs, nil)
+				lastDigest = digest
+				b, serr := ssefeed.SerializeEventFrame(ev)
 				if serr != nil {
 					return serr
 				}
@@ -158,8 +165,12 @@ func (s *Service) StreamGenerateJob(ctx context.Context, jobID, clientIP string,
 	}
 
 	setSSEHeaders(w)
-	lastPayload := jsonPayloadKey(current)
-	frame, err := ssefeed.SerializeSSEEvent("job", current, nil)
+	initialPayload, err := ssefeed.EncodeEventPayload(current)
+	if err != nil {
+		return err
+	}
+	lastDigest := ssefeed.PayloadDigest(initialPayload)
+	frame, err := ssefeed.SerializeSSEEventWithPayload("job", current, initialPayload, nil)
 	if err != nil {
 		return err
 	}
@@ -200,8 +211,8 @@ func (s *Service) StreamGenerateJob(ctx context.Context, jobID, clientIP string,
 			}
 			switch ev.Event {
 			case "preview":
-				if pf, ok := ev.Data.(PreviewFrame); ok {
-					b, perr := ssefeed.SerializeSSEEvent("preview", pf, nil)
+				if _, ok := ev.Data.(PreviewFrame); ok {
+					b, perr := ssefeed.SerializeEventFrame(ev)
 					if perr == nil {
 						if err := writeSSEBytes(w, conn, b); err != nil {
 							return nil
@@ -213,12 +224,15 @@ func (s *Service) StreamGenerateJob(ctx context.Context, jobID, clientIP string,
 				if !ok {
 					continue
 				}
-				key := jsonPayloadKey(job)
-				if key == lastPayload {
+				digest, derr := ev.FrameDigest()
+				if derr != nil {
+					return derr
+				}
+				if digest == lastDigest {
 					continue
 				}
-				lastPayload = key
-				b, jerr := ssefeed.SerializeSSEEvent("job", job, nil)
+				lastDigest = digest
+				b, jerr := ssefeed.SerializeEventFrame(ev)
 				if jerr != nil {
 					return jerr
 				}

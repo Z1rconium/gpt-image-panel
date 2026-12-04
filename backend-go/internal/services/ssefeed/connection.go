@@ -2,7 +2,9 @@ package ssefeed
 
 import (
 	"context"
-	"fmt"
+	"encoding/json"
+	"hash/fnv"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -282,14 +284,82 @@ func (c *Connection) Close(ctx context.Context) {
 	c.limiter.Release(ctx, lease)
 }
 
-// SerializeSSEEvent formats one SSE event block using MarshalNoEscapeHTML.
-func SerializeSSEEvent(eventName string, data any, eventID *int64) ([]byte, error) {
+// EncodeEventPayload encodes SSE data exactly as the wire frames do.
+func EncodeEventPayload(data any) ([]byte, error) {
 	payload, err := utils.MarshalNoEscapeHTML(data)
 	if err != nil {
-		return nil, err
+		return json.Marshal(data)
 	}
+	return payload, nil
+}
+
+// PayloadDigest returns the content digest used to deduplicate SSE frames.
+func PayloadDigest(payload []byte) uint64 {
+	h := fnv.New64a()
+	_, _ = h.Write(payload)
+	return h.Sum64()
+}
+
+// SerializeSSEEvent formats one SSE event block, encoding data once for this frame.
+func SerializeSSEEvent(eventName string, data any, eventID *int64) ([]byte, error) {
+	var payload []byte
+	if data != nil {
+		var err error
+		if payload, err = EncodeEventPayload(data); err != nil {
+			return nil, err
+		}
+	} else {
+		payload = []byte("null")
+	}
+	return serializeSSEFrame(eventName, payload, eventID), nil
+}
+
+// SerializeEventFrame formats a published Event, reusing the payload the publisher encoded once.
+func SerializeEventFrame(ev Event) ([]byte, error) {
+	return SerializeSSEEventWithPayload(ev.Event, ev.Data, ev.Payload, nil)
+}
+
+// SerializeSSEEventWithPayload formats one SSE event block from an already encoded payload,
+// encoding data only when payload is nil.
+func SerializeSSEEventWithPayload(eventName string, data any, payload []byte, eventID *int64) ([]byte, error) {
+	if payload == nil {
+		return SerializeSSEEvent(eventName, data, eventID)
+	}
+	return serializeSSEFrame(eventName, payload, eventID), nil
+}
+
+// FrameDigest returns the content digest of the event's data for frame deduplication,
+// encoding Data only when the publisher did not pre-encode it.
+func (ev Event) FrameDigest() (uint64, error) {
+	if ev.Payload != nil {
+		return ev.Digest, nil
+	}
+	if ev.Data == nil {
+		return PayloadDigest([]byte("null")), nil
+	}
+	payload, err := EncodeEventPayload(ev.Data)
+	if err != nil {
+		return 0, err
+	}
+	return PayloadDigest(payload), nil
+}
+
+// serializeSSEFrame appends one "event:/data:" block into a single allocation.
+func serializeSSEFrame(eventName string, payload []byte, eventID *int64) []byte {
+	size := len(eventName) + len(payload) + len("event: \ndata: \n\n")
 	if eventID != nil {
-		return []byte(fmt.Sprintf("id: %d\nevent: %s\ndata: %s\n\n", *eventID, eventName, string(payload))), nil
+		size += len("id: \n") + 20
 	}
-	return []byte(fmt.Sprintf("event: %s\ndata: %s\n\n", eventName, string(payload))), nil
+	frame := make([]byte, 0, size)
+	if eventID != nil {
+		frame = append(frame, "id: "...)
+		frame = strconv.AppendInt(frame, *eventID, 10)
+		frame = append(frame, '\n')
+	}
+	frame = append(frame, "event: "...)
+	frame = append(frame, eventName...)
+	frame = append(frame, "\ndata: "...)
+	frame = append(frame, payload...)
+	frame = append(frame, "\n\n"...)
+	return frame
 }

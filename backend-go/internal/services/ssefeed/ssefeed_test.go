@@ -233,11 +233,14 @@ func TestKeyedFeedInProcessBusAndMultiInstanceFallback(t *testing.T) {
 		t.Fatal("expected SQLite edge polling to resume in multi-instance mode")
 	}
 
-	// Rollback switch GO_SSE_INPROCESS_BUS=false forces SQLite polling even in single-instance mode.
-	topo.UpdateOtherWorkers(0)
+	// Rollback switch GO_SSE_INPROCESS_BUS=false forces SQLite polling even in single-instance
+	// mode. Swap the config before returning to single-instance mode: the topology change wakes
+	// the poller, and a poller that observes the wake-up first parks in its 5s in-process-bus
+	// sleep without ever seeing this rollback.
 	offCfg := cfgStore.Load().Clone()
 	offCfg.GoSSEInProcessBus = false
 	cfgStore.Swap(offCfg)
+	topo.UpdateOtherWorkers(0)
 	before := edgePolls.Load()
 	deadline = time.Now().Add(1 * time.Second)
 	for time.Now().Before(deadline) && edgePolls.Load() == before {
@@ -288,4 +291,194 @@ func TestSSELimiterSharesSlotsAcrossInstances(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer replacement.Close(ctx)
+}
+
+func TestSerializeSSEEventWireFormat(t *testing.T) {
+	t.Parallel()
+
+	data := map[string]any{"job_id": "j1", "html": "<b>&</b>"}
+	frame, err := SerializeSSEEvent("job", data, nil)
+	if err != nil {
+		t.Fatalf("serialize: %v", err)
+	}
+	want := "event: job\ndata: {\"html\":\"<b>&</b>\",\"job_id\":\"j1\"}\n\n"
+	if string(frame) != want {
+		t.Fatalf("frame = %q, want %q", frame, want)
+	}
+
+	id := int64(42)
+	withID, err := SerializeSSEEvent("delta", data, &id)
+	if err != nil {
+		t.Fatalf("serialize with id: %v", err)
+	}
+	wantID := "id: 42\nevent: delta\ndata: {\"html\":\"<b>&</b>\",\"job_id\":\"j1\"}\n\n"
+	if string(withID) != wantID {
+		t.Fatalf("frame = %q, want %q", withID, wantID)
+	}
+
+	nullFrame, err := SerializeSSEEvent("jobs", nil, nil)
+	if err != nil {
+		t.Fatalf("serialize nil: %v", err)
+	}
+	if string(nullFrame) != "event: jobs\ndata: null\n\n" {
+		t.Fatalf("nil frame = %q", nullFrame)
+	}
+}
+
+func newInProcessTestFeed(t *testing.T) *KeyedFeed {
+	t.Helper()
+	dir := t.TempDir()
+	cfg, err := config.Load(func(k string) (string, bool) {
+		switch k {
+		case "DATABASE_FILE":
+			return filepath.Join(dir, "app.sqlite3"), true
+		case "DATA_DIR":
+			return dir, true
+		default:
+			return "", false
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return NewKeyedFeed(
+		"test",
+		config.NewStore(cfg),
+		nil,
+		nil,
+		"",
+		time.Second,
+		func(context.Context, []string) (map[string]string, error) { return map[string]string{}, nil },
+		func(context.Context, string) (Event, error) { return Event{}, nil },
+	)
+}
+
+func TestPreparedEventReusesOnePayloadAcrossSubscribers(t *testing.T) {
+	t.Parallel()
+
+	feed := newInProcessTestFeed(t)
+	_, unsubA := feed.Subscribe(context.Background(), "k")
+	chB, unsubB := feed.Subscribe(context.Background(), "k")
+	defer unsubA()
+	defer unsubB()
+
+	status := map[string]any{"job_id": "j1", "status": "running", "big": string(make([]byte, 128))}
+	feed.Publish("k", Event{Event: "job", Data: status})
+
+	// The edge poller may publish its own "missing" frame for the key first; only the
+	// published job event is under test here.
+	var got Event
+	deadline := time.After(2 * time.Second)
+	for got.Event != "job" {
+		select {
+		case ev := <-chB:
+			if ev.Missing || ev.Event != "job" {
+				continue
+			}
+			got = ev
+		case <-deadline:
+			t.Fatal("subscriber B received no job event")
+		}
+	}
+	if got.Payload == nil || got.Digest == 0 || got.Version == 0 {
+		t.Fatalf("published event was not prepared: %+v", got)
+	}
+
+	raw, err := SerializeEventFrame(got)
+	if err != nil {
+		t.Fatalf("serialize event: %v", err)
+	}
+	legacy, err := SerializeSSEEvent("job", status, nil)
+	if err != nil {
+		t.Fatalf("serialize legacy: %v", err)
+	}
+	if string(raw) != string(legacy) {
+		t.Fatalf("prepared frame %q differs from legacy frame %q", raw, legacy)
+	}
+
+	digest, err := got.FrameDigest()
+	if err != nil || digest != got.Digest {
+		t.Fatalf("FrameDigest = %d, %v want %d", digest, err, got.Digest)
+	}
+	legacyDigest := PayloadDigest([]byte("{\"job_id\":\"j1\",\"status\":\"running\"}"))
+	other := Event{Event: "job", Data: map[string]any{"job_id": "j1", "status": "running"}}
+	otherDigest, err := other.FrameDigest()
+	if err != nil || otherDigest != legacyDigest {
+		t.Fatalf("unprepared FrameDigest = %d, %v want %d", otherDigest, err, legacyDigest)
+	}
+}
+
+func TestPrepareAssignsIncreasingVersions(t *testing.T) {
+	t.Parallel()
+
+	feed := NewKeyedFeed("test", nil, nil, nil, "", time.Second, nil, nil)
+	first := feed.Prepare(Event{Event: "job", Data: 1})
+	second := feed.Prepare(Event{Event: "job", Data: 1})
+	if first.Version == 0 || second.Version <= first.Version {
+		t.Fatalf("versions not increasing: %d then %d", first.Version, second.Version)
+	}
+	if first.Digest != second.Digest {
+		t.Fatalf("equal data produced different digests: %d vs %d", first.Digest, second.Digest)
+	}
+	missing := feed.Prepare(Event{Missing: true})
+	if missing.Version != 0 || missing.Payload != nil {
+		t.Fatalf("missing event should stay unprepared: %+v", missing)
+	}
+}
+
+func fanoutBenchEvent() map[string]any {
+	images := make([]map[string]any, 4)
+	for i := range images {
+		images[i] = map[string]any{
+			"image_id":       "img-00000000-0000-4000-8000-000000000000",
+			"image_url":      "/api/images/generated-0000000000000000.png",
+			"revised_prompt": "a detailed prompt that is long enough to make the payload realistic for fanout",
+		}
+	}
+	return map[string]any{
+		"job_id":   "job-1",
+		"status":   "running",
+		"stage":    "waiting_for_api",
+		"message":  "Generating images (1/4 completed)",
+		"progress": 42.5,
+		"images":   images,
+	}
+}
+
+// BenchmarkSerializeSSEEventUnprepared measures the legacy path: every subscriber marshals
+// the event data when it builds its own frame.
+func BenchmarkSerializeSSEEventUnprepared(b *testing.B) {
+	data := fanoutBenchEvent()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		if _, err := SerializeSSEEvent("job", data, nil); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkSerializeEventFramePrepared measures the fanout path: the publisher encoded the
+// payload once and every subscriber only appends the frame.
+func BenchmarkSerializeEventFramePrepared(b *testing.B) {
+	feed := NewKeyedFeed("bench", nil, nil, nil, "", time.Second, nil, nil)
+	ev := feed.Prepare(Event{Event: "job", Data: fanoutBenchEvent()})
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		if _, err := SerializeEventFrame(ev); err != nil {
+			b.Fatal(err)
+		}
+	}
+}
+
+// BenchmarkPrepareEvent measures the once-per-publication encode shared by all subscribers.
+func BenchmarkPrepareEvent(b *testing.B) {
+	feed := NewKeyedFeed("bench", nil, nil, nil, "", time.Second, nil, nil)
+	data := fanoutBenchEvent()
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		ev := feed.Prepare(Event{Event: "job", Data: data})
+		if ev.Payload == nil {
+			b.Fatal("payload not encoded")
+		}
+	}
 }

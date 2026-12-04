@@ -2,12 +2,10 @@ package imagejobs
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"sort"
 	"time"
 
-	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/utils"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/schemas/generation"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/services/ssefeed"
 	ijstore "github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/imagejobs"
@@ -291,12 +289,4 @@ func (s *Service) ResolveGenerateJobViews(ctx context.Context, jobIDs []string) 
 		out[id] = &cp
 	}
 	return out, nil
-}
-
-func jsonPayloadKey(v any) string {
-	b, err := utils.MarshalNoEscapeHTML(v)
-	if err != nil {
-		b, _ = json.Marshal(v)
-	}
-	return string(b)
 }

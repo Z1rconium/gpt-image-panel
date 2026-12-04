@@ -64,7 +64,40 @@ var (
 
 	generateJobColumnsSQL  = strings.Join(generateJobColumns, ", ")
 	imageJobUnitColumnsSQL = strings.Join(imageJobUnitColumns, ", ")
+
+	// imageJobUnitLeaseColumnsSQL is the light projection for fenced progress
+	// updates: callers only need claim ownership plus the persisted
+	// stage/message, so none of the heavy JSON columns are decoded.
+	imageJobUnitLeaseColumnsSQL = "unit_id, status, stage, message, claim_expires_at, updated_at"
 )
+
+// UnitLeaseState is the lightweight projection of one image_job_units row
+// returned by progress/lease-fenced updates. A nil value means the claim no
+// longer owns the row.
+type UnitLeaseState struct {
+	UnitID         string
+	Status         string
+	Stage          *string
+	Message        *string
+	ClaimExpiresAt *string
+	UpdatedAt      string
+}
+
+func scanUnitLeaseState(scanner interface{ Scan(...any) error }) (*UnitLeaseState, error) {
+	var (
+		u        UnitLeaseState
+		stage    sql.NullString
+		msg      sql.NullString
+		claimExp sql.NullString
+	)
+	if err := scanner.Scan(&u.UnitID, &u.Status, &stage, &msg, &claimExp, &u.UpdatedAt); err != nil {
+		return nil, err
+	}
+	u.Stage = nullStrPtr(stage)
+	u.Message = nullStrPtr(msg)
+	u.ClaimExpiresAt = nullStrPtr(claimExp)
+	return &u, nil
+}
 
 // JobRecord mirrors one normalized row from generate_jobs.
 type JobRecord struct {

@@ -1188,7 +1188,18 @@ func (e *unitExecution) cleanup() {
 		}
 		return
 	}
-	_, _ = e.svc.AggregateParentImageJob(bgCtx, e.parentJobID, true)
+	// Aggregating here for every unit made a parent job cost O(units²) aggregate reads. Only the
+	// last unit to land settles the parent; intermediate counts are published by the 5s progress
+	// aggregation inside the unit session, which keeps running until this point.
+	if active, err := e.svc.store.HasActiveImageJobUnits(bgCtx, e.parentJobID); err == nil && active {
+		return
+	}
+	if _, err := e.svc.AggregateParentImageJob(bgCtx, e.parentJobID, true); err != nil && e.svc.logger != nil {
+		e.svc.logger.Warn("Failed to aggregate parent image job",
+			slog.String("parent_job_id", e.parentJobID),
+			slog.String("error", err.Error()),
+		)
+	}
 }
 
 func (e *unitExecution) logLeaseLost() {

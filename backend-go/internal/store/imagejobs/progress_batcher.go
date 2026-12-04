@@ -12,7 +12,7 @@ const (
 )
 
 type progressResult struct {
-	rec *UnitRecord
+	rec *UnitLeaseState
 	err error
 }
 
@@ -52,7 +52,7 @@ func NewProgressBatcher(store *Store, window time.Duration, maxBatch int) *Progr
 }
 
 // Submit enqueues a progress update and waits for its group-committed result.
-func (b *ProgressBatcher) Submit(ctx context.Context, item ProgressBatchItem) (*UnitRecord, error) {
+func (b *ProgressBatcher) Submit(ctx context.Context, item ProgressBatchItem) (*UnitLeaseState, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
@@ -137,7 +137,7 @@ func (b *ProgressBatcher) runLoop() {
 		b.store.incMetric("sqlite.progress_batch.items", int64(len(items)))
 
 		for i, req := range batch {
-			var rec *UnitRecord
+			var rec *UnitLeaseState
 			if err == nil && i < len(recs) {
 				rec = recs[i]
 			}

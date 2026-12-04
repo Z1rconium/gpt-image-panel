@@ -210,22 +210,9 @@ func (s *Service) ExtractArtifactsFromUpstreamData(
 		return nil
 	}
 
-	hasInline := false
-	for _, item := range validated {
-		if hasInlineImageData(item) {
-			hasInline = true
-			break
-		}
-	}
-	if total <= 1 || hasInline {
-		for i, item := range validated {
-			if err := processOne(i, item); err != nil {
-				return nil, err
-			}
-		}
-		return artifacts, nil
-	}
-
+	// Inline b64 payloads and URL downloads share one bounded worker pool: the
+	// task byte budget check below is atomic, per-index artifact slots are
+	// disjoint, and progress/stage hooks are concurrency-safe.
 	eg, gctx := errgroup.WithContext(ctx)
 	eg.SetLimit(DownloadConcurrency)
 	for i, item := range validated {

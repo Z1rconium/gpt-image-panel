@@ -10,8 +10,6 @@ import (
 	"io"
 	"net/http"
 	"net/url"
-	"os"
-	"strconv"
 	"strings"
 
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/config"
@@ -69,73 +67,70 @@ func ReadLimitedTextResponse(resp *http.Response, maxBytes int64, label string) 
 	return string(buf), nil
 }
 
-func spoolLimitedResponse(resp *http.Response, maxBytes int64, label string) (path string, preview string, err error) {
+// readBoundedResponse reads at most maxBytes from resp.Body in a single bounded
+// pass and returns the raw payload plus a short prefix for previews and
+// content-type sniffing.
+func readBoundedResponse(resp *http.Response, maxBytes int64, label string) (raw []byte, preview string, err error) {
 	if resp.ContentLength > maxBytes && resp.ContentLength > 0 {
-		return "", "", &UpstreamAPIError{
+		return nil, "", &UpstreamAPIError{
 			Message: fmt.Sprintf("%s too large: %d bytes (max %d)", label, resp.ContentLength, maxBytes),
 		}
 	}
-	f, err := os.CreateTemp("", "upstream-json-*.tmp")
-	if err != nil {
-		return "", "", &UpstreamAPIError{Message: fmt.Sprintf("Failed to spool %s: %v", label, err), Err: err}
+	raw, rerr := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	if rerr != nil {
+		return nil, "", &UpstreamAPIError{Message: fmt.Sprintf("Failed to read %s: %v", label, rerr), Err: rerr}
 	}
-	tmpPath := f.Name()
-	cleanup := true
-	defer func() {
-		_ = f.Close()
-		if cleanup {
-			_ = os.Remove(tmpPath)
+	if int64(len(raw)) > maxBytes {
+		return nil, "", &UpstreamAPIError{
+			Message: fmt.Sprintf("%s too large: %d bytes (max %d)", label, len(raw), maxBytes),
 		}
-	}()
+	}
+	if len(raw) > 2048 {
+		return raw, string(raw[:2048]), nil
+	}
+	return raw, string(raw), nil
+}
 
-	buf := make([]byte, 64*1024)
-	var total int64
-	var prev []byte
-	for {
-		n, rerr := resp.Body.Read(buf)
-		if n > 0 {
-			total += int64(n)
-			if total > maxBytes {
-				return "", "", &UpstreamAPIError{
-					Message: fmt.Sprintf("%s too large: %d bytes (max %d)", label, total, maxBytes),
-				}
-			}
-			if len(prev) < 2048 {
-				need := min(2048-len(prev), n)
-				prev = append(prev, buf[:need]...)
-			}
-			if _, werr := f.Write(buf[:n]); werr != nil {
-				return "", "", &UpstreamAPIError{Message: fmt.Sprintf("Failed to write %s: %v", label, werr), Err: werr}
-			}
-		}
-		if rerr == io.EOF {
-			break
-		}
-		if rerr != nil {
-			return "", "", &UpstreamAPIError{Message: fmt.Sprintf("Failed to read %s: %v", label, rerr), Err: rerr}
-		}
+var (
+	sseDataPrefix = []byte("data:")
+	sseDoneMarker = []byte("[DONE]")
+	lfLine        = []byte("\n")
+	crlfLine      = []byte("\r\n")
+)
+
+func appendSSEDataLine(data, line []byte) []byte {
+	payload := bytes.TrimSpace(line[len(sseDataPrefix):])
+	if len(data) > 0 {
+		data = append(data, '\n')
 	}
-	cleanup = false
-	return tmpPath, string(prev), nil
+	return append(data, payload...)
 }
 
 func decodeSSEFrame(frame []byte, label string) (map[string]any, error) {
-	text := string(frame)
-	var dataLines []string
-	for _, line := range strings.Split(text, "\n") {
-		if strings.HasPrefix(line, "data:") {
-			dataLines = append(dataLines, strings.TrimSpace(line[5:]))
+	var data []byte
+	for len(frame) > 0 {
+		line := frame
+		if idx := bytes.IndexByte(frame, '\n'); idx >= 0 {
+			line, frame = frame[:idx], frame[idx+1:]
+		} else {
+			frame = nil
+		}
+		if len(line) > 0 && line[len(line)-1] == '\r' {
+			line = line[:len(line)-1]
+		}
+		if bytes.HasPrefix(line, sseDataPrefix) {
+			data = appendSSEDataLine(data, line)
 		}
 	}
-	if len(dataLines) == 0 {
+	if len(data) == 0 {
 		return nil, nil
 	}
-	data := strings.TrimSpace(strings.Join(dataLines, "\n"))
-	if data == "" || data == "[DONE]" {
+	data = bytes.TrimSpace(data)
+	if len(data) == 0 || bytes.Equal(data, sseDoneMarker) {
 		return nil, nil
 	}
 	var obj map[string]any
-	if err := json.Unmarshal([]byte(data), &obj); err != nil {
+	if err := json.Unmarshal(data, &obj); err != nil {
 		preview := data
 		if len(preview) > 200 {
 			preview = preview[:200]
@@ -156,61 +151,61 @@ func IterBoundedSSEJSONEvents(
 	if label == "" {
 		label = "Upstream stream"
 	}
+	br := bufio.NewReaderSize(r, 64*1024)
 	var total int64
-	var pending []byte
-	buf := make([]byte, 64*1024)
+	var frame []byte
+
+	handleFrame := func() error {
+		if len(frame) == 0 {
+			return nil
+		}
+		if len(frame) > maxFrameBytes {
+			return &UpstreamAPIError{Message: fmt.Sprintf("%s frame exceeded max size (%d bytes)", label, maxFrameBytes)}
+		}
+		ev, err := decodeSSEFrame(frame, label)
+		if err != nil {
+			return err
+		}
+		frame = frame[:0]
+		if ev != nil {
+			if err := onEvent(ev); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+
 	for {
-		n, rerr := r.Read(buf)
-		if n > 0 {
-			total += int64(n)
+		line, rerr := br.ReadSlice('\n')
+		if len(line) > 0 {
+			total += int64(len(line))
 			if total > maxTotalBytes {
 				return &UpstreamAPIError{Message: fmt.Sprintf("%s exceeded max size (%d bytes)", label, maxTotalBytes)}
 			}
-			chunk := bytes.ReplaceAll(buf[:n], []byte("\r\n"), []byte("\n"))
-			pending = append(pending, chunk...)
-			for {
-				idx := bytes.Index(pending, []byte("\n\n"))
-				if idx == -1 {
-					if len(pending) > maxFrameBytes {
-						return &UpstreamAPIError{Message: fmt.Sprintf("%s frame exceeded max size (%d bytes)", label, maxFrameBytes)}
-					}
-					break
-				}
-				frame := pending[:idx]
-				pending = pending[idx+2:]
-				if len(frame) > maxFrameBytes {
-					return &UpstreamAPIError{Message: fmt.Sprintf("%s frame exceeded max size (%d bytes)", label, maxFrameBytes)}
-				}
-				ev, err := decodeSSEFrame(frame, label)
-				if err != nil {
+			if bytes.Equal(line, lfLine) || bytes.Equal(line, crlfLine) {
+				if err := handleFrame(); err != nil {
 					return err
 				}
-				if ev != nil {
-					if err := onEvent(ev); err != nil {
-						return err
-					}
+			} else {
+				frame = append(frame, line...)
+				if len(frame) > maxFrameBytes {
+					return &UpstreamAPIError{Message: fmt.Sprintf("%s frame exceeded max size (%d bytes)", label, maxFrameBytes)}
 				}
 			}
 		}
 		if rerr == io.EOF {
 			break
 		}
+		if rerr == bufio.ErrBufferFull {
+			continue
+		}
 		if rerr != nil {
 			return &UpstreamAPIError{Message: fmt.Sprintf("%s read error: %v", label, rerr), Err: rerr}
 		}
 	}
-	if len(bytes.TrimSpace(pending)) > 0 {
-		if len(pending) > maxFrameBytes {
-			return &UpstreamAPIError{Message: fmt.Sprintf("%s frame exceeded max size (%d bytes)", label, maxFrameBytes)}
-		}
-		ev, err := decodeSSEFrame(pending, label)
-		if err != nil {
+	if len(bytes.TrimSpace(frame)) > 0 {
+		if err := handleFrame(); err != nil {
 			return err
-		}
-		if ev != nil {
-			if err := onEvent(ev); err != nil {
-				return err
-			}
 		}
 	}
 	return nil
@@ -223,13 +218,12 @@ func ParseUpstreamJSONResponse(resp *http.Response, apiPath string, progress Pro
 	return ParseUpstreamJSONResponseBounded(resp, maxBytes, apiPath, progress, secrets...)
 }
 
-// ParseUpstreamJSONResponseBounded spools up to maxBytes from resp and decodes JSON or raises UpstreamAPIError.
+// ParseUpstreamJSONResponseBounded reads up to maxBytes from resp and decodes JSON or raises UpstreamAPIError.
 func ParseUpstreamJSONResponseBounded(resp *http.Response, maxBytes int64, apiPath string, progress ProgressFunc, secrets ...string) (map[string]any, string, error) {
-	path, preview, err := spoolLimitedResponse(resp, maxBytes, "Upstream JSON response")
+	raw, preview, err := readBoundedResponse(resp, maxBytes, "Upstream JSON response")
 	if err != nil {
 		return nil, "", err
 	}
-	defer func() { _ = os.Remove(path) }()
 
 	if progress != nil {
 		progress("received_api_response", "Received upstream API response")
@@ -238,14 +232,11 @@ func ParseUpstreamJSONResponseBounded(resp *http.Response, maxBytes int64, apiPa
 	isJSON := IsJSONContentType(ct) || LooksLikeJSONBody(preview)
 
 	if resp.StatusCode >= 400 {
-		f, oerr := os.Open(path)
-		var errText string
-		if oerr == nil {
-			b, _ := io.ReadAll(io.LimitReader(f, 65536))
-			errText = string(b)
-			_ = f.Close()
+		errText := raw
+		if len(errText) > 65536 {
+			errText = errText[:65536]
 		}
-		return nil, "", RaiseUpstreamError(resp.StatusCode, errText, isJSON, apiPath, secrets...)
+		return nil, "", RaiseUpstreamError(resp.StatusCode, string(errText), isJSON, apiPath, secrets...)
 	}
 	if !isJSON {
 		p := preview
@@ -256,10 +247,6 @@ func ParseUpstreamJSONResponseBounded(resp *http.Response, maxBytes int64, apiPa
 	}
 	if progress != nil {
 		progress("parsing_json_response", "Parsing JSON response")
-	}
-	raw, rerr := os.ReadFile(path)
-	if rerr != nil {
-		return nil, "", &UpstreamAPIError{Message: fmt.Sprintf("Failed to read spooled response: %v", rerr), Err: rerr}
 	}
 	var result map[string]any
 	if err := json.Unmarshal(raw, &result); err != nil {
@@ -277,11 +264,10 @@ func ParseUpstreamJSONResponseBounded(resp *http.Response, maxBytes int64, apiPa
 
 // ParseUpstreamChatCompletionResponse parses either JSON or non-streaming SSE chat completion replies.
 func ParseUpstreamChatCompletionResponse(resp *http.Response, maxBytes int64, apiPath string, progress ProgressFunc, secrets ...string) (map[string]any, string, error) {
-	path, preview, err := spoolLimitedResponse(resp, maxBytes, "Upstream chat response")
+	raw, preview, err := readBoundedResponse(resp, maxBytes, "Upstream chat response")
 	if err != nil {
 		return nil, "", err
 	}
-	defer func() { _ = os.Remove(path) }()
 
 	if progress != nil {
 		progress("received_api_response", "Received upstream API response")
@@ -291,21 +277,14 @@ func ParseUpstreamChatCompletionResponse(resp *http.Response, maxBytes int64, ap
 	isSSE := strings.Contains(strings.ToLower(ct), "text/event-stream") || strings.HasPrefix(strings.TrimLeft(preview, " \t\r\n"), "data:")
 
 	if resp.StatusCode >= 400 {
-		f, oerr := os.Open(path)
-		var errText string
-		if oerr == nil {
-			b, _ := io.ReadAll(io.LimitReader(f, 65536))
-			errText = string(b)
-			_ = f.Close()
+		errText := raw
+		if len(errText) > 65536 {
+			errText = errText[:65536]
 		}
-		return nil, "", RaiseUpstreamError(resp.StatusCode, errText, isJSON, apiPath, secrets...)
+		return nil, "", RaiseUpstreamError(resp.StatusCode, string(errText), isJSON, apiPath, secrets...)
 	}
 	if progress != nil {
 		progress("parsing_json_response", "Parsing upstream response")
-	}
-	raw, rerr := os.ReadFile(path)
-	if rerr != nil {
-		return nil, "", &UpstreamAPIError{Message: fmt.Sprintf("Failed to read spooled chat response: %v", rerr), Err: rerr}
 	}
 	if isJSON {
 		var result map[string]any
@@ -322,7 +301,7 @@ func ParseUpstreamChatCompletionResponse(resp *http.Response, maxBytes int64, ap
 		return result, preview, nil
 	}
 	if isSSE {
-		events, err := ParseSSEEvents(string(raw))
+		events, err := ParseSSEEvents(raw)
 		if err != nil {
 			return nil, "", err
 		}
@@ -587,7 +566,3 @@ func ProbeUpstreamEndpoint(ctx context.Context, pool *httpx.ClientPool, cfg *con
 		"status_code": nil,
 	}, nil
 }
-
-// Unused helper kept internal; silence unused bufio import if not needed.
-var _ = bufio.MaxScanTokenSize
-var _ = strconv.Itoa

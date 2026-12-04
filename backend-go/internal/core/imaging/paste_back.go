@@ -51,9 +51,18 @@ func PasteBackBytes(resultBytes, primaryBytes, maskBytes []byte, opts PasteBackO
 	if err != nil || maskImg.W != primary.W || maskImg.H != primary.H {
 		return pasteBackSkipped(resultBytes, "decode")
 	}
-	resultRaw, err := DecodeRGBA(resultBytes, maxPixels)
-	if err != nil {
-		return pasteBackSkipped(resultBytes, "decode")
+	// Read the result dimensions from the header: the aspect guard only needs the size,
+	// and decoding a 2048² result costs ~16MB of pixels plus tens of ms.
+	var result DecodedImage
+	resultW, resultH := 0, 0
+	if header, herr := ProbeHeader(resultBytes, maxPixels); herr == nil {
+		resultW, resultH = header.W, header.H
+	} else {
+		full, derr := DecodeRGBA(resultBytes, maxPixels)
+		if derr != nil {
+			return pasteBackSkipped(resultBytes, "decode")
+		}
+		result, resultW, resultH = full, full.W, full.H
 	}
 
 	origFmt := DetectImageFormat(resultBytes)
@@ -65,18 +74,18 @@ func PasteBackBytes(resultBytes, primaryBytes, maskBytes []byte, opts PasteBackO
 	}
 
 	sourceRatio := float64(primary.W) / float64(primary.H)
-	resultRatio := float64(resultRaw.W) / float64(resultRaw.H)
+	resultRatio := float64(resultW) / float64(resultH)
 	if math.Abs(resultRatio/sourceRatio-1.0) > 0.01 {
 		return pasteBackSkipped(resultBytes, "aspect_mismatch")
 	}
 
-	scale := float64(primary.W) / float64(resultRaw.W)
-	result := resultRaw
-	if resultRaw.W != primary.W || resultRaw.H != primary.H {
-		result, err = DecodeRGBAScaled(resultBytes, maxPixels, primary.W, primary.H, false)
-		if err != nil {
+	scale := float64(primary.W) / float64(resultW)
+	if result.RGBA == nil || result.W != primary.W || result.H != primary.H {
+		scaled, serr := DecodeRGBAScaled(resultBytes, maxPixels, primary.W, primary.H, false)
+		if serr != nil || scaled.W != primary.W || scaled.H != primary.H {
 			return pasteBackSkipped(resultBytes, "decode")
 		}
+		result = scaled
 	}
 
 	w, h := primary.W, primary.H

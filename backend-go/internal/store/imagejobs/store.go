@@ -63,7 +63,8 @@ func upsertGenerateJobOnConn(ctx context.Context, conn *sql.Conn, job *JobRecord
 	return affected, nil
 }
 
-func updateGenerateJobOnConn(ctx context.Context, conn *sql.Conn, job *JobRecord) (*JobRecord, int64, error) {
+// updateGenerateJobOnConn writes every parent column from job and returns the affected count.
+func updateGenerateJobOnConn(ctx context.Context, conn *sql.Conn, job *JobRecord) (int64, error) {
 	job.normalize()
 	vals := job.sqlValues()
 	setParts := make([]string, 0, len(generateJobColumns)-1)
@@ -82,11 +83,25 @@ func updateGenerateJobOnConn(ctx context.Context, conn *sql.Conn, job *JobRecord
 		args...,
 	)
 	if err != nil {
-		return nil, 0, err
+		return 0, err
 	}
 	aff, _ := res.RowsAffected()
-	cur, err := getGenerateJobOnConn(ctx, conn, job.JobID)
-	return cur, aff, err
+	return aff, nil
+}
+
+// writeParentUpdate persists next and returns the row callers should publish. The update
+// statement sets every column from next inside this write transaction, so re-reading the row
+// only repeated a full 47-column scan (and its JSON decodes) on every parent write; fallback is
+// the row read at the start of the transaction when the guarded update matched nothing.
+func writeParentUpdate(ctx context.Context, conn *sql.Conn, next, fallback *JobRecord) (*JobRecord, int64, error) {
+	aff, err := updateGenerateJobOnConn(ctx, conn, next)
+	if err != nil {
+		return nil, 0, err
+	}
+	if aff == 0 {
+		return fallback, 0, nil
+	}
+	return next, aff, nil
 }
 
 func getGenerateJobOnConn(ctx context.Context, conn *sql.Conn, jobID string) (*JobRecord, error) {

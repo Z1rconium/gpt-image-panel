@@ -10,6 +10,9 @@ import (
 	"path/filepath"
 	"testing"
 	"time"
+
+	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/config"
+	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/imaging"
 )
 
 func makeTinyPNG(t *testing.T, w, h int) []byte {
@@ -32,33 +35,27 @@ func TestGalleryP3MutationsCollectionsGCAndR2State(t *testing.T) {
 
 	// 1. Import 2 images with duplicate filename dedupe
 	idMap := make(map[string]string)
-	n, err := st.ImportGalleryEntries(ctx, []ImportRecord{
-		{
-			SourceID:   "src-1",
-			ImageBytes: pngBytes,
-			Entry: map[string]any{
-				"id":              "img-1",
-				"prompt":          "hello world",
-				"size":            "1024x1024",
-				"filename":        "pic.png",
-				"model":           "gpt-image-1",
-				"api_preset_name": "default",
-				"favorite":        false,
-			},
-		},
-		{
-			SourceID:   "src-2",
-			ImageBytes: pngBytes,
-			Entry: map[string]any{
-				"id":              "img-2",
-				"prompt":          "second",
-				"size":            "512x512",
-				"filename":        "pic2.png",
-				"model":           "gpt-image-1",
-				"api_preset_name": "default",
-			},
-		},
-	}, idMap)
+	records := []ImportRecord{
+		stageTestImportRecord(t, cfg, "src-1", pngBytes, "pic.png", map[string]any{
+			"id":              "img-1",
+			"prompt":          "hello world",
+			"size":            "1024x1024",
+			"filename":        "pic.png",
+			"model":           "gpt-image-1",
+			"api_preset_name": "default",
+			"favorite":        false,
+		}),
+		stageTestImportRecord(t, cfg, "src-2", pngBytes, "pic2.png", map[string]any{
+			"id":              "img-2",
+			"prompt":          "second",
+			"size":            "512x512",
+			"filename":        "pic2.png",
+			"model":           "gpt-image-1",
+			"api_preset_name": "default",
+		}),
+	}
+	defer CleanupImportRecords(records)
+	n, err := st.ImportGalleryEntries(ctx, records, idMap)
 	if err != nil || n != 2 || idMap["src-1"] != "img-1" || idMap["src-2"] != "img-2" {
 		t.Fatalf("ImportGalleryEntries=(%d,%v) idMap=%v", n, err, idMap)
 	}
@@ -125,4 +122,20 @@ func TestGalleryP3MutationsCollectionsGCAndR2State(t *testing.T) {
 		t.Fatalf("DeleteAllGalleryImages=(%d,%d,%v)", tot, df, err)
 	}
 	_ = cfg
+}
+
+func stageTestImportRecord(t *testing.T, cfg *config.Config, sourceID string, pngBytes []byte, filename string, entry map[string]any) ImportRecord {
+	t.Helper()
+	format, w, h, err := imaging.ImageDimensionMetadata(pngBytes, filename, 1<<20, 100_000_000)
+	if err != nil {
+		t.Fatalf("ImageDimensionMetadata(%s): %v", filename, err)
+	}
+	if format == "" {
+		t.Fatalf("ImageDimensionMetadata(%s) returned no format", filename)
+	}
+	rec, err := StageImportRecord(cfg, sourceID, entry, filename, pngBytes, w, h)
+	if err != nil {
+		t.Fatalf("StageImportRecord(%s): %v", filename, err)
+	}
+	return rec
 }
