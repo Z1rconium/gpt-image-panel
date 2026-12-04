@@ -126,8 +126,107 @@ the HTTP layer. Treat the Python quota result as inconclusive rather than a
 clean pass or fail; it needs a backend-specific probe that tracks connection
 lifetime.
 
-The generation scenario was not run because it requires an instance wired to a
-fake upstream.
+The generation scenario needs an instance wired to a fake upstream; its results
+are in the generation-chain section below.
+
+### Arrival-rate staircase: throughput knee
+
+The constant-VU profiles above are capped by their own think time: 10 gallery
+and 5 download VUs cannot offer more than about 175 requests/s, and 50 + 20 VUs
+about 850. The `EXECUTOR=arrival THINK_TIME=0` staircase offers load on a
+schedule instead, so it keeps raising the rate after a backend stops keeping up.
+
+```bash
+SAMPLE_IMAGE=$(python backend-go/perf/k6/probe.py seed)
+SAMPLE_IMAGE="$SAMPLE_IMAGE" EXECUTOR=arrival THINK_TIME=0 \
+  k6 run --out json=/tmp/arrival.json backend-go/perf/k6/load_test.js
+```
+
+Gallery rate stepped 10 → 400 iterations/s (about 30 → 1,200 requests/s) for
+both backends, then 10 → 750 iterations/s (about 2,370 requests/s) for a second
+Go pass. Samples are bucketed into 5 s windows; rows pair the two backends by
+offered rate.
+
+| Achieved rate (Go / Python) | Go p95 | Python p95 |
+| --- | ---: | ---: |
+| 185 / 184 req/s | 1.4 ms | 6.6 ms |
+| 237 / 235 req/s | 1.4 ms | 17.0 ms |
+| 289 / 257 req/s | 1.5 ms | 247 ms |
+| 448 / 263 req/s | 1.5 ms | 399 ms |
+| 739 / 269 req/s | 1.6 ms | 433 ms |
+| 1,187 / 255 req/s | 2.0 ms | 519 ms |
+| 1,970 / — req/s | 6.2 ms | — |
+| 2,235 / — req/s | 16.9 ms | — |
+
+Knee, taken as the last window before latency turns superlinear: **Go near
+2,000 req/s** (p95 6.2 ms at 1,970 req/s, 16.9 ms at 2,235 req/s) and **Python
+near 240 req/s** (p95 17 ms at 235 req/s, 247 ms at 257 req/s). Python plateaus
+at 255–285 req/s with 5,985 dropped iterations and k6's 60 s request timeout
+appearing late in the run. Go reports 2 dropped iterations and 0.00% failures
+through 2,235 req/s, so its knee is bounded by the 2-core test host and by k6
+sharing those cores rather than reached with confidence.
+
+Both figures are higher than the constant-VU profiles suggest: the closed model
+reported 826.77 req/s for Go and 319.68 req/s for Python, which understate their
+real ceilings by roughly 2.4x and 1.3x because the VU count capped the offered
+load.
+
+### Generation chain
+
+`SCENARIOS=generate` runs only the `concurrent_generate` scenario, which needs an
+instance pointed at a fake upstream through `DEFAULT_API_URL`. Both SSRF guards
+only allow globally routable HTTPS destinations, so the run used a TLS stand-in
+bound to a host-scoped alias with a throwaway CA in `SSL_CERT_FILE`. Both
+backends ran their production binaries with no source changes; the stand-in
+answered in 50 ms with a 1024x1024 PNG as `b64_json`.
+
+Accept path, 30 s per profile, `SCENARIOS=generate`:
+
+| Metric | Go | Python v2.0.1 | Result |
+| --- | ---: | ---: | --- |
+| Accept p50, 4 VUs | **1.21 ms** | 3.57 ms | Go 2.9x lower |
+| Accept p95, 4 VUs | **2.52 ms** | 7.12 ms | Go 2.8x lower |
+| Accept p50, 8 VUs | **1.25 ms** | 4.37 ms | Go 3.5x lower |
+| Accept p95, 8 VUs | **3.00 ms** | 15.00 ms | Go 5.0x lower |
+
+Both backends accept every request at the script's think-time pace (8 it/s at
+4 VUs, 16 it/s at 8 VUs) with no 429s and no failed checks, so this profile
+measures admission latency rather than throughput.
+
+End-to-end timing of submitted jobs, polled to a terminal state:
+
+| Metric | Go | Python v2.0.1 | Result |
+| --- | ---: | ---: | --- |
+| 24 jobs at 4 concurrent | p50 2019.9 ms | p50 2049.3 ms | Go 1.4% faster |
+| 32 jobs at 8 concurrent | p50 4030.8 ms | p50 4094.6 ms | Go 1.6% faster |
+| Throughput | **1.98 jobs/s** | 1.94 jobs/s | Go 2% higher |
+| Failures / timeouts | 0 / 0 | 0 / 0 | both complete |
+
+Both backends run two image units at a time (`IMAGE_CPU_CONCURRENCY` in Python,
+the `procs/2` clamp in Go) and poll for work at roughly one second (the
+`claim_loop` idle interval and `ImageJobUnitPollIntervalSeconds`), so
+end-to-end time tracks one-second waves instead of processing cost.
+
+Unit execution time, read from each job's own `duration` field (unit start to
+terminal write, same semantics on both sides):
+
+| Metric | Go | Python v2.0.1 | Result |
+| --- | ---: | ---: | --- |
+| Unit execution p50 | **60 ms** | 1000 ms | Go 16.7x faster |
+| Unit execution max | 90 ms | 1010 ms | Go 11.2x faster |
+| Stage medians | validate 5.3 ms, upstream 54.9 ms, decode 0.4 ms | validate 3.9 ms, upstream 53.8 ms, decode 0.6 ms, db_insert 0.6 ms | per-stage parity |
+
+Python's instrumented stages add up to about 59 ms, so roughly 940 ms of its
+unit execution is outside `stage_timings` — progress flushing, terminal writes,
+and the thumbnail kick. Per-stage parity plus that gap is the open question this
+round leaves behind.
+
+RSS while the generation scenario ran:
+
+| Metric | Go | Python v2.0.1 |
+| --- | ---: | ---: |
+| Peak RSS | **116.06 MB** | 197.89 MB |
+| Median RSS | **109.08 MB** | 188.48 MB |
 
 ## Notes
 

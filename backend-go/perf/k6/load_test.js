@@ -6,41 +6,104 @@ const BASE_URL = __ENV.BASE_URL || 'http://127.0.0.1:9090';
 const ACCESS_KEY = __ENV.ACCESS_KEY || '';
 const SAMPLE_IMAGE = __ENV.SAMPLE_IMAGE || '';
 const ENABLE_GENERATE_SCENARIO = (__ENV.ENABLE_GENERATE_SCENARIO || 'false') === 'true';
+// Optional allowlist of closed-profile scenarios (gallery, download, generate).
+// An empty value keeps the historical behavior of running all of them.
+const SCENARIO_FILTER = (__ENV.SCENARIOS || '')
+  .split(',')
+  .map((name) => name.trim())
+  .filter(Boolean);
+
+function wants(name) {
+  return SCENARIO_FILTER.length === 0 || SCENARIO_FILTER.includes(name);
+}
+
+// Constant-VU iterations pause after each iteration. The arrival profile sets
+// THINK_TIME=0 because pacing comes from the executor, not from the VU.
+const THINK_TIME = Number(__ENV.THINK_TIME ?? 0.2);
+const ARRIVAL = (__ENV.EXECUTOR || 'closed-vus').toLowerCase() === 'arrival';
 
 const gallerySearchDuration = new Trend('gallery_search_duration_ms');
 const downloadDuration = new Trend('file_download_duration_ms');
 
+// Staircase that crosses the Python v2.0.1 knee near 240 req/s and probes the
+// Go backend past 1,200 req/s. Gallery iterations issue three requests each, so
+// the request rate is roughly 3x the gallery rate plus the download rate.
+const DEFAULT_ARRIVAL_STAGES = '10:10s,25:15s,50:15s,100:15s,150:15s,250:15s,400:15s';
+const DEFAULT_ARRIVAL_DOWNLOAD_STAGES = '2:10s,4:15s,8:15s,16:15s,25:15s,42:15s,67:15s';
+
+function parseStages(spec) {
+  return spec.split(',').map((stage) => {
+    const [target, duration] = stage.split(':');
+    return { target: Number(target), duration: duration.trim() };
+  });
+}
+
+const closedScenarios = {
+  ...(wants('gallery')
+    ? {
+        gallery_pagination: {
+          executor: 'constant-vus',
+          vus: Number(__ENV.GALLERY_VUS || 10),
+          duration: __ENV.DURATION || '30s',
+          exec: 'galleryPagination',
+        },
+      }
+    : {}),
+  ...(wants('download')
+    ? {
+        file_download: {
+          executor: 'constant-vus',
+          vus: Number(__ENV.DOWNLOAD_VUS || 5),
+          duration: __ENV.DURATION || '30s',
+          exec: 'fileDownload',
+        },
+      }
+    : {}),
+  ...(ENABLE_GENERATE_SCENARIO && wants('generate')
+    ? {
+        concurrent_generate: {
+          executor: 'constant-vus',
+          vus: Number(__ENV.GENERATE_VUS || 4),
+          duration: __ENV.DURATION || '30s',
+          exec: 'concurrentGenerate',
+        },
+      }
+    : {}),
+};
+
+const arrivalScenarios = {
+  gallery_arrival: {
+    executor: 'ramping-arrival-rate',
+    startRate: 10,
+    timeUnit: '1s',
+    preAllocatedVUs: Number(__ENV.ARRIVAL_PRE_VUS || 50),
+    maxVUs: Number(__ENV.ARRIVAL_MAX_VUS || 400),
+    stages: parseStages(__ENV.ARRIVAL_STAGES || DEFAULT_ARRIVAL_STAGES),
+    exec: 'galleryPagination',
+  },
+  file_arrival: {
+    executor: 'ramping-arrival-rate',
+    startRate: 2,
+    timeUnit: '1s',
+    preAllocatedVUs: Number(__ENV.ARRIVAL_DOWNLOAD_PRE_VUS || 10),
+    maxVUs: Number(__ENV.ARRIVAL_DOWNLOAD_MAX_VUS || 100),
+    stages: parseStages(__ENV.ARRIVAL_DOWNLOAD_STAGES || DEFAULT_ARRIVAL_DOWNLOAD_STAGES),
+    exec: 'fileDownload',
+  },
+};
+
 export const options = {
-  scenarios: {
-    gallery_pagination: {
-      executor: 'constant-vus',
-      vus: Number(__ENV.GALLERY_VUS || 10),
-      duration: __ENV.DURATION || '30s',
-      exec: 'galleryPagination',
-    },
-    file_download: {
-      executor: 'constant-vus',
-      vus: Number(__ENV.DOWNLOAD_VUS || 5),
-      duration: __ENV.DURATION || '30s',
-      exec: 'fileDownload',
-    },
-    ...(ENABLE_GENERATE_SCENARIO
-      ? {
-          concurrent_generate: {
-            executor: 'constant-vus',
-            vus: Number(__ENV.GENERATE_VUS || 4),
-            duration: __ENV.DURATION || '30s',
-            exec: 'concurrentGenerate',
-          },
-        }
-      : {}),
-  },
-  thresholds: {
-    http_req_failed: ['rate<0.02'],
-    checks: ['rate>0.98'],
-    gallery_search_duration_ms: ['p(95)<500'],
-    file_download_duration_ms: ['p(95)<500'],
-  },
+  scenarios: ARRIVAL ? arrivalScenarios : closedScenarios,
+  // The arrival profile intentionally drives each target past its knee, so it
+  // reports the resulting failures instead of asserting on them.
+  thresholds: ARRIVAL
+    ? {}
+    : {
+        http_req_failed: ['rate<0.02'],
+        checks: ['rate>0.98'],
+        gallery_search_duration_ms: ['p(95)<500'],
+        file_download_duration_ms: ['p(95)<500'],
+      },
 };
 
 export function setup() {
@@ -81,6 +144,10 @@ function baseHeaders(data, extra = {}) {
   return headers;
 }
 
+function think() {
+  if (THINK_TIME > 0) sleep(THINK_TIME);
+}
+
 export function galleryPagination(data) {
   const listRes = http.get(
     `${BASE_URL}/api/gallery?page=1&page_size=8&include_counts=true`,
@@ -117,7 +184,7 @@ export function galleryPagination(data) {
       });
     }
   }
-  sleep(0.2);
+  think();
 }
 
 export function fileDownload(data) {
@@ -129,7 +196,7 @@ export function fileDownload(data) {
   check(response, {
     'image download returned bytes': (r) => r.status === 200 && r.body && r.body.byteLength > 0,
   });
-  sleep(0.2);
+  think();
 }
 
 export function concurrentGenerate(data) {
