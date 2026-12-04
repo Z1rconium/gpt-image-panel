@@ -8,9 +8,11 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/config"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/observability"
+	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/utils"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/db"
 	_ "github.com/mattn/go-sqlite3"
 )
@@ -446,5 +448,62 @@ func TestTrimGenerateJobsCascadesUnits(t *testing.T) {
 	}
 	if jobs != 2 || units != 4 {
 		t.Fatalf("expected 2 jobs / 4 units, got %d / %d", jobs, units)
+	}
+}
+
+func TestClaimImageJobUnitsBatchHonoursLimitAndOrder(t *testing.T) {
+	store, database := openTestImageJobsStore(t)
+	ctx := context.Background()
+	now := utils.UTCNow(time.Now().UTC())
+	lease := utils.UTCNow(time.Now().UTC().Add(2 * time.Minute))
+
+	// Two parents, ten queued units total.
+	for _, id := range []string{"job-a", "job-b"} {
+		parent := &JobRecord{JobID: id, Status: "queued"}
+		if _, _, err := store.EnqueueImageJob(ctx, parent, "generation", map[string]any{"prompt": id}, 5, "p1", "Default", "/v1/images/generations", nil, 0, 0, 20, 800); err != nil {
+			t.Fatalf("enqueue %s: %v", id, err)
+		}
+	}
+
+	// runningLimit caps the batch below the requested slots.
+	claimed, err := store.ClaimImageJobUnits(ctx, "worker-1", "tok-1", lease, now, 10, 3, 2, ImageJobUnitMaxRecoveries)
+	if err != nil {
+		t.Fatalf("batch claim: %v", err)
+	}
+	if len(claimed) != 3 {
+		t.Fatalf("expected 3 claimed units (running limit), got %d", len(claimed))
+	}
+	for _, u := range claimed {
+		if u.Status != "running" || u.ClaimToken == nil || *u.ClaimToken != "tok-1" {
+			t.Fatalf("unit %s not claimed under token: %+v", u.UnitID, u)
+		}
+	}
+
+	// The DB-side guard must stop further claims at the running limit.
+	again, err := store.ClaimImageJobUnits(ctx, "worker-1", "tok-2", lease, now, 5, 3, 2, ImageJobUnitMaxRecoveries)
+	if err != nil {
+		t.Fatalf("second batch claim: %v", err)
+	}
+	if len(again) != 0 {
+		t.Fatalf("expected no claims past the running limit, got %d", len(again))
+	}
+
+	// Raising the limit claims the remainder.
+	rest, err := store.ClaimImageJobUnits(ctx, "worker-2", "tok-3", lease, now, 10, 10, 2, ImageJobUnitMaxRecoveries)
+	if err != nil {
+		t.Fatalf("third batch claim: %v", err)
+	}
+	if len(rest) != 7 {
+		t.Fatalf("expected the remaining 7 units, got %d", len(rest))
+	}
+
+	var running int
+	if err := database.Read(ctx, func(conn *sql.Conn) error {
+		return conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM image_job_units WHERE status = 'running'`).Scan(&running)
+	}); err != nil {
+		t.Fatalf("count running: %v", err)
+	}
+	if running != 10 {
+		t.Fatalf("expected 10 running units, got %d", running)
 	}
 }

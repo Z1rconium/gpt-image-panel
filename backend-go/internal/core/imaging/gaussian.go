@@ -5,8 +5,11 @@ package imaging
 #include <stdint.h>
 #include <string.h>
 
-static void blur_gray(const uint8_t *src, uint8_t *dst, double *horizontal, double *row,
-		int *row_groups, int width, int height, const double *kernel, int radius) {
+// blur_gray accumulates in float32: the buffer is a 0..255 alpha mask, so
+// single precision keeps far more headroom than the 8-bit output needs while
+// halving the 2048^2 scratch footprint and the memory traffic of both passes.
+static void blur_gray(const uint8_t *src, uint8_t *dst, float *horizontal, float *row,
+		int *row_groups, int width, int height, const float *kernel, int radius) {
 	for (int y = 0; y < height; y++) {
 		const uint8_t *input = src + (size_t)y * width;
 		if (y > 0 && memcmp(input, input - width, (size_t)width) == 0) {
@@ -14,9 +17,9 @@ static void blur_gray(const uint8_t *src, uint8_t *dst, double *horizontal, doub
 			continue;
 		}
 		row_groups[y] = y;
-		double *out = horizontal + (size_t)y * width;
+		float *out = horizontal + (size_t)y * width;
 		for (int k = -radius; k <= radius; k++) {
-			double weight = kernel[k + radius];
+			float weight = kernel[k + radius];
 			int first = k < 0 ? -k : 0;
 			int end = k > 0 ? width - k : width;
 			if (first > width) first = width;
@@ -48,15 +51,15 @@ static void blur_gray(const uint8_t *src, uint8_t *dst, double *horizontal, doub
 			int sy = y + k;
 			if (sy < 0) sy = 0;
 			if (sy >= height) sy = height - 1;
-			const double *input = horizontal + (size_t)row_groups[sy] * width;
-			double weight = kernel[k + radius];
+			const float *input = horizontal + (size_t)row_groups[sy] * width;
+			float weight = kernel[k + radius];
 			for (int x = 0; x < width; x++) {
 				row[x] += input[x] * weight;
 			}
 		}
 		for (int x = 0; x < width; x++) {
-			double value = row[x] + 0.5;
-			out[x] = value >= 255.0 ? 255 : (uint8_t)value;
+			float value = row[x] + 0.5f;
+			out[x] = value >= 255.0f ? 255 : (uint8_t)value;
 		}
 	}
 }
@@ -75,30 +78,30 @@ func gaussianBlurGray(src []byte, w, h int, radius float64) []byte {
 		return dst
 	}
 	kRadius := max(1, int(math.Ceil(radius*3)))
-	kernel := make([]float64, 2*kRadius+1)
+	kernel := make([]float32, 2*kRadius+1)
 	var sum float64
 	inv2s2 := 1 / (2 * radius * radius)
 	for i := -kRadius; i <= kRadius; i++ {
 		weight := math.Exp(-float64(i*i) * inv2s2)
-		kernel[i+kRadius] = weight
+		kernel[i+kRadius] = float32(weight)
 		sum += weight
 	}
 	for i := range kernel {
-		kernel[i] /= sum
+		kernel[i] = float32(float64(kernel[i]) / sum)
 	}
 
 	// Accumulate each coefficient across contiguous rows so the compiler can
 	// vectorize both passes. Keep the coefficient order and clamp at both edges.
-	horizontal := make([]float64, len(src))
-	row := make([]float64, w)
+	horizontal := make([]float32, len(src))
+	row := make([]float32, w)
 	rowGroups := make([]C.int, h)
 	C.blur_gray(
 		(*C.uint8_t)(unsafe.Pointer(&src[0])),
 		(*C.uint8_t)(unsafe.Pointer(&dst[0])),
-		(*C.double)(unsafe.Pointer(&horizontal[0])),
-		(*C.double)(unsafe.Pointer(&row[0])),
+		(*C.float)(unsafe.Pointer(&horizontal[0])),
+		(*C.float)(unsafe.Pointer(&row[0])),
 		&rowGroups[0], C.int(w), C.int(h),
-		(*C.double)(unsafe.Pointer(&kernel[0])),
+		(*C.float)(unsafe.Pointer(&kernel[0])),
 		C.int(kRadius),
 	)
 	return dst

@@ -184,6 +184,95 @@ func (s *Store) ClaimNextImageJobUnit(
 	return claimed, err
 }
 
+// ClaimImageJobUnits claims up to limit expired-or-queued units in one write
+// transaction, returning them in claim order. The single-unit claim path costs
+// one write transaction per unit, which is what a dispatch burst amplifies.
+func (s *Store) ClaimImageJobUnits(
+	ctx context.Context,
+	workerID, claimToken, leaseExpiresAt, now string,
+	limit, runningLimit, maxAttempts, maxRecoveries int,
+) ([]*UnitRecord, error) {
+	if maxAttempts < 1 {
+		maxAttempts = 1
+	}
+	if maxRecoveries < 1 {
+		maxRecoveries = ImageJobUnitMaxRecoveries
+	}
+	if runningLimit < 1 {
+		runningLimit = 1
+	}
+	// Claiming past the running limit is pointless: the UPDATE guard would drop
+	// the extra rows anyway.
+	limit = min(limit, runningLimit)
+	if limit < 1 {
+		return nil, nil
+	}
+
+	var claimed []*UnitRecord
+	err := s.db.WriteTx(ctx, func(conn *sql.Conn) error {
+		rows, err := conn.QueryContext(ctx, `
+			WITH
+				running_count(value) AS (
+					SELECT COUNT(*) FROM image_job_units
+					WHERE status = 'running' AND claim_expires_at IS NOT NULL AND claim_expires_at > ?
+				),
+				candidate(unit_id, priority, claim_expires_at, created_at, unit_index) AS (
+					SELECT unit_id, 0, claim_expires_at, created_at, unit_index FROM image_job_units
+					WHERE status = 'running' AND claim_expires_at IS NOT NULL AND claim_expires_at <= ?
+					  AND (attempts < ? OR (checkpointed = 1 AND recovery_count < ?))
+					UNION ALL
+					SELECT unit_id, 1, claim_expires_at, created_at, unit_index FROM image_job_units
+					WHERE status = 'queued'
+				),
+				selected(unit_id) AS (
+					SELECT unit_id FROM candidate
+					ORDER BY priority ASC, claim_expires_at ASC, created_at ASC, unit_index ASC
+					LIMIT ?
+				)
+			UPDATE image_job_units
+			SET status = 'running',
+				claimed_by = ?,
+				claim_token = ?,
+				attempts = attempts + 1,
+				recovery_count = recovery_count + CASE WHEN status = 'running' THEN 1 ELSE 0 END,
+				claim_expires_at = ?,
+				stage = COALESCE(NULLIF(stage, 'queued'), stage),
+				message = COALESCE(message, 'Running image unit'),
+				started_at = COALESCE(started_at, ?),
+				updated_at = ?
+			WHERE unit_id IN (SELECT unit_id FROM selected)
+			  AND (SELECT value FROM running_count) < ?
+			RETURNING `+imageJobUnitColumnsSQL,
+			now, now, maxAttempts, maxRecoveries, limit,
+			workerID, claimToken, leaseExpiresAt, now, now, runningLimit,
+		)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = rows.Close() }()
+		for rows.Next() {
+			rec, serr := scanUnitRecord(rows)
+			if serr != nil {
+				return serr
+			}
+			claimed = append(claimed, rec)
+		}
+		return rows.Err()
+	}, db.WithMetricName("claim_image_job_units"))
+	if err != nil {
+		return nil, err
+	}
+	for _, rec := range claimed {
+		if rec.Attempts > 1 {
+			s.incMetric("image_jobs.unit_reclaimed", 1)
+		}
+		if rec.RecoveryCount > 1 {
+			s.incMetric("image_jobs.unit_recovered", 1)
+		}
+	}
+	return claimed, nil
+}
+
 // RenewImageJobUnitLease extends claim_expires_at under the claim_token fence WITHOUT touching updated_at.
 func (s *Store) RenewImageJobUnitLease(ctx context.Context, unitID, claimToken, claimExpiresAt string) (bool, error) {
 	var renewed bool

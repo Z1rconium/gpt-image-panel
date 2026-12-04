@@ -44,11 +44,28 @@ func errorMessageFromEvent(ev map[string]any) string {
 }
 
 type chatToolCallState struct {
-	id        string
-	name      string
-	arguments string
-	started   bool
-	done      bool
+	id      string
+	name    string
+	started bool
+	done    bool
+	// args accumulates streamed argument deltas. Appending into a byte slice
+	// grows amortised O(1); `arguments += delta` re-copied the whole payload per
+	// delta, which is quadratic for large tool inputs.
+	args []byte
+}
+
+func (c *chatToolCallState) appendArguments(delta string) {
+	c.args = append(c.args, delta...)
+}
+
+func (c *chatToolCallState) setArguments(args string) {
+	c.args = append(c.args[:0], args...)
+}
+
+// argumentsJSON returns the accumulated tool-call arguments. The conversion
+// copies once so later appends can never alias a handed-out string.
+func (c *chatToolCallState) argumentsJSON() string {
+	return string(c.args)
 }
 
 // ChatStreamParser turns /v1/chat/completions stream events into neutral Agent events.
@@ -113,7 +130,7 @@ func (p *ChatStreamParser) Feed(ev map[string]any) ([]AgentStreamEvent, error) {
 						call.name += name
 					}
 					if args, ok := fn["arguments"].(string); ok {
-						call.arguments += args
+						call.appendArguments(args)
 					}
 				}
 				if call.name != "" && !call.started {
@@ -149,7 +166,7 @@ func (p *ChatStreamParser) completeCalls() []AgentStreamEvent {
 		if !call.started {
 			out = append(out, ToolCallStarted{CallID: callID, Name: call.name})
 		}
-		args := call.arguments
+		args := call.argumentsJSON()
 		if args == "" {
 			args = "{}"
 		}
@@ -177,9 +194,21 @@ func (p *ChatStreamParser) Finish() []AgentStreamEvent {
 type respToolCallState struct {
 	callID    string
 	name      string
-	arguments string
 	started   bool
 	done      bool
+	args      []byte
+}
+
+func (c *respToolCallState) appendArguments(delta string) {
+	c.args = append(c.args, delta...)
+}
+
+func (c *respToolCallState) setArguments(args string) {
+	c.args = append(c.args[:0], args...)
+}
+
+func (c *respToolCallState) argumentsJSON() string {
+	return string(c.args)
 }
 
 type textSeenKey struct {
@@ -293,7 +322,7 @@ func (p *ResponsesStreamParser) callFor(item map[string]any) *respToolCallState 
 		call.name = name
 	}
 	if args, ok := item["arguments"].(string); ok && args != "" {
-		call.arguments = args
+		call.setArguments(args)
 	}
 	return call
 }
@@ -315,7 +344,7 @@ func (p *ResponsesStreamParser) completeCall(call *respToolCallState) []AgentStr
 	}
 	out := p.startCall(call)
 	call.done = true
-	args := call.arguments
+	args := call.argumentsJSON()
 	if args == "" {
 		args = "{}"
 	}
@@ -379,14 +408,14 @@ func (p *ResponsesStreamParser) Feed(ev map[string]any) ([]AgentStreamEvent, err
 		itemID, _ := ev["item_id"].(string)
 		if call := p.calls[itemID]; call != nil {
 			if delta, ok := ev["delta"].(string); ok {
-				call.arguments += delta
+				call.appendArguments(delta)
 			}
 		}
 	case evType == "response.function_call_arguments.done":
 		itemID, _ := ev["item_id"].(string)
 		if call := p.calls[itemID]; call != nil {
 			if args, ok := ev["arguments"].(string); ok {
-				call.arguments = args
+				call.setArguments(args)
 			}
 		}
 	case evType == "response.output_item.done":
@@ -395,7 +424,7 @@ func (p *ResponsesStreamParser) Feed(ev map[string]any) ([]AgentStreamEvent, err
 			if t, _ := item["type"].(string); t == "function_call" {
 				call := p.callFor(item)
 				if args, ok := item["arguments"].(string); ok {
-					call.arguments = args
+					call.setArguments(args)
 				}
 				out = append(out, p.completeCall(call)...)
 			}

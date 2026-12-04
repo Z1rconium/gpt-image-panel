@@ -107,6 +107,8 @@ func (s *Service) RunImageUnitDispatcher(ctx context.Context, workerID string) e
 		IdleInterval: pollInterval,
 		MaxBackoff:   imageDispatcherMaxIdleBackoff,
 		KickCh:       s.kickCh,
+		// Keep idle cycles read-only: the precheck decides whether a claim write
+		// transaction is worth opening at all.
 		PrecheckFn: func(pctx context.Context) (bool, error) {
 			c := s.cfgStore.Load()
 			maxAttempts := 2
@@ -133,7 +135,9 @@ func (s *Service) RunImageUnitDispatcher(ctx context.Context, workerID string) e
 			}
 			return hasWork, nil
 		},
-		ClaimFn: func(cctx context.Context) (*ijstore.UnitRecord, error) {
+		// One write transaction claims the whole free slot budget instead of one
+		// write transaction per unit.
+		BatchClaimFn: func(bctx context.Context, slots int) ([]*ijstore.UnitRecord, error) {
 			c := s.cfgStore.Load()
 			maxAttempts := 2
 			runningLimit := 10
@@ -145,12 +149,13 @@ func (s *Service) RunImageUnitDispatcher(ctx context.Context, workerID string) e
 					runningLimit = c.MaxActiveGenerateJobs
 				}
 			}
-			return s.store.ClaimNextImageJobUnit(
-				cctx,
+			return s.store.ClaimImageJobUnits(
+				bctx,
 				workerID,
 				newClaimTokenHex(),
 				ImageUnitLeaseExpiresAt(c),
 				utils.UTCNow(time.Now().UTC()),
+				slots,
 				runningLimit,
 				maxAttempts,
 				ijstore.ImageJobUnitMaxRecoveries,

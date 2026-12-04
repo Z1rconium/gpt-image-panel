@@ -10,12 +10,28 @@ package imaging
 #include <string.h>
 #include "thumb_fast.h"
 
+// img_vips_init pins libvips to the worker-oriented defaults (one thread per
+// worker, no operation/memory/file caches) because the current deployment runs
+// 2 workers x 2 cores and scales through worker processes.
+//
+// Both knobs stay overridable for a single-worker multi-core deployment:
+//   VIPS_CONCURRENCY  libvips thread count inside a process (default 1)
+//   VIPS_CACHE_MAX    max cached libvips operations (default 0 = disabled)
+static int img_env_positive_int(const char *name, int fallback) {
+	const char *raw = getenv(name);
+	if (raw == NULL || *raw == '\0') {
+		return fallback;
+	}
+	int value = atoi(raw);
+	return value > 0 ? value : fallback;
+}
+
 static int img_vips_init() {
 	if (VIPS_INIT("gpt-image-panel") != 0) {
 		return -1;
 	}
-	vips_concurrency_set(1);
-	vips_cache_set_max(0);
+	vips_concurrency_set(img_env_positive_int("VIPS_CONCURRENCY", 1));
+	vips_cache_set_max(img_env_positive_int("VIPS_CACHE_MAX", 0));
 	vips_cache_set_max_mem(0);
 	vips_cache_set_max_files(0);
 	return 0;
