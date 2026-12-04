@@ -1,5 +1,13 @@
 # Changelog
 
+## v3.0.2
+
+- Land the P0 performance batch from the 2026-12-04 review: gallery imports now stage validated archive members in `ImagesDir/.import-staging` instead of keeping every image in memory (peak per-import memory drops from the total-bytes ceiling of 1 GB to the largest single image), one ZIP open plus one metadata pass replaces three ZIP validations and 2-3 NDJSON scans, and crash leftovers are reclaimed by a 6-hour staging sweep.
+- SSE fan-out now encodes each event payload once at publish time (`Event.Payload`/`Digest`/`Version`) and every subscriber appends a single-allocation frame, cutting per-subscriber frame cost from `6,696 ns`/`44 allocs` to `168 ns`/`1 alloc` with byte-identical wire frames.
+- Paste-back reads the result dimensions from the container header instead of decoding 16 MB of pixels for the aspect guard (L8 p50 `255.24 ms` → `237.33 ms`), vision previews decode oversized images straight to the fitted size with one header parse per image, and JPEG alpha stripping moved into libvips.
+- Parent image-job aggregation reads an 11-column projection instead of all 31 columns with 8 JSON decodes, fetches parent and units in one read transaction, no longer re-reads the row it just updated, and aggregates only when the last active unit lands, replacing O(units²) aggregate reads per job with O(1).
+- Also includes the same-day refinements: progress-update `RETURNING` projection, bytes-based upstream SSE parsing without the temp-file detour, parallel inline base64 decoding, the progress `flushNow` channel, admission provider dedupe, and `/api/version/latest` singleflight.
+
 ## v3.0.1
 
 - Add version-keyed `total_bytes` cache (`2s` TTL / `512` cap, invalidated alongside `countCache` and on `UpdateGalleryEntry` changes to `bytes`/`filename`) and push `bytes IS NOT NULL` into the inner `GROUP BY filename` subquery to hit covering index `idx_gallery_entries_filename_bytes`.
