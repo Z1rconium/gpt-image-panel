@@ -181,3 +181,16 @@ jobs:
           npm --prefix frontend run build
           npm --prefix frontend run precompress
           npm --prefix frontend run test:e2e:live
+      # Keep the Playwright trace and HTML report of a failed shard; without
+      # them a bare "Test timeout" annotation gives no way to see which step
+      # hung. Names are per shard so the two matrix jobs never collide.
+      - name: Upload Playwright artifacts (${{ matrix.shard }})
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: playwright-${{ matrix.shard }}
+          path: |
+            frontend/test-results
+            frontend/playwright-report
+          if-no-files-found: ignore
+          retention-days: 7

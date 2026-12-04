@@ -42,14 +42,29 @@ export async function setupEdit(page: Page, options: Parameters<typeof loadApp>[
 export const editorDialog = (page: Page) => page.getByRole('dialog', { name: /^Markup/ });
 export const editorCanvas = (page: Page) => page.getByLabel('Markup canvas', { exact: true });
 
-/** Waits for the enter/exit animation, which scales the dialog, to finish. */
-export async function settle(page: Page) {
-  await page.evaluate(async () => {
-    const finite = document
-      .getAnimations()
-      .filter((animation) => Number.isFinite(animation.effect?.getComputedTiming().endTime as number));
-    await Promise.all(finite.map((animation) => animation.finished.catch(() => undefined)));
-  });
+/**
+ * Waits for the enter/exit animation, which scales the dialog, to finish.
+ *
+ * The wait is bounded on purpose. `animation.finished` stays pending forever
+ * when the renderer stops advancing the animation clock (seen once on a loaded
+ * CI runner with the 4096x4096 fixture), and an unbounded wait turns that into
+ * a bare test timeout with no useful signal. The entrance animation is
+ * cosmetic, so a stalled one must not fail the test; the assertions that follow
+ * decide whether the editor is actually usable.
+ */
+export async function settle(page: Page, timeoutMs = 1_000) {
+  await page.evaluate(
+    (timeout) => {
+      const finite = document
+        .getAnimations()
+        .filter((animation) => Number.isFinite(animation.effect?.getComputedTiming().endTime as number));
+      return Promise.race([
+        Promise.all(finite.map((animation) => animation.finished.catch(() => undefined))),
+        new Promise((resolve) => setTimeout(resolve, timeout))
+      ]);
+    },
+    timeoutMs
+  );
 }
 
 export async function openEditor(page: Page, name = 'Draw markup') {
