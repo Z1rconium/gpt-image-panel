@@ -37,24 +37,20 @@ This project is only a control panel. It does not provide, proxy, resell, or mod
 
 ## Features
 
-- **Generation** through `/v1/images/generations`, `/v1/responses`, or OpenAI-compatible `/v1/chat/completions`.
-- **GPT Image 2.6** (`gpt-image-2.6-flare` / `gpt-image-2.6-sunburst`) with independent complexity control, vector SVG, animated GIF, and markup-guided edits. **GPT Image 2.5** is also supported; `gpt-image-2` stays the default.
-- **Editing** through `/v1/images/edits` with a built-in mask editor (brush/shape/lasso, feathering, auto gap-fill) and a browser markup editor (pen/arrow/shape/text, 100-step undo). Masked results paste back onto the untouched original with a color-drift guard.
-- **Reference asset packs**: ordered gallery collections that can be reused as multi-image edit sources or referenced in Agent chat with `@alias`.
-- **API presets** with base URL/path/key, health checks, SOCKS5 proxy, webhook, env-ref secrets, and capability flags (`supports_mask`, `prompt_guard`).
-- **AI Assistant**: prompt rewrite/check/variants, parameter recommendations, job diagnosis, edit planning, and gallery image analysis. Requires an endpoint whose model supports function calling.
-- **Agent mode**: multi-turn chat where the model plans and creates images through the job queue — batches, dependent rounds, and edits of earlier images via `@` references. History is server-side and streaming resumes after reconnects.
-- **Job queue** on SQLite with SSE progress, cancellation, retry, persisted history, and shared concurrency limits. Repeated Generate clicks append to one preview group instead of replacing earlier results, and every running job is tracked independently.
-- **Streaming previews** (opt-in, 1–10 images) with per-job token usage and estimated USD cost when the upstream reports `usage`.
-- **Gallery** with cursor pagination, search/filter, favorites, collections with cover overview, lightbox, batch actions, ZIP import/export, and thumbnails.
-- **Optional Cloudflare R2** backup sync; local SQLite and images remain the source of truth.
+- **Generation** via `/v1/images/generations`, `/v1/responses`, or OpenAI-compatible `/v1/chat/completions`. **GPT Image 2.6** (`flare`/`sunburst`) adds complexity control, vector SVG, animated GIF, and markup-guided edits; `gpt-image-2` remains the default.
+- **Editing** via `/v1/images/edits` with a browser mask editor (brush/shape/lasso, feathering, gap-fill) and markup editor. Masked results paste back onto the untouched original with a color-drift guard.
+- **AI Assistant & Agent mode**: prompt rewrite/check/variants, parameter recommendations, job diagnosis, and multi-turn agent chat that plans and creates images through the job queue — batches, dependent rounds, and `@` references to earlier images, with server-side history and resumable streaming. Requires a function-calling model.
+- **Job queue** on SQLite with SSE progress, cancellation, retry, persisted history, and shared concurrency limits. Opt-in streaming previews (1–10 images) show token usage and estimated USD cost when the upstream reports `usage`.
+- **API presets** with base URL/path/key, health checks, SOCKS5 proxy, webhook, env-ref secrets, and capability flags (`supports_mask`, `prompt_guard`); presets export/import as JSON and share via link, never containing the key.
+- **Reference asset packs**: ordered gallery collections reusable as multi-image edit sources or `@alias` references in Agent chat.
+- **Gallery** with cursor pagination, search/filter, favorites, collections, lightbox, batch actions, ZIP import/export, and thumbnails; optional Cloudflare R2 backup sync (local SQLite and images stay the source of truth).
 - **Security**: access-key gate, IP/Host allowlists, trusted proxy headers, CSRF checks, CSP nonce injection, and optional JSON/Prometheus metrics.
 
 ## Quick Start
 
 ### Prepare storage directories
 
-When using Docker's default UID/GID mapping on Linux, the container needs write access to its bind-mounted storage as `1001:1001`. Before using either Docker example below, run these commands from the project directory on the host to prepare the app's dedicated storage directories.
+On Linux with Docker's default UID/GID mapping, the container writes to its bind mounts as `1001:1001`. From the project directory on the host, run:
 
 ```bash
 sudo mkdir -p images data/logs
@@ -69,15 +65,13 @@ cp .env.example .env
 docker-compose up -d --force-recreate
 ```
 
-Open `http://127.0.0.1:9090`.
-
-Compose binds to loopback and serves plain HTTP, so disable Secure cookies for local use:
+Open `http://127.0.0.1:9090`. Compose binds to loopback and serves plain HTTP, so disable Secure cookies for local use:
 
 ```bash
 ACCESS_COOKIE_SECURE=false ACCESS_KEY_COOKIE_NAME=gpt_image_access docker-compose up -d --force-recreate
 ```
 
-Keep `ACCESS_COOKIE_SECURE=true` when serving over HTTPS. To skip the access gate for local testing, leave `ACCESS_KEY` empty and set `ALLOW_UNAUTHENTICATED=true` — every non-health route then becomes public.
+Keep `ACCESS_COOKIE_SECURE=true` when serving over HTTPS. To skip the access gate for local testing, leave `ACCESS_KEY` empty and set `ALLOW_UNAUTHENTICATED=true`.
 
 ### Docker
 
@@ -119,7 +113,7 @@ ALLOWED_HOSTS=panel.example.com
 ACCESS_COOKIE_SECURE=true
 ```
 
-Caddy automatic HTTPS needs the hostname to resolve to this server and ports `80`/`443` reachable. Behind a CDN proxy, make sure its edge certificate covers the full hostname, or browsers may fail with `ERR_SSL_VERSION_OR_CIPHER_MISMATCH` before traffic reaches Caddy. If Caddy runs in a container, `127.0.0.1` refers to that container — use the app service name instead.
+Automatic HTTPS requires the hostname to resolve to this server with ports `80`/`443` reachable; behind a CDN, its edge certificate must cover the full hostname. If Caddy runs in a container, `127.0.0.1` refers to that container — use the app service name instead.
 
 ### Troubleshooting
 
@@ -134,15 +128,7 @@ Caddy automatic HTTPS needs the hostname to resolve to this server and ports `80
 
 All environment variables and defaults are documented in **[CONFIGURATION.md](CONFIGURATION.md)**; `.env.example` lists the common ones.
 
-Settings resolve in three layers:
-
-1. **Environment variables** — read once at process start.
-2. **Overall Config** — overrides persisted in SQLite via `/api/settings/overall-config`. Hot-reloadable keys apply immediately; others need a restart.
-3. **Web Settings** — API presets, prompt optimizer, AI Assistant, R2, and NodeImage are read from SQLite once saved, after which the matching env var has no further effect.
-
-Compose forwards only the variables listed in `docker-compose.yml`. If a secret registry entry references another env var, add that var explicitly to the service environment.
-
-Common variables:
+Settings resolve in three layers: **environment variables** (read once at process start), **Overall Config** (overrides persisted in SQLite via `/api/settings/overall-config`; hot-reloadable keys apply immediately), and **Web Settings** (API presets, prompt optimizer, AI Assistant, R2, NodeImage — once saved, the matching env var no longer applies). Compose forwards only the variables listed in `docker-compose.yml`.
 
 | Variable | Purpose |
 | --- | --- |
@@ -156,45 +142,32 @@ Common variables:
 | `SECRET_REGISTRY_JSON` | Declares `${ENV_VAR}` references with purpose and origin bindings. |
 | `ENABLE_METRICS` | Enables JSON/Prometheus metrics. |
 
-With `ENABLE_METRICS=true`, `/api/metrics` exposes SQLite coordination diagnostics: `sqlite.write_txn`, `sqlite.write_lock_wait_ms`, `sqlite.write_txn_hold_ms` (watch p95 as `MAX_ACTIVE_GENERATE_JOBS` grows), `sqlite.busy_retries`, and image-unit lease health (`lease_renewed`, `lease_lost`, `unit_reclaimed`). `lease_lost` should stay at zero.
+With `ENABLE_METRICS=true`, `/api/metrics` exposes SQLite coordination and image-unit lease diagnostics (`lease_lost` should stay at zero).
 
 ## Usage
 
-1. Open the panel and unlock with `ACCESS_KEY`. The header button switches between English and Simplified Chinese per browser.
-2. In **Settings**, create or select an API preset: base URL, path, model, response format, and API key or env ref.
-3. Optionally configure SOCKS5 proxy, webhook, prompt optimizer, AI Assistant, R2 backup, or NodeImage upload, then save and run the health check.
-4. Generate from a prompt, or upload/select source images and run edits.
-5. Use **Gallery** for reuse, filtering, favorites, batch actions, import/export, and R2 sync.
+1. Open the panel and unlock with `ACCESS_KEY`. The header button switches between English and Simplified Chinese.
+2. In **Settings**, create or select an API preset (base URL, path, model, response format, API key or env ref). Optionally configure SOCKS5 proxy, webhook, prompt optimizer, AI Assistant, R2 backup, or NodeImage upload, then save and run the health check.
+3. Generate from a prompt, or upload/select source images and run edits.
+4. Use **Gallery** for reuse, filtering, favorites, batch actions, import/export, and R2 sync.
 
-**Preset shortcuts**: `/?apiUrl=https://api.example.com&apiModel=gpt-image-2` offers to create a preset with that URL and model. Nothing is saved until you confirm, the API key stays empty, only `https` is accepted, and parameters are stripped from the address bar. (`?model=` is the gallery filter, hence `apiModel`.)
+**Presets**: `/?apiUrl=https://api.example.com&apiModel=gpt-image-2` offers to create a preset with that URL and model — nothing is saved until you confirm, only `https` is accepted, and the parameters are stripped from the address bar (`?model=` is the gallery filter, hence `apiModel`). **Export** downloads a versioned JSON package that never contains the key, **Share link** copies a `?preset=` link, and **Import** previews a file, clipboard JSON, or shared link before applying.
 
-**Preset sharing**: **Export** downloads a versioned JSON package (never containing the key), **Share link** copies a `?preset=` link, and **Import** previews a file, clipboard JSON, or shared link before applying.
-
-**Agent mode**: enable it in Settings → AI Assistant with a function-calling model, then switch to **Agent** in the header. Reference earlier images with `@round-1-image-1`, attach gallery images, and press Ctrl/Cmd+Enter. Use Stop to cancel a running reply.
-
-### Agent paths and search
-
-**Edit message → Send as new branch** or **Regenerate** creates a sibling of a historical turn; **Conversation path** restores any path after reload. Switching paths creates no requests and stops no work — stop the active turn before editing. Only ancestors on the executing path enter model history. Image IDs stay stable, but displayed round numbers follow the current path. Deleting gallery images invalidates references on all paths; deleting a conversation keeps its gallery images.
-
-Web search is **off by default**. Enable **Allow web search** only after confirming your endpoint/model supports Responses web search; it requires the `/v1/responses` path. Incompatible configurations block submission rather than silently retrying without search. Citations from upstream annotations are saved with the turn and restored on reload.
+**Agent mode**: enable it in Settings → AI Assistant with a function-calling model, then switch to **Agent** in the header. Reference earlier images with `@round-1-image-1`, attach gallery images, and press Ctrl/Cmd+Enter; Stop cancels a running reply. **Send as new branch** and **Regenerate** create siblings of a historical turn, and **Conversation path** restores any path after reload — only ancestors on the executing path enter model history, and switching paths stops no work. Web search is off by default and requires a `/v1/responses` endpoint that supports it; incompatible configurations block submission instead of silently retrying without search.
 
 ### GPT Image 2.6
 
-Choose `gpt-image-2.6-flare` for fast iteration or `gpt-image-2.6-sunburst` for detailed compositions and precise edits. Both support `auto/low/medium/high/xhigh/max` quality, with **Complexity** controlling planning separately from quality.
+`gpt-image-2.6-flare` suits fast iteration; `gpt-image-2.6-sunburst` suits detailed compositions and precise edits. Both support `auto/low/medium/high/xhigh/max` quality, with **Complexity** controlling planning separately from quality.
 
-- **Markup edits**: draw in the browser (**Draw markup**) or upload a transparent PNG layer. The overlay is sent separately as `markup` and never flattened onto the original. It must match the upright primary image, contain transparent pixels, and stay under 50 MiB. Markup and masks are mutually exclusive, and markup edits do not use paste-back.
-- **SVG**: single vector result; preview and download keep the vector, the gallery uses a raster thumbnail. Active content, embedded images, and external resources are rejected.
-- **GIF**: 2–64 frames at 20–2000 ms each (default 9 × 200 ms). The lightbox plays the animation; thumbnails show the first frame.
-- SVG/GIF are generation-only — no reference inputs, masks, markup, streaming previews, or chroma removal. SVG is limited to one result.
-- Built-in 2.6 rates: $5/M text input, $8/M image input, $30/M image output tokens. SVG also has authoring-model charges; when unavailable, the estimate is marked incomplete.
+- **Markup edits**: draw in the browser or upload a transparent PNG layer. The overlay is sent separately as `markup`, never flattened onto the original. Markup and masks are mutually exclusive, and markup edits do not use paste-back.
+- **SVG**: a single vector result — preview/download keep the vector, the gallery uses a raster thumbnail. **GIF**: 2–64 frames at 20–2000 ms each (default 9 × 200 ms). Both are generation-only: no reference inputs, masks, markup, or streaming previews.
+- Built-in 2.6 rates: $5/M text input, $8/M image input, $30/M image output tokens, overridable with `IMAGE_COST_RATES_JSON`.
 
-The Docker image bundles the libvips/librsvg runtime. Local development needs libvips and librsvg dev packages (e.g. `apt-get install libvips-dev`); SVG rasterization runs in a sandboxed subprocess.
+The Docker image bundles the libvips/librsvg runtime; local development needs their dev packages (e.g. `apt-get install libvips-dev`), and SVG rasterization runs in a sandboxed subprocess.
 
 ### Mask editing and paste-back
 
-The Edit workflow includes a mask editor (brush/eraser/shape/lasso, zoom, feathering, magnetic snapping) or accepts an imported PNG mask. Automatic gap filling and edge smoothing only ever add editable pixels. Saved masks persist to `MASKS_DIR` and are restored on retry after verifying the source image still matches.
-
-By default (`MASK_PASTE_BACK_DEFAULT=true`), only the masked pixels come from the model; everything else reverts to the untouched original with a feathered boundary. A color-drift guard skips paste-back if the model altered pixels outside the mask. Turn it off per edit, or use `supports_mask=false` in a preset for upstreams that reject mask uploads.
+The Edit workflow includes a mask editor (brush/eraser/shape/lasso, feathering, magnetic snapping) or accepts an imported PNG mask; saved masks persist to `MASKS_DIR` and are restored on retry after the source image is re-verified. By default (`MASK_PASTE_BACK_DEFAULT=true`), only masked pixels come from the model and everything else reverts to the untouched original with a feathered boundary; a color-drift guard skips paste-back if the model altered pixels outside the mask. Turn it off per edit, or set `supports_mask=false` in a preset for upstreams that reject mask uploads.
 
 ### Supported upstream paths
 
@@ -209,30 +182,18 @@ For `/v1/responses` and `/v1/chat/completions`, size/quality/format/compression/
 
 ### Custom async providers
 
-Gateways that accept a task and finish later can use a declarative JSON mapping instead of the OpenAI paths. Choose **Custom async provider** in Settings and paste the mapping for your gateway.
-
-- **Flow**: submit → poll until a terminal status → read images. Paths support only `$.a.b[0]` and `[*]`; nothing is evaluated as code.
-- **Versions**: v1 uses status/result URLs from the response. v2 adds task-id mappings (`poll.task_id_path` + `poll.url_template`) for providers that return only an id, plus `"mode": "sync"` when the submit response already contains images.
-- **Edits**: an `edit_submit` section declares edit support; a configured mask or markup is always sent, and a mapping that can't carry one is rejected before submit.
-- **Safety**: status/result/cancel URLs must be on the same origin as the preset and pass the same SSRF checks. Images are downloaded without credentials.
-- **Recovery**: the unit persists the remote task id and deadline, so another worker resumes polling instead of resubmitting. A submit with no recorded response is marked `interrupted` and never resubmitted automatically.
-- **Diagnostics**: failed units keep a redacted record — open **Job History → Diagnostics** to inspect the stage, HTTP status, and failed mapping path.
+Gateways that accept a task and finish later can use a declarative JSON mapping instead of the OpenAI paths: choose **Custom async provider** in Settings and paste the mapping. The flow is submit → poll until a terminal status → read images; paths support only `$.a.b[0]` and `[*]`, nothing is evaluated as code. v2 mappings add task-id polling (`poll.task_id_path` + `poll.url_template`) and `"mode": "sync"` for providers whose submit response already contains images. Status/result/cancel URLs must be same-origin and pass SSRF checks, and images download without credentials. Interrupted units resume polling from the persisted task id instead of resubmitting, and failed units keep a redacted record under **Job History → Diagnostics**.
 
 ### Streaming preview and cost
 
-Streaming preview is opt-in for Images generation/edit and `/v1/responses`, with 1–10 images and 1–3 intermediate frames. Each image remains a separate queue unit under the concurrency limit. If a compatible upstream rejects `stream`/`partial_images`, the job fails with a clear error instead of silently retrying non-streaming, which could double-bill.
-
-Partial frames live only in server memory (`PREVIEW_CACHE_MAX_ENTRY_MB` / `PREVIEW_CACHE_MAX_ENTRIES`, defaults 8 MiB / 500 entries). A restarted or different worker has no frames to replay.
-
-**Estimated cost is not a bill.** It's computed only from the `usage` object the upstream returns; when usage or a model price is missing, the UI explains why instead of showing `$0.00`. Override rates with `IMAGE_COST_RATES_JSON`.
+Streaming preview is opt-in for Images generation/edit and `/v1/responses` (1–10 images, 1–3 intermediate frames); each image is a separate queue unit under the concurrency limit. If the upstream rejects `stream`/`partial_images`, the job fails with a clear error instead of silently retrying non-streaming, which could double-bill. Partial frames live only in server memory and are gone after a restart. **Estimated cost is not a bill** — it is computed only from the `usage` the upstream returns; when usage or a model price is missing, the UI explains why instead of showing `$0.00`.
 
 ### Gallery and notifications
 
-- Drag a selection rectangle on desktop, or use Ctrl/⌘/Shift. On touch screens a deliberate horizontal swipe toggles a card; vertical movement scrolls.
-- Gallery ZIP exports include collection names, asset aliases, and ordered members. Import creates new collections, suffixes name/alias conflicts, and restores members whose images were imported. Up to 10,000 images per import.
-- The lightbox supports pinch zoom, double-tap zoom, and long-press for download/favorite/edit. Escape closes the action menu before the viewer.
-- **Workspace preferences → Notify when tasks finish** is off by default and asks permission when enabled. Notifications fire once per image task or Agent turn while the page is in the background; a click opens the result. Use Webhooks for delivery after the page closes.
-- Queued tasks freeze non-secret provider settings. Changing the preset's API origin stops the queued task rather than sending updated credentials to the old origin.
+- Drag-select on desktop or Ctrl/⌘/Shift; on touch screens a horizontal swipe toggles a card. The lightbox supports pinch/double-tap zoom and long-press for download/favorite/edit.
+- ZIP exports include collection names, asset aliases, and member order; import restores them and suffixes conflicts (up to 10,000 images per import).
+- **Workspace preferences → Notify when tasks finish** is off by default; notifications fire once per image task or Agent turn while the page is in the background. Use Webhooks for delivery after the page closes.
+- Queued tasks freeze non-secret provider settings; changing the preset's API origin stops the queued task rather than sending updated credentials to the old origin.
 
 ## Development
 
@@ -251,10 +212,10 @@ Dockerfile  docker-compose.yml  .env.example
 
 ### Architecture
 
-- **Backend**: Go (`backend-go/`); standalone single-process binary (`cmd/gpt-image-panel`) handling HTTP/SSE, SQLite migrations (`EnsureSchema`), background dispatchers, libvips image processing, and static asset serving.
-- **Frontend**: SvelteKit static app; production backend serves `frontend/build/`.
-- **Storage**: images in `images/`, thumbnails in `images/thumbs/`, SQLite in `data/app.sqlite3`, logs in `data/logs/`.
-- **Coordination**: jobs, leases, SSE slots, and scheduler ownership use SQLite leases (`immediate` write transactions, `0700`/`0600` file permissions, UUID filenames, orphan GC TTL cleanup).
+- **Backend**: Go single binary (`backend-go/cmd/gpt-image-panel`) handling HTTP/SSE, SQLite migrations, background dispatchers, libvips image processing, and static asset serving.
+- **Frontend**: SvelteKit static app; the production backend serves `frontend/build/`.
+- **Storage**: images in `images/` (thumbnails in `images/thumbs/`), SQLite in `data/app.sqlite3`, logs in `data/logs/`.
+- **Coordination**: jobs, leases, SSE slots, and scheduler ownership use SQLite leases.
 - **Stack**: Go 1.24, go-sqlite3 (`sqlite_fts5`), libvips, librsvg, AWS SDK v2 · SvelteKit 3, TypeScript, Tailwind CSS 4 · Playwright, pytest (black-box contract tests). Browser baseline: Chrome 111+, Safari 16.4+, Firefox 128+.
 
 ### Local development
@@ -273,9 +234,7 @@ In another terminal:
 npm run frontend:dev
 ```
 
-Open `http://localhost:5173`. Vite proxies `/api` and `/health` to the Go backend at `127.0.0.1:9090`.
-
-Production-style smoke test:
+Open `http://localhost:5173`; Vite proxies `/api` and `/health` to the Go backend at `127.0.0.1:9090`. For a production-style smoke test:
 
 ```bash
 npm run frontend:build
@@ -294,33 +253,19 @@ npm run test:contract
 npm run test:e2e
 ```
 
-`go test`, `frontend:check`, `test:unit`, and the black-box HTTP contract suite run against the compiled Go binary (`gpt-image-panel-testhooks`). Bundle and worker checks inspect the production build, so run `npm run frontend:build` first:
-
-```bash
-npm --prefix frontend run check:bundle
-npm --prefix frontend run check:worker-build
-```
-
-Opt-in frontend performance suite:
-
-```bash
-npm run test:e2e:perf
-```
-
-If Playwright browsers are missing: `npm --prefix frontend exec playwright install chromium`. Run the focused subset relevant to your change; for release-bound work, run everything.
+Go tests, `frontend:check`, `test:unit`, and the black-box HTTP contract suite run against the compiled Go binary (`gpt-image-panel-testhooks`). Bundle and worker checks inspect the production build, so run `npm run frontend:build` first (`check:bundle`, `check:worker-build`). The opt-in frontend performance suite is `npm run test:e2e:perf`. If Playwright browsers are missing: `npm --prefix frontend exec playwright install chromium`.
 
 ### Contributor boundaries
 
-- Keep browser calls same-origin through `/api/*` — no direct frontend calls to upstream APIs, R2, webhook targets, or arbitrary image URLs.
-- Keep ownership boundaries under `backend-go/internal/`: routers in `api/routers/`, DTOs/validators in `schemas/`, persistence in `store/`, upstream/cloud clients in `integrations/`, business orchestration in `services/`, mirrored frontend types in `frontend/src/lib/api/types/`.
-- Keep public contracts stable unless a breaking change is intentional: paths, methods, status codes, cookies, SSE event names, response shapes, queue lifecycle, and cancellation semantics (`contracts/` holds frozen v2 snapshots for reference).
+- Keep browser calls same-origin through `/api/*`, and keep ownership boundaries under `backend-go/internal/`: routers in `api/routers/`, DTOs/validators in `schemas/`, persistence in `store/`, upstream/cloud clients in `integrations/`, orchestration in `services/`, mirrored frontend types in `frontend/src/lib/api/types/`.
+- Keep public contracts stable unless a breaking change is intentional: paths, methods, status codes, cookies, SSE event names, response shapes, and queue lifecycle (`contracts/` holds frozen v2 snapshots).
 - Keep validation centralized: image byte validation, safe paths, SSRF-sensitive URL handling, and secret masking.
 - When adding an environment variable, update `backend-go/internal/config/`, `CONFIGURATION.md`, `.env.example`, and `docker-compose.yml` when configurable in Compose.
-- Never commit runtime artifacts: `images/`, `data/`, `backend-go/bin/`, `frontend/build/`, `.svelte-kit/`, Playwright reports, dependency folders, databases, or logs.
+- Never commit runtime artifacts: `images/`, `data/`, `backend-go/bin/`, `frontend/build/`, `.svelte-kit/`, Playwright reports, databases, or logs.
 
 ## Roadmap
 
-The Python-to-Go backend migration is complete: since **`v3.0.0-beta.1`** the production runtime is a single Go binary (SQLite schema unchanged at version 43, so `./data` and `./images` stay reversible to `v2.0.1`). Design records are in `plan/adr/`; per-release details are in the [changelog](CHANGELOG.md).
+The Python-to-Go backend migration is complete: since **`v3.0.0-beta.1`** the production runtime is a single Go binary (SQLite schema unchanged at version 43, so `./data` and `./images` stay reversible to `v2.0.1`). Per-release details are in the [changelog](CHANGELOG.md).
 
 ## License
 
