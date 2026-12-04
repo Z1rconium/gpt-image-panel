@@ -82,6 +82,7 @@ For custom cost estimates, rates are USD per million tokens, for example:
 
 - `GPT_IMAGE_PANEL_IMAGE`: Compose image selector; defaults to `ghcr.io/z1rconium/gpt-image-linux:v3.0.2`.
 - SVG thumbnails use a Linux Landlock and seccomp sandbox. The host kernel and container profile must allow the Landlock syscalls. The renderer fails closed when it cannot set the policy.
+- Release images are published from a workstation: `deploy/docker-release.sh --push --promote-latest` builds both platforms on the persistent `gpt-image-linux-builder` and pushes `${IMAGE}:${TAG}` (`TAG` from `VERSION`) plus `:latest`. No CI workflow builds or pushes container images.
 - Docker build arguments `GO_BASE_IMAGE`, `RUNTIME_BASE_IMAGE`, and `NODE_BASE_IMAGE` override the Go 1.24 Bookworm, Debian Bookworm slim, and Node 24 Alpine base images respectively; see `Dockerfile`. `APP_VERSION` and `VCS_REF` build arguments set image labels. Docker Bake also accepts `IMAGE` and `TAG`; see `docker-bake.hcl`.
 
 ## Legacy Granian & healthcheck compatibility

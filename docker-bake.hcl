@@ -1,10 +1,15 @@
-// Release build definition. See AGENTS.md ("Multi-Architecture GHCR Release").
+// Release build definition.
 //
-// CI (.github/workflows/release-image.yml) builds each platform natively on its
-// own runner through the release-<arch> targets, pushes the results by digest
-// and merges them into ${IMAGE}:${TAG} afterwards. A local release uses the
-// multi-platform release target on the gpt-image-linux-builder created by
-// deploy/buildx-builder.sh:
+// Releases are built on a workstation, not in CI: the multi-platform release
+// target runs on the persistent gpt-image-linux-builder created by
+// deploy/buildx-builder.sh (arm64 is emulated locally when no native remote node
+// is attached). deploy/docker-release.sh wraps this file:
+//
+//   deploy/docker-release.sh --local          # amd64 image into the local daemon
+//   deploy/docker-release.sh --push --promote-latest
+//                                             # multi-arch push to ${IMAGE}:${TAG}
+//
+// or directly:
 //
 //   TAG=$(tr -d '\n' < VERSION) VCS_REF=$(git rev-parse HEAD) \
 //     docker buildx bake --builder gpt-image-linux-builder --push release
@@ -72,12 +77,10 @@ target "_common" {
 
 target "_release" {
   inherits = ["_common"]
-  # Registry cache layout: the multi-platform release target writes both
-  # platforms into ${CACHE_IMAGE}; the per-platform CI targets each write
-  # ${CACHE_IMAGE}:<arch>. Every target imports all three so a local release
-  # after a CI run (or the other way round) still starts warm. A ref that
-  # does not exist yet logs a "not found" importer error but does not fail
-  # the build.
+  # Registry cache: the multi-platform release target writes both platforms
+  # into ${CACHE_IMAGE}. The per-arch refs are still imported so a builder that
+  # only has them (or a stale one) starts warm; a ref that does not exist yet
+  # logs a "not found" importer error but does not fail the build.
   cache-from = [
     "type=registry,ref=${CACHE_IMAGE}",
     "type=registry,ref=${CACHE_IMAGE}:amd64",
@@ -92,22 +95,6 @@ target "release" {
   tags      = ["${IMAGE}:${TAG}"]
   cache-to = equal(EXPORT_CACHE, "true") ? [
     "type=registry,ref=${CACHE_IMAGE},mode=max,compression=zstd,oci-mediatypes=true,image-manifest=true,ignore-error=true",
-  ] : []
-}
-
-// One native single-platform build per CI runner: release-amd64 and
-// release-arm64. The image is pushed straight from BuildKit by digest (no tag,
-// no local tarball); the workflow reads containerimage.digest from the bake
-// metadata and assembles the manifest list with `buildx imagetools create`.
-// Do not pass --push here: it would replace the output with a tagged push.
-target "release-platform" {
-  name      = "release-${arch}"
-  matrix    = { arch = ["amd64", "arm64"] }
-  inherits  = ["_release"]
-  platforms = ["linux/${arch}"]
-  output    = ["type=image,name=${IMAGE},push-by-digest=true,name-canonical=true,push=true"]
-  cache-to = equal(EXPORT_CACHE, "true") ? [
-    "type=registry,ref=${CACHE_IMAGE}:${arch},mode=max,compression=zstd,oci-mediatypes=true,image-manifest=true,ignore-error=true",
   ] : []
 }
 

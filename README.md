@@ -104,7 +104,7 @@ docker run -d --name gpt-image-panel \
   gpt-image-panel
 ```
 
-The multi-stage image compiles the frontend bundle and a CGO-enabled Go binary with libvips and SQLite FTS5. If Docker Hub is slow, override the base images:
+The multi-stage image compiles the frontend bundle and a CGO-enabled Go binary with libvips and SQLite FTS5. Release images are built and pushed from a workstation, not from CI: `deploy/docker-release.sh --push --promote-latest` builds `linux/amd64` and `linux/arm64` on the persistent builder from `deploy/buildx-builder.sh` and pushes `${IMAGE}:${TAG}` (`TAG` from `VERSION`) plus `:latest`; `--local` loads a single-arch image into the local daemon instead. If Docker Hub is slow, override the base images:
 
 ```bash
 docker build \
