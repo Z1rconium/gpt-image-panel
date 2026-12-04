@@ -55,6 +55,17 @@ func isRegularFile(path string) bool {
 	return err == nil && info.Mode().IsRegular()
 }
 
+// enqueueThumbnailJobSQL re-queues a thumbnail job; prepared once per batch by
+// EnqueueOnConn instead of re-parsing the statement for every filename.
+const enqueueThumbnailJobSQL = `INSERT INTO thumbnail_jobs (filename, status, attempts, lease_owner, lease_expires_at, created_at, updated_at, error)
+			 VALUES (?, 'queued', 0, NULL, NULL, ?, ?, NULL)
+			 ON CONFLICT(filename) DO UPDATE SET
+			   status = 'queued',
+			   lease_owner = NULL,
+			   lease_expires_at = NULL,
+			   updated_at = excluded.updated_at,
+			   error = NULL`
+
 // EnqueueOnConn enqueues thumbnail_jobs rows for all existing safe image filenames on an open write tx conn.
 func EnqueueOnConn(ctx context.Context, conn *sql.Conn, imagesDir string, filenames []string, now time.Time) error {
 	var candidates []string
@@ -117,6 +128,11 @@ func EnqueueOnConn(ctx context.Context, conn *sql.Conn, imagesDir string, filena
 		_ = rows.Close()
 	}
 
+	stmt, err := conn.PrepareContext(ctx, enqueueThumbnailJobSQL)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = stmt.Close() }()
 	for _, fn := range candidates {
 		if ex, ok := existing[fn]; ok {
 			if ex.status == "success" {
@@ -126,18 +142,7 @@ func EnqueueOnConn(ctx context.Context, conn *sql.Conn, imagesDir string, filena
 				continue
 			}
 		}
-		if _, err := conn.ExecContext(
-			ctx,
-			`INSERT INTO thumbnail_jobs (filename, status, attempts, lease_owner, lease_expires_at, created_at, updated_at, error)
-			 VALUES (?, 'queued', 0, NULL, NULL, ?, ?, NULL)
-			 ON CONFLICT(filename) DO UPDATE SET
-			   status = 'queued',
-			   lease_owner = NULL,
-			   lease_expires_at = NULL,
-			   updated_at = excluded.updated_at,
-			   error = NULL`,
-			fn, nowStr, nowStr,
-		); err != nil {
+		if _, err := stmt.ExecContext(ctx, fn, nowStr, nowStr); err != nil {
 			return err
 		}
 	}

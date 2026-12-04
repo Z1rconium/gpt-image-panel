@@ -303,3 +303,148 @@ func TestAggregateProjectionMatchesFullUnitRead(t *testing.T) {
 		t.Fatalf("combined aggregate differs: %+v vs %+v", combined, refreshed)
 	}
 }
+
+func TestListGenerateJobsOffsetAndKeysetParity(t *testing.T) {
+	store, _ := openTestImageJobsStore(t)
+	ctx := context.Background()
+
+	for _, id := range []string{"job-a", "job-b", "job-c", "job-d", "job-e"} {
+		parent := &JobRecord{JobID: id, Status: "queued"}
+		if _, _, err := store.EnqueueImageJob(ctx, parent, "generation", map[string]any{"prompt": id}, 1, "p1", "Default", "/v1/images/generations", nil, 0, 1, 10, 800); err != nil {
+			t.Fatalf("enqueue %s: %v", id, err)
+		}
+	}
+
+	full, err := store.ListGenerateJobs(ctx, nil, 0, 0, "", "")
+	if err != nil {
+		t.Fatalf("list full: %v", err)
+	}
+	if len(full) != 5 {
+		t.Fatalf("expected 5 jobs, got %d", len(full))
+	}
+	ids := func(recs []*JobRecord) []string {
+		out := make([]string, len(recs))
+		for i, r := range recs {
+			out[i] = r.JobID
+		}
+		return out
+	}
+	want := ids(full)
+
+	for offset := 0; offset <= 6; offset++ {
+		got, err := store.ListGenerateJobs(ctx, nil, 2, offset, "", "")
+		if err != nil {
+			t.Fatalf("list offset=%d: %v", offset, err)
+		}
+		hi := min(offset+2, len(want))
+		exp := []string{}
+		if offset < len(want) {
+			exp = want[offset:hi]
+		}
+		if strings.Join(ids(got), ",") != strings.Join(exp, ",") {
+			t.Fatalf("offset=%d want %v got %v", offset, exp, ids(got))
+		}
+	}
+
+	// A keyset cursor must stay byte-identical to the tail of the unpaged
+	// listing, and a cursor combined with an offset keeps discarding rows after
+	// the cursor (offset is relative to the cursor, not to the whole table).
+	for _, tc := range []struct {
+		offset int
+		want   []string
+	}{
+		{0, want[1:3]},
+		{1, want[2:4]},
+	} {
+		cursor, err := store.ListGenerateJobs(ctx, nil, 2, tc.offset, full[0].UpdatedAt, full[0].JobID)
+		if err != nil {
+			t.Fatalf("keyset list offset=%d: %v", tc.offset, err)
+		}
+		if strings.Join(ids(cursor), ",") != strings.Join(tc.want, ",") {
+			t.Fatalf("keyset offset=%d want %v got %v", tc.offset, tc.want, ids(cursor))
+		}
+	}
+}
+
+func TestGenerateJobHistoryCleanupDeletesChildren(t *testing.T) {
+	store, database := openTestImageJobsStore(t)
+	ctx := context.Background()
+
+	for _, id := range []string{"job-a", "job-b", "job-c"} {
+		parent := &JobRecord{JobID: id, Status: "queued"}
+		if _, _, err := store.EnqueueImageJob(ctx, parent, "edit", map[string]any{"prompt": id}, 1, "p1", "Default", "/v1/images/generations", nil, 64, 1, 10, 800); err != nil {
+			t.Fatalf("enqueue %s: %v", id, err)
+		}
+	}
+	countRows := func(query string) int {
+		var n int
+		if err := database.Read(ctx, func(conn *sql.Conn) error {
+			return conn.QueryRowContext(ctx, query).Scan(&n)
+		}); err != nil {
+			t.Fatalf("count %q: %v", query, err)
+		}
+		return n
+	}
+	if got := countRows(`SELECT COUNT(*) FROM edit_source_reservations`); got != 3 {
+		t.Fatalf("expected 3 reservations, got %d", got)
+	}
+
+	if err := database.WriteTx(ctx, func(conn *sql.Conn) error {
+		_, err := conn.ExecContext(ctx, `UPDATE generate_jobs SET status = 'success'`)
+		return err
+	}); err != nil {
+		t.Fatalf("mark terminal: %v", err)
+	}
+
+	deleted, err := store.ClearGenerateJobHistory(ctx)
+	if err != nil {
+		t.Fatalf("clear history: %v", err)
+	}
+	if deleted != 3 {
+		t.Fatalf("expected 3 deleted jobs, got %d", deleted)
+	}
+	for _, q := range []string{
+		`SELECT COUNT(*) FROM generate_jobs`,
+		`SELECT COUNT(*) FROM image_job_units`,
+		`SELECT COUNT(*) FROM edit_source_reservations`,
+	} {
+		if got := countRows(q); got != 0 {
+			t.Fatalf("%s: expected 0, got %d", q, got)
+		}
+	}
+}
+
+func TestTrimGenerateJobsCascadesUnits(t *testing.T) {
+	store, database := openTestImageJobsStore(t)
+	ctx := context.Background()
+
+	for i := range 6 {
+		id := "job-" + string(rune('a'+i))
+		parent := &JobRecord{JobID: id, Status: "queued"}
+		if _, _, err := store.EnqueueImageJob(ctx, parent, "generation", map[string]any{"prompt": id}, 2, "p1", "Default", "/v1/images/generations", nil, 0, 0, 20, 800); err != nil {
+			t.Fatalf("enqueue %s: %v", id, err)
+		}
+	}
+	if err := database.WriteTx(ctx, func(conn *sql.Conn) error {
+		_, err := conn.ExecContext(ctx, `UPDATE generate_jobs SET status = 'success'`)
+		return err
+	}); err != nil {
+		t.Fatalf("mark terminal: %v", err)
+	}
+
+	if err := store.TrimGenerateJobs(ctx, 2); err != nil {
+		t.Fatalf("trim: %v", err)
+	}
+	var jobs, units int
+	if err := database.Read(ctx, func(conn *sql.Conn) error {
+		if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM generate_jobs`).Scan(&jobs); err != nil {
+			return err
+		}
+		return conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM image_job_units`).Scan(&units)
+	}); err != nil {
+		t.Fatalf("count: %v", err)
+	}
+	if jobs != 2 || units != 4 {
+		t.Fatalf("expected 2 jobs / 4 units, got %d / %d", jobs, units)
+	}
+}

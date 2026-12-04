@@ -278,7 +278,7 @@ func (s *Store) ListGenerateJobs(ctx context.Context, statuses []string, limit, 
 	uniqStatuses := db.UniqueSQLiteValues(statuses)
 	sort.Strings(uniqStatuses)
 
-	queryRows := func(conn *sql.Conn, lim *int, sUpd, sID string) ([]*JobRecord, error) {
+	buildWhere := func(sUpd, sID string) (string, []any) {
 		var where []string
 		var args []any
 		if len(uniqStatuses) > 0 {
@@ -291,11 +291,15 @@ func (s *Store) ListGenerateJobs(ctx context.Context, statuses []string, limit, 
 			where = append(where, `(updated_at < ? OR (updated_at = ? AND job_id < ?))`)
 			args = append(args, sUpd, sUpd, sID)
 		}
-		q := `SELECT ` + generateJobColumnsSQL + ` FROM generate_jobs`
-		if len(where) > 0 {
-			q += ` WHERE ` + strings.Join(where, " AND ")
+		if len(where) == 0 {
+			return "", nil
 		}
-		q += ` ORDER BY updated_at DESC, job_id DESC`
+		return ` WHERE ` + strings.Join(where, " AND "), args
+	}
+
+	queryRows := func(conn *sql.Conn, lim *int, sUpd, sID string) ([]*JobRecord, error) {
+		where, args := buildWhere(sUpd, sID)
+		q := `SELECT ` + generateJobColumnsSQL + ` FROM generate_jobs` + where + ` ORDER BY updated_at DESC, job_id DESC`
 		if lim != nil {
 			q += ` LIMIT ?`
 			args = append(args, *lim)
@@ -316,27 +320,39 @@ func (s *Store) ListGenerateJobs(ctx context.Context, statuses []string, limit, 
 		return out, rows.Err()
 	}
 
+	// seekAnchor resolves the anchor row for an offset skip with a two-column
+	// projection. skip is the number of rows to discard, so the anchor is the
+	// row at index skip-1: the keyset predicate below is strict and would drop
+	// the anchor itself. The previous implementation walked those rows in
+	// 500-row batches through the full job projection, decoding 47 columns and
+	// 5+ JSON documents per row only to read its (updated_at, job_id).
+	seekAnchor := func(conn *sql.Conn, skip int, sUpd, sID string) (string, string, bool, error) {
+		where, args := buildWhere(sUpd, sID)
+		q := `SELECT updated_at, job_id FROM generate_jobs` + where + ` ORDER BY updated_at DESC, job_id DESC LIMIT 1 OFFSET ?`
+		args = append(args, skip)
+		var upd, id string
+		err := conn.QueryRowContext(ctx, q, args...).Scan(&upd, &id)
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", "", false, nil
+		}
+		if err != nil {
+			return "", "", false, err
+		}
+		return upd, id, true, nil
+	}
+
 	var out []*JobRecord
 	err := s.db.Read(ctx, func(conn *sql.Conn) error {
-		rem := offset
-		for rem > 0 {
-			skipLim := min(rem, 500)
-			skipped, err := queryRows(conn, &skipLim, seekUpd, seekID)
-			if err != nil {
-				return err
+		if offset > 0 {
+			upd, id, ok, qerr := seekAnchor(conn, offset-1, seekUpd, seekID)
+			if qerr != nil {
+				return qerr
 			}
-			if len(skipped) == 0 {
+			if !ok {
 				out = []*JobRecord{}
 				return nil
 			}
-			rem -= len(skipped)
-			last := skipped[len(skipped)-1]
-			seekUpd = last.UpdatedAt
-			seekID = last.JobID
-			if len(skipped) < skipLim {
-				out = []*JobRecord{}
-				return nil
-			}
+			seekUpd, seekID = upd, id
 		}
 		var limPtr *int
 		if limit > 0 {
@@ -350,6 +366,49 @@ func (s *Store) ListGenerateJobs(ctx context.Context, statuses []string, limit, 
 		out = []*JobRecord{}
 	}
 	return out, err
+}
+
+// sqlInPlaceholders renders n bind placeholders for an IN (...) list.
+func sqlInPlaceholders(n int) string {
+	return strings.Repeat("?,", n-1) + "?"
+}
+
+// deleteGenerateJobChildrenOnConn removes reservations and units for jobIDs in
+// set operations, one statement per chunk instead of two per job.
+func deleteGenerateJobChildrenOnConn(ctx context.Context, conn *sql.Conn, jobIDs []string) error {
+	for _, chunk := range db.IterSQLiteInChunks(jobIDs, db.DefaultInClauseChunkSize) {
+		ph := sqlInPlaceholders(len(chunk))
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		if _, err := conn.ExecContext(ctx, `DELETE FROM edit_source_reservations WHERE job_id IN (`+ph+`)`, args...); err != nil {
+			return err
+		}
+		if _, err := conn.ExecContext(ctx, `DELETE FROM image_job_units WHERE parent_job_id IN (`+ph+`)`, args...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// deleteGenerateJobsCascadeOnConn removes reservations, units, and the job rows
+// themselves in set operations per chunk.
+func deleteGenerateJobsCascadeOnConn(ctx context.Context, conn *sql.Conn, jobIDs []string) error {
+	if err := deleteGenerateJobChildrenOnConn(ctx, conn, jobIDs); err != nil {
+		return err
+	}
+	for _, chunk := range db.IterSQLiteInChunks(jobIDs, db.DefaultInClauseChunkSize) {
+		ph := sqlInPlaceholders(len(chunk))
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		if _, err := conn.ExecContext(ctx, `DELETE FROM generate_jobs WHERE job_id IN (`+ph+`)`, args...); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // ClearGenerateJobHistory deletes non-active jobs, their units, reservations, and persisted masks.
@@ -374,13 +433,8 @@ func (s *Store) ClearGenerateJobHistory(ctx context.Context) (int, error) {
 		if len(jobIDs) == 0 {
 			return nil
 		}
-		for _, id := range jobIDs {
-			if _, err := conn.ExecContext(ctx, `DELETE FROM edit_source_reservations WHERE job_id = ?`, id); err != nil {
-				return err
-			}
-			if _, err := conn.ExecContext(ctx, `DELETE FROM image_job_units WHERE parent_job_id = ?`, id); err != nil {
-				return err
-			}
+		if err := deleteGenerateJobChildrenOnConn(ctx, conn, jobIDs); err != nil {
+			return err
 		}
 		res, err := conn.ExecContext(ctx, `DELETE FROM generate_jobs WHERE status NOT IN ('queued', 'running')`)
 		if err != nil {
@@ -429,18 +483,7 @@ func (s *Store) TrimGenerateJobs(ctx context.Context, maxJobs int) error {
 			jobIDs = append(jobIDs, id)
 		}
 		_ = rows.Close()
-		for _, id := range jobIDs {
-			if _, err := conn.ExecContext(ctx, `DELETE FROM edit_source_reservations WHERE job_id = ?`, id); err != nil {
-				return err
-			}
-			if _, err := conn.ExecContext(ctx, `DELETE FROM image_job_units WHERE parent_job_id = ?`, id); err != nil {
-				return err
-			}
-			if _, err := conn.ExecContext(ctx, `DELETE FROM generate_jobs WHERE job_id = ?`, id); err != nil {
-				return err
-			}
-		}
-		return nil
+		return deleteGenerateJobsCascadeOnConn(ctx, conn, jobIDs)
 	}, db.WithMetricName("trim_generate_jobs"))
 	if err != nil {
 		return err

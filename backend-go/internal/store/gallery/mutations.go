@@ -804,6 +804,8 @@ func scanGalleryRowWithSHA(scanner interface{ Scan(...any) error }) (galleryRowW
 }
 
 var (
+	galleryUpsertSQL = buildGalleryUpsertSQL()
+
 	allGalleryColumns = []string{
 		"id", "prompt", "size", "filename", "thumbnail_filename", "created_at", "completed_at",
 		"image_width", "image_height", "sent_prompt", "revised_prompt", "reported_size", "reported_quality",
@@ -819,6 +821,20 @@ var (
 	}
 	realGalleryCols = map[string]bool{"mask_coverage": true, "paste_back_scale": true}
 )
+
+// buildGalleryUpsertSQL renders the fixed gallery_entries upsert once at init
+// instead of re-joining all 38 column names on every insert.
+func buildGalleryUpsertSQL() string {
+	colsSQL := strings.Join(allGalleryColumns, ", ")
+	phSQL := strings.Repeat("?,", len(allGalleryColumns)-1) + "?"
+	updParts := make([]string, 0, len(allGalleryColumns)-1)
+	for _, c := range allGalleryColumns {
+		if c != "id" {
+			updParts = append(updParts, c+" = excluded."+c)
+		}
+	}
+	return `INSERT INTO gallery_entries (` + colsSQL + `) VALUES (` + phSQL + `) ON CONFLICT(id) DO UPDATE SET ` + strings.Join(updParts, ", ")
+}
 
 func dedupeFilename(fn string, used map[string]bool, nextSuffix map[string]int) string {
 	if !used[fn] {
@@ -1134,15 +1150,11 @@ func (s *Store) importGalleryBatch(ctx context.Context, batch []ImportRecord, im
 		_ = conn.QueryRowContext(ctx, `SELECT COALESCE(MAX(sort_seq), 0) FROM gallery_entries`).Scan(&maxSeq)
 		nextSeq := maxSeq + 1
 
-		colsSQL := strings.Join(allGalleryColumns, ", ")
-		phSQL := strings.Repeat("?,", len(allGalleryColumns)-1) + "?"
-		updParts := make([]string, 0, len(allGalleryColumns)-1)
-		for _, c := range allGalleryColumns {
-			if c != "id" {
-				updParts = append(updParts, c+" = excluded."+c)
-			}
+		stmt, perr := conn.PrepareContext(ctx, galleryUpsertSQL)
+		if perr != nil {
+			return perr
 		}
-		upsertSQL := `INSERT INTO gallery_entries (` + colsSQL + `) VALUES (` + phSQL + `) ON CONFLICT(id) DO UPDATE SET ` + strings.Join(updParts, ", ")
+		defer func() { _ = stmt.Close() }()
 
 		deltas := make(map[filterOptionKey]int)
 		fNames := make([]string, 0, len(items))
@@ -1155,7 +1167,7 @@ func (s *Store) importGalleryBatch(ctx context.Context, batch []ImportRecord, im
 			for idx, col := range allGalleryColumns {
 				vals[idx] = coerceGalleryColVal(col, it.entry[col])
 			}
-			if _, err := conn.ExecContext(ctx, upsertSQL, vals...); err != nil {
+			if _, err := stmt.ExecContext(ctx, vals...); err != nil {
 				return err
 			}
 			addFilterOptionMapDeltas(deltas, it.entry, 1)
@@ -1342,21 +1354,11 @@ func (s *Store) AddToGallery(
 		tmpPath = ""
 		cleanupTmp = false
 
-		colsSQL := strings.Join(allGalleryColumns, ", ")
-		phSQL := strings.Repeat("?,", len(allGalleryColumns)-1) + "?"
-		updParts := make([]string, 0, len(allGalleryColumns)-1)
-		for _, c := range allGalleryColumns {
-			if c != "id" {
-				updParts = append(updParts, c+" = excluded."+c)
-			}
-		}
-		upsertSQL := `INSERT INTO gallery_entries (` + colsSQL + `) VALUES (` + phSQL + `) ON CONFLICT(id) DO UPDATE SET ` + strings.Join(updParts, ", ")
-
 		vals := make([]any, len(allGalleryColumns))
 		for idx, col := range allGalleryColumns {
 			vals[idx] = coerceGalleryColVal(col, entryMap[col])
 		}
-		if _, err := conn.ExecContext(ctx, upsertSQL, vals...); err != nil {
+		if _, err := conn.ExecContext(ctx, galleryUpsertSQL, vals...); err != nil {
 			return err
 		}
 		if err := thumbnails.EnqueueOnConn(ctx, conn, cfg.ImagesDir, []string{filename}, time.Now().UTC()); err != nil {

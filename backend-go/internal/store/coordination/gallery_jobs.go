@@ -829,6 +829,29 @@ func (s *Store) ClaimNextGalleryJob(
 	return claimed, err
 }
 
+// deleteGalleryJobsByIDOnConn deletes the given jobs in set operations, one
+// statement per chunk, instead of one DELETE round-trip per row.
+func deleteGalleryJobsByIDOnConn(ctx context.Context, conn *sql.Conn, jobs []*GalleryJob) error {
+	if len(jobs) == 0 {
+		return nil
+	}
+	ids := make([]string, len(jobs))
+	for i, j := range jobs {
+		ids[i] = j.JobID
+	}
+	for _, chunk := range db.IterSQLiteInChunks(ids, db.DefaultInClauseChunkSize) {
+		ph := strings.Repeat("?,", len(chunk)-1) + "?"
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		if _, err := conn.ExecContext(ctx, `DELETE FROM gallery_jobs WHERE job_id IN (`+ph+`)`, args...); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // CleanupExpiredGalleryJobs removes lease-expired running jobs for kind and returns deleted rows.
 func (s *Store) CleanupExpiredGalleryJobs(ctx context.Context, kind string, now time.Time) ([]*GalleryJob, error) {
 	nowStr := utils.UTCNow(now)
@@ -857,10 +880,8 @@ func (s *Store) CleanupExpiredGalleryJobs(ctx context.Context, kind string, now 
 		}
 		_ = rows.Close()
 
-		for _, j := range removed {
-			if _, err := conn.ExecContext(ctx, `DELETE FROM gallery_jobs WHERE job_id = ?`, j.JobID); err != nil {
-				return err
-			}
+		if err := deleteGalleryJobsByIDOnConn(ctx, conn, removed); err != nil {
+			return err
 		}
 		return nil
 	}, db.WithMetricName("cleanup_expired_gallery_jobs"))
@@ -916,10 +937,8 @@ func (s *Store) CleanupStaleGalleryJobs(
 		}
 		_ = rows.Close()
 
-		for _, j := range removed {
-			if _, err := conn.ExecContext(ctx, `DELETE FROM gallery_jobs WHERE job_id = ?`, j.JobID); err != nil {
-				return err
-			}
+		if err := deleteGalleryJobsByIDOnConn(ctx, conn, removed); err != nil {
+			return err
 		}
 		return nil
 	}, db.WithMetricName("cleanup_stale_gallery_jobs"))
