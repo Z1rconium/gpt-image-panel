@@ -61,8 +61,11 @@ export function setup() {
       .join('; ');
   }
   const data = { cookieHeader, sampleImage: SAMPLE_IMAGE };
-  const response = http.head(`${BASE_URL}/api/image/${encodeURIComponent(SAMPLE_IMAGE)}`, {
-    headers: baseHeaders(data)
+  // The shared API contract only guarantees GET on media routes; some
+  // backends (for example the Python v2.0.1 baseline) do not answer HEAD.
+  const response = http.get(`${BASE_URL}/api/image/${encodeURIComponent(SAMPLE_IMAGE)}`, {
+    headers: baseHeaders(data),
+    responseType: 'binary',
   });
   if (response.status !== 200 || !(response.headers['Content-Type'] || '').startsWith('image/')) {
     throw new Error(`SAMPLE_IMAGE must name a downloadable gallery image. Got status ${response.status}.`);

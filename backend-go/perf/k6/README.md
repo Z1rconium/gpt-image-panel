@@ -19,3 +19,5 @@ python backend-go/perf/k6/probe.py sse-quota
 ```
 
 Use `--connections` to match a target configured with different SSE limits. Run the quota profile on its own so other streams from the same client IP do not occupy its slots.
+
+Latest measured Go-versus-Python results are recorded in [../RESULTS.md](../RESULTS.md).
