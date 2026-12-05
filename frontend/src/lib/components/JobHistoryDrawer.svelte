@@ -98,6 +98,10 @@
   }
 
   $effect(() => {
+    if (!open) {
+      lastSeenStatus.clear();
+      return;
+    }
     const visible = jobs;
     untrack(() => {
       for (const job of visible) {

@@ -7,7 +7,17 @@ export type WorkspaceModeState = {
   conversationId: string | null;
 };
 
-const initialState: WorkspaceModeState = { mode: 'studio', conversationId: null };
+function initialWorkspaceModeState(): WorkspaceModeState {
+  if (typeof window === 'undefined') return { mode: 'studio', conversationId: null };
+  const params = new URLSearchParams(window.location.search);
+  const mode: WorkspaceMode = params.get('mode') === 'agent' ? 'agent' : 'studio';
+  return {
+    mode,
+    conversationId: mode === 'agent' ? params.get('conversation') : null
+  };
+}
+
+const initialState: WorkspaceModeState = initialWorkspaceModeState();
 
 function createWorkspaceModeStore() {
   const { subscribe, set, update } = writable<WorkspaceModeState>(initialState);

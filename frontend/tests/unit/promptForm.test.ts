@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { GalleryEntry } from '$lib/api/types/gallery';
 import type { GenerateJobStatus } from '$lib/api/types/jobs';
+import { promptLength } from '$lib/utils/imageModels';
 import { initialPromptFormState, type PromptFormState } from '$lib/utils/promptFormTypes';
 import {
   galleryEntryToEditForm,
@@ -157,5 +158,13 @@ describe('2.6 parameter reuse', () => {
   });
   it('retains SVG output for gallery parameter reuse', () => {
     expect(galleryEntryToPromptForm(image({ output_format: 'svg' })).outputFormat).toBe('svg');
+  });
+});
+
+describe('promptLength', () => {
+  it('counts Unicode code points identically to Array.from without allocation', () => {
+    for (const sample of ['', 'hello', '你好世界', '🌲✨fox🎨', '\ud83d\ude00\ud83d lone']) {
+      expect(promptLength(sample)).toBe(Array.from(sample).length);
+    }
   });
 });

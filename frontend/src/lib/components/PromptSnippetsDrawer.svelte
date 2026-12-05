@@ -49,7 +49,7 @@
   let titleInput: HTMLInputElement | null = $state(null);
   let searchTimer: ReturnType<typeof setTimeout> | null = null;
 
-  const currentPrompt = $derived(promptForm.prompt);
+  const currentPrompt = $derived(open ? promptForm.prompt : '');
   const isEditing = $derived(Boolean(editingId));
   const formReady = $derived(Boolean(title.trim() && promptText.trim()) && promptLength(promptText.trim()) <= MAX_PROMPT_CHARS && !saving);
   const hasCurrentPrompt = $derived(Boolean(currentPrompt.trim()) && promptLength(currentPrompt.trim()) <= MAX_PROMPT_CHARS);

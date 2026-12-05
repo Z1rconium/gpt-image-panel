@@ -53,7 +53,7 @@
   let observedTriggerButton: HTMLButtonElement | null = null;
   let triggerSize: { width: number; height: number } | null = null;
 
-  const currentPrompt = $derived(promptForm.prompt);
+  const currentPrompt = $derived(open ? promptForm.prompt : '');
   const submitDisabled = $derived(optimizing || !intent.trim() || !currentPrompt.trim());
 
   $effect(() => {

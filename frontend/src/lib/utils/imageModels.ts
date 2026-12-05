@@ -25,7 +25,16 @@ export function imageQualities(model: string): ImageQuality[] {
 }
 
 export function promptLength(prompt: string): number {
-  return Array.from(prompt).length;
+  let count = 0;
+  for (let i = 0; i < prompt.length; i += 1) {
+    const code = prompt.charCodeAt(i);
+    if (code >= 0xd800 && code <= 0xdbff && i + 1 < prompt.length) {
+      const low = prompt.charCodeAt(i + 1);
+      if (low >= 0xdc00 && low <= 0xdfff) i += 1;
+    }
+    count += 1;
+  }
+  return count;
 }
 
 export function validImageSize(size: string): boolean {

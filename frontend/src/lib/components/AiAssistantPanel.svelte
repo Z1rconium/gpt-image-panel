@@ -28,6 +28,17 @@
     onApplyParams = () => {}
   }: Props = $props();
 
+  type ContextSnapshot = {
+    prompt: string;
+    instruction: string;
+    apiPath: string;
+    model: string;
+    size: string;
+    quality: string;
+    outputFormat: string;
+    quantity: number;
+  };
+
   let instruction = $state('');
   let resultMode = $state<ResultMode | null>(null);
   let rewrittenPrompt = $state('');
@@ -36,19 +47,20 @@
   let paramsResult = $state<AssistantRecommendParamsResponse | null>(null);
   let error = $state('');
   let quickOptimizing = $state(false);
-  let activeContextKey = $state('');
-  let resultContextKey = $state('');
+  let resultSnapshot = $state<ContextSnapshot | null>(null);
 
   const unavailable = $derived(!enabled);
-  const currentPrompt = $derived(promptForm.prompt);
-  const effectivePrompt = $derived(currentPrompt.trim() || instruction.trim());
-  const effectiveInstruction = $derived(currentPrompt.trim() ? instruction.trim() : '');
+  const trimmedPrompt = $derived(unavailable ? '' : promptForm.prompt.trim());
+  const trimmedInstruction = $derived(unavailable ? '' : instruction.trim());
+  const effectivePrompt = $derived(trimmedPrompt || trimmedInstruction);
+  const effectiveInstruction = $derived(trimmedPrompt ? trimmedInstruction : '');
   const panelBusy = $derived(loading || quickOptimizing);
   const actionDisabled = $derived(panelBusy || unavailable || !effectivePrompt);
-  const quickOptimizeDisabled = $derived(panelBusy || unavailable || !currentPrompt.trim());
+  const quickOptimizeDisabled = $derived(panelBusy || unavailable || !trimmedPrompt);
   const quantity = $derived(normalizeSubmissionQuantity(promptForm.quantity));
-  const activeContextDerivedKey = $derived(
-    JSON.stringify({
+
+  function currentSnapshot(): ContextSnapshot {
+    return {
       prompt: effectivePrompt,
       instruction: effectiveInstruction,
       apiPath: promptForm.apiPath,
@@ -57,14 +69,27 @@
       quality: promptForm.quality,
       outputFormat: promptForm.outputFormat,
       quantity
-    })
-  );
+    };
+  }
+
+  function sameSnapshot(left: ContextSnapshot, right: ContextSnapshot): boolean {
+    return (
+      left.prompt === right.prompt &&
+      left.instruction === right.instruction &&
+      left.apiPath === right.apiPath &&
+      left.model === right.model &&
+      left.size === right.size &&
+      left.quality === right.quality &&
+      left.outputFormat === right.outputFormat &&
+      left.quantity === right.quantity
+    );
+  }
 
   // A stale result (computed against a different prompt/context) must not
   // linger once the inputs move on.
   $effect(() => {
-    activeContextKey = activeContextDerivedKey;
-    if (resultContextKey && activeContextDerivedKey !== resultContextKey) clearResult();
+    if (!resultSnapshot) return;
+    if (!sameSnapshot(resultSnapshot, currentSnapshot())) clearResult();
   });
 
   function contextPayload() {
@@ -85,22 +110,22 @@
     checkResult = null;
     variants = [];
     paramsResult = null;
-    resultContextKey = '';
+    resultSnapshot = null;
   }
 
   async function runRewrite() {
     if (actionDisabled) return;
     error = '';
-    const contextKey = activeContextKey;
+    const snapshot = currentSnapshot();
     try {
       const response = await assistantStore.rewritePrompt(contextPayload());
-      if (contextKey !== activeContextKey) return;
+      if (!sameSnapshot(snapshot, currentSnapshot())) return;
       resultMode = 'rewrite';
       rewrittenPrompt = response.rewritten_prompt;
       checkResult = null;
       variants = [];
       paramsResult = null;
-      resultContextKey = contextKey;
+      resultSnapshot = snapshot;
     } catch (caught) {
       showError(caught);
     }
@@ -111,7 +136,7 @@
     if (quickOptimizeDisabled || !prompt) return;
     error = '';
     quickOptimizing = true;
-    const contextKey = activeContextKey;
+    const snapshot = currentSnapshot();
     try {
       const response = await requestPromptOptimize({
         prompt,
@@ -122,13 +147,13 @@
         size: promptForm.size,
         quality: promptForm.quality
       });
-      if (contextKey !== activeContextKey) return;
+      if (!sameSnapshot(snapshot, currentSnapshot())) return;
       resultMode = 'quickOptimize';
       rewrittenPrompt = response.optimized_prompt;
       checkResult = null;
       variants = [];
       paramsResult = null;
-      resultContextKey = contextKey;
+      resultSnapshot = snapshot;
     } catch (caught) {
       showError(caught, $t.messages.promptOptimizeFailed);
     } finally {
@@ -139,7 +164,7 @@
   async function runCheck() {
     if (actionDisabled) return;
     error = '';
-    const contextKey = activeContextKey;
+    const snapshot = currentSnapshot();
     try {
       const response = await assistantStore.checkPrompt({
         prompt: effectivePrompt,
@@ -148,13 +173,13 @@
         size: promptForm.size,
         quality: promptForm.quality
       });
-      if (contextKey !== activeContextKey) return;
+      if (!sameSnapshot(snapshot, currentSnapshot())) return;
       resultMode = 'check';
       checkResult = response;
       rewrittenPrompt = '';
       variants = [];
       paramsResult = null;
-      resultContextKey = contextKey;
+      resultSnapshot = snapshot;
     } catch (caught) {
       showError(caught);
     }
@@ -163,16 +188,16 @@
   async function runVariants() {
     if (actionDisabled) return;
     error = '';
-    const contextKey = activeContextKey;
+    const snapshot = currentSnapshot();
     try {
       const response = await assistantStore.promptVariants({ ...contextPayload(), count: 3 });
-      if (contextKey !== activeContextKey) return;
+      if (!sameSnapshot(snapshot, currentSnapshot())) return;
       resultMode = 'variants';
       variants = response.variants;
       rewrittenPrompt = '';
       checkResult = null;
       paramsResult = null;
-      resultContextKey = contextKey;
+      resultSnapshot = snapshot;
     } catch (caught) {
       showError(caught);
     }
@@ -181,7 +206,7 @@
   async function runParams() {
     if (actionDisabled) return;
     error = '';
-    const contextKey = activeContextKey;
+    const snapshot = currentSnapshot();
     try {
       const response = await assistantStore.recommendParams({
         prompt: effectivePrompt,
@@ -192,13 +217,13 @@
         current_output_format: promptForm.outputFormat,
         current_n: quantity
       });
-      if (contextKey !== activeContextKey) return;
+      if (!sameSnapshot(snapshot, currentSnapshot())) return;
       resultMode = 'params';
       paramsResult = response;
       rewrittenPrompt = '';
       checkResult = null;
       variants = [];
-      resultContextKey = contextKey;
+      resultSnapshot = snapshot;
     } catch (caught) {
       showError(caught);
     }

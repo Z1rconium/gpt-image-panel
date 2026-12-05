@@ -180,7 +180,8 @@
   );
   const optimizerAvailable = $derived(aiAssistantAvailable);
   const optimizerAssistantVisible = $derived(
-    !$uiStore.settingsOpen &&
+    $workspaceModeStore.mode === 'studio' &&
+      !$uiStore.settingsOpen &&
       !$uiStore.promptSnippetsOpen &&
       !$uiStore.imagePromptOpen &&
       !$uiStore.jobsOpen &&
@@ -442,7 +443,8 @@
   });
 
   $effect(() => {
-    if ($workspaceModeStore.mode === 'agent') void agentViewPanel.prefetch();
+    if ($workspaceModeStore.mode === 'agent') void agentViewPanel.load().catch(() => undefined);
+    else void aiAssistantPanel.load().catch(() => undefined);
   });
 
   function setUi<K extends keyof typeof $uiStore>(key: K, value: (typeof $uiStore)[K]) {
@@ -856,7 +858,7 @@
 
   function openGalleryEditDialog(image: GalleryEntry) {
     if (/\.(svg|gif)$/i.test(image.filename)) { showToast($t.promptForm.rasterOnly, 'error'); return; }
-    void editGalleryDialogPanel.prefetch();
+    void editGalleryDialogPanel.load().catch(() => undefined);
     galleryEditImage = image;
     galleryEditDialogOpen = true;
   }
@@ -1121,12 +1123,12 @@
   }
 
   function uploadGalleryImageToNodeImage(image: GalleryEntry) {
-    void nodeImageResultPanel.prefetch();
+    void nodeImageResultPanel.load().catch(() => undefined);
     void galleryStore.uploadToNodeImage(image, showToast);
   }
 
   function batchUploadGalleryToNodeImage() {
-    void nodeImageResultPanel.prefetch();
+    void nodeImageResultPanel.load().catch(() => undefined);
     void galleryStore.batchUploadToNodeImage(showToast);
   }
 
@@ -1316,15 +1318,14 @@
     void accessStore.checkAccess(() => initialData);
     // Loaded in its own chunk right after hydration so it stays out of the
     // homepage dependency graph without leaving a long-lived gap.
-    void aiAssistantPanel.prefetch();
-    void galleryGridPanel.prefetch();
+    void galleryGridPanel.load().catch(() => undefined);
 
     const openCompletion = async (event: Event) => {
       const target = (event as CustomEvent<CompletionTarget>).detail;
       if (target?.kind === 'agent') {
         workspaceModeStore.apply({ mode: 'agent', conversationId: target.conversationId });
         urlSync.schedule('push');
-        await agentViewPanel.prefetch();
+        await agentViewPanel.load().catch(() => undefined);
         await tick();
         document.querySelector('[data-testid="agent-view"]')?.scrollIntoView({ block: 'start' });
       } else if (target?.kind === 'job') {
@@ -1594,7 +1595,7 @@
           onEditMask={openMaskEditor}
           onRemoveMask={removeEditMask}
           onOpenAssetPack={() => {
-            void assetPackPickerDialogPanel.prefetch();
+            void assetPackPickerDialogPanel.load().catch(() => undefined);
             assetPackPickerOpen = true;
           }}
           pasteBack={promptForm.pasteBack}
