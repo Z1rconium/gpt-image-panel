@@ -98,8 +98,11 @@ target "release" {
   ] : []
 }
 
-// Single-platform image loaded into the local daemon for smoke testing:
-//   docker buildx bake --load local            (amd64 host)
+// Single-platform image loaded into the local daemon for smoke testing.
+// deploy/docker-release.sh --local overrides `platforms` with the host
+// architecture, because the Go stage links musl libs for the target platform
+// and the other architecture would run the whole CGO compile under QEMU:
+//   docker buildx bake --load local                              (amd64 default)
 //   docker buildx bake --load --set local.platform=linux/arm64 local
 target "_local" {
   inherits  = ["_common"]

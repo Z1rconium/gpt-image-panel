@@ -104,7 +104,7 @@ docker run -d --name gpt-image-panel \
   gpt-image-panel
 ```
 
-多階段映像會編譯前端建置產物與啟用 CGO（libvips 與 SQLite FTS5）的 Go 執行檔。執行階段基於 Alpine（musl），只帶服務實際會用到的載入器：`vips-heif`（HEIC/HEIF/AVIF）、`vips-magick` 加 ImageMagick 的編解碼模組（BMP/ICO）以及 librsvg（SVG）。由於 musl 沒有 Debian 那樣的交叉工具鏈，Go 階段在目標平台上編譯，因此在 amd64 主機上建置 arm64 會走模擬；如需原生速度，請掛一個 arm64 節點（`REMOTE_ENDPOINT=ssh://… deploy/buildx-builder.sh`）。若 Docker Hub 或 Alpine CDN 存取緩慢，可替換基礎映像與鏡像來源：
+多階段映像會編譯前端建置產物與啟用 CGO（libvips 與 SQLite FTS5）的 Go 執行檔。執行階段基於 Alpine（musl），只帶服務實際會用到的載入器：`vips-heif`（HEIC/HEIF/AVIF）、`vips-magick` 加 ImageMagick 的編解碼模組（BMP/ICO）以及 librsvg（SVG）。由於 musl 沒有 Debian 那樣的交叉工具鏈，Go 階段在目標平台上編譯，因此在 amd64 主機上建置 arm64（或反過來在 arm64 上建置 amd64）都會走模擬，CGO 編譯慢約 7–10 倍；`--local` 會依本機架構建置，跨架構發佈請掛對應架構的原生節點（`REMOTE_ENDPOINT=ssh://… deploy/buildx-builder.sh`）。若 Docker Hub 或 Alpine CDN 存取緩慢，可替換基礎映像與鏡像來源：
 
 ```bash
 docker build \

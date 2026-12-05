@@ -27,7 +27,7 @@ usage() {
 Usage: deploy/docker-release.sh [MODE] [OPTIONS]
 
 Modes (mutually exclusive, last wins; default: --local):
-  --local               Build linux/amd64 image into local Docker daemon (--load)
+  --local               Build an image for the host platform into the local daemon (--load)
   --local-arm64         Cross-compile linux/arm64 image into local Docker daemon (--load)
   --push                Build multi-arch image and push to GHCR via release target
   --setup-only          Initialize/refresh persistent buildx builder and exit
@@ -108,6 +108,20 @@ fi
 ACTIVE_DOCKER_CONFIG="${DOCKER_CONFIG:-}"
 TMP_DOCKER_CONFIG=""
 SMOKE_CID=""
+
+# `--local` follows the host architecture: the Go stage links against musl libs
+# for the target platform, so building the other architecture means emulating
+# the whole CGO compile (~7-10x slower). Cross builds stay available through
+# --platforms and the explicit --local-arm64 mode.
+host_arch() {
+  local arch
+  arch="$(run_docker info --format '{{.Architecture}}' 2>/dev/null || true)"
+  case "$arch" in
+    x86_64|amd64) echo "linux/amd64" ;;
+    aarch64|arm64) echo "linux/arm64" ;;
+    *) echo "" ;;
+  esac
+}
 
 cleanup() {
   local rc=$?
@@ -285,7 +299,14 @@ case "$MODE" in
     BAKE_TARGET="local"
     IMAGE_REF="gpt-image-panel:${TAG}"
     EXTRA_BAKE_ARGS=(--load)
-    SMOKE_PLATFORM="${PLATFORMS:-linux/amd64}"
+    if [[ -z "$PLATFORMS" ]]; then
+      PLATFORMS="$(host_arch)"
+      if [[ -z "$PLATFORMS" ]]; then
+        echo "Error: cannot detect the host platform; pass --platforms." >&2
+        exit 2
+      fi
+    fi
+    SMOKE_PLATFORM="$PLATFORMS"
     ;;
   local-arm64)
     BAKE_TARGET="local-arm64"

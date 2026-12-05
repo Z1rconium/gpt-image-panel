@@ -83,7 +83,7 @@ RUN if [ -n "${APK_MIRROR}" ]; then \
 # installed alongside it. That package also drags in desktop data this headless
 # service never reads, and it lands in this same layer, so removing it here
 # shrinks the image. fc-cache keeps SVG/markup text rendering off the slow path.
-RUN --mount=type=cache,id=apk-cache-runtime,sharing=locked,target=/var/cache/apk \
+RUN --mount=type=cache,id=apk-cache-runtime-${TARGETARCH},sharing=locked,target=/var/cache/apk \
     apk add ca-certificates font-dejavu imagemagick librsvg tzdata vips vips-heif vips-magick && \
     fc-cache -f && \
     rm -rf /usr/share/mime /usr/share/doc /usr/share/man
