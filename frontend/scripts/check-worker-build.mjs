@@ -13,7 +13,13 @@ const references = readdirSync(chunks)
     return [...content.matchAll(/new Worker\((.{0,180})/g)].map((match) => match[1]);
   });
 
-if (!references.some((reference) => reference.includes(`../workers/${workers[0]}`))) {
+if (
+  !references.some(
+    (reference) =>
+      reference.includes(`../workers/${workers[0]}`) ||
+      reference.includes(`/_app/immutable/workers/${workers[0]}`)
+  )
+) {
   throw new Error('The production bundle does not reference its emitted module Worker');
 }
 if (references.some((reference) => /blob:|data:/.test(reference))) {

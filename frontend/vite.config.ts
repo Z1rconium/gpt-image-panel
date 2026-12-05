@@ -9,12 +9,33 @@ export default defineConfig({
   plugins: [
     tailwindcss(),
     sveltekit({
-      adapter: adapter({ fallback: 'index.html' }),
+      adapter: adapter(),
       preprocess: vitePreprocess(),
-      alias: { $lib: 'src/lib' }
+      alias: { $lib: 'src/lib' },
+      paths: { relative: false }
     }),
     ...(process.env.ANALYZE ? [visualizer({ filename: 'stats.html', gzipSize: true, open: false })] : [])
   ],
+  environments: {
+    client: {
+      build: {
+        rolldownOptions: {
+          output: {
+            codeSplitting: {
+              groups: [
+                {
+                  name: 'workspace-shared',
+                  tags: ['$initial'],
+                  minShareCount: 2,
+                  test: /src[\\/]lib[\\/]|node_modules[\\/]lucide-svelte[\\/]/
+                }
+              ]
+            }
+          }
+        }
+      }
+    }
+  },
   build: {
     cssMinify: 'lightningcss',
     cssTarget: ['chrome111', 'safari16.4', 'firefox128']

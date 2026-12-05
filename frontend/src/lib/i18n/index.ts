@@ -1,6 +1,6 @@
 import { BROWSER as browser } from 'esm-env';
 import { get, writable } from 'svelte/store';
-import en from './locales/en';
+import { initialSeedTranslation } from '$lib/i18n/seed';
 import type { Language, Translation } from './types';
 
 export type { Language, Translation } from './types';
@@ -8,11 +8,14 @@ export type { Language, Translation } from './types';
 const STORAGE_KEY = 'gpt-image-panel-language';
 const DEFAULT_LANGUAGE: Language = 'en';
 const emptyTranslation = {} as Translation;
-const translationCache = new Map<Language, Translation>([[DEFAULT_LANGUAGE, en]]);
+const translationCache = new Map<Language, Translation>(
+  initialSeedTranslation ? [[DEFAULT_LANGUAGE, initialSeedTranslation]] : []
+);
+const inflightLoads = new Map<Language, Promise<Translation>>();
 let latestLoad = 0;
 
 const loaders: Record<Language, () => Promise<{ default: Translation }>> = {
-  en: async () => ({ default: en }),
+  en: () => import('./locales/en'),
   'zh-CN': () => import('./locales/zh-CN')
 };
 
@@ -31,23 +34,36 @@ function getInitialLanguage(): Language {
 async function loadTranslation(nextLanguage: Language): Promise<Translation> {
   const cached = translationCache.get(nextLanguage);
   if (cached) return cached;
-  const loaded = (await loaders[nextLanguage]()).default;
-  translationCache.set(nextLanguage, loaded);
-  return loaded;
+  const inflight = inflightLoads.get(nextLanguage);
+  if (inflight) return inflight;
+  const promise = loaders[nextLanguage]()
+    .then((module) => {
+      const loaded = module.default;
+      translationCache.set(nextLanguage, loaded);
+      return loaded;
+    })
+    .finally(() => {
+      if (inflightLoads.get(nextLanguage) === promise) {
+        inflightLoads.delete(nextLanguage);
+      }
+    });
+  inflightLoads.set(nextLanguage, promise);
+  return promise;
 }
 
 const initialLanguage = getInitialLanguage();
 let requestedLanguage = initialLanguage;
+const seededInitial = translationCache.get(initialLanguage) ?? null;
 
 export const language = writable<Language>(initialLanguage);
-export const t = writable<Translation>(initialLanguage === DEFAULT_LANGUAGE ? en : emptyTranslation);
+export const t = writable<Translation>(seededInitial ?? emptyTranslation);
 /**
  * Gates the first paint only. Once the initial locale has resolved this stays
  * true for the life of the session, so switching languages keeps the workspace
  * mounted (drafts, edit sources, focus, SSE) while the new text loads and is
  * swapped in atomically.
  */
-export const i18nReady = writable(initialLanguage === DEFAULT_LANGUAGE);
+export const i18nReady = writable(seededInitial !== null);
 
 export async function setLanguage(nextLanguage: Language): Promise<void> {
   requestedLanguage = nextLanguage;
@@ -84,8 +100,16 @@ export async function setLanguage(nextLanguage: Language): Promise<void> {
   }
 }
 
-export async function initI18n(): Promise<void> {
-  await setLanguage(get(language));
+let initialBootPromise: Promise<void> | null = null;
+
+export function initI18n(): Promise<void> {
+  if (get(i18nReady) && translationCache.has(get(language))) {
+    return Promise.resolve();
+  }
+  initialBootPromise ??= setLanguage(get(language)).finally(() => {
+    initialBootPromise = null;
+  });
+  return initialBootPromise;
 }
 
 export async function toggleLanguage(): Promise<void> {
@@ -101,4 +125,5 @@ if (browser) {
     localStorage.setItem(STORAGE_KEY, value);
     document.documentElement.lang = value;
   });
+  void initI18n().catch(() => {});
 }

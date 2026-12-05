@@ -7,6 +7,7 @@
   onMount(() => {
     const cleanupTheme = themeStore.init();
     void initI18n();
+    void import('$lib/components/GalleryGrid.svelte').catch(() => {});
     return cleanupTheme;
   });
 </script>
