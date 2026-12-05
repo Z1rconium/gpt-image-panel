@@ -19,6 +19,7 @@ import (
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/services/claimloop"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/services/gallery_jobs"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/services/leaserenewal"
+	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/services/ssefeed"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/coordination"
 	gallerystore "github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/gallery"
 	settingsstore "github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/settings"
@@ -52,6 +53,7 @@ type Service struct {
 	fileGCKick chan struct{}
 	nowFn      func() time.Time
 	svgRunner  imaging.SVGSubprocessFunc
+	topology   *ssefeed.InstanceTopology
 }
 
 // Option customizes maintenance Service construction.
@@ -65,6 +67,11 @@ func WithSVGSubprocessRunner(fn imaging.SVGSubprocessFunc) Option {
 // WithNowFunc overrides time lookup (for tests).
 func WithNowFunc(fn func() time.Time) Option {
 	return func(s *Service) { s.nowFn = fn }
+}
+
+// WithTopology attaches instance topology used to fast-path single-instance CPU slot gating.
+func WithTopology(topology *ssefeed.InstanceTopology) Option {
+	return func(s *Service) { s.topology = topology }
 }
 
 // NewService constructs a gallerymaintenance.Service.
@@ -172,6 +179,11 @@ func (s *Service) RunThumbnailDispatcher(ctx context.Context, workerID string) e
 			job.LeaseOwner = &owner
 			return job, nil
 		},
+		BatchClaimFn: func(c context.Context, n int) ([]*thumbnails.ThumbnailJob, error) {
+			ownerPrefix := fmt.Sprintf("thumbnail:%s:%s", workerID, utils.NewCorrelationID())
+			now := s.now()
+			return s.thumbs.ClaimJobs(c, ownerPrefix, n, now.Add(leaseDur), now)
+		},
 		RunFn: func(runCtx context.Context, job *thumbnails.ThumbnailJob) error {
 			owner := ""
 			if job.LeaseOwner != nil {
@@ -215,7 +227,7 @@ func (s *Service) processThumbnailJob(ctx context.Context, filename, owner strin
 		_, _ = s.thumbs.CompleteJob(context.Background(), filename, owner)
 	}
 
-	imgPath, safeOK := media.SafeImagePath(cfg.ImagesDir, filename)
+	imgPath, safeOK, imgRegular := media.SafeImageFileForConfig(cfg, filename)
 	thumbName, thumbOK := media.ThumbnailFilenameForImage(filename)
 	if !safeOK || !thumbOK {
 		completeJob()
@@ -225,12 +237,10 @@ func (s *Service) processThumbnailJob(ctx context.Context, filename, owner strin
 		_, err := s.thumbs.CompleteJobWithThumbnail(context.Background(), filename, owner, thumbName)
 		return err
 	}
-	thumbPath, thumbPathOK := media.SafeThumbnailPath(cfg.ThumbnailsDir, thumbName)
-	if thumbPathOK {
-		if thumbInfo, tErr := os.Stat(thumbPath); tErr == nil && thumbInfo.Mode().IsRegular() {
-			_ = completeWithThumb()
-			return nil
-		}
+	thumbPath, thumbPathOK, thumbRegular := media.SafeThumbnailPathForConfig(cfg, thumbName)
+	if thumbPathOK && thumbRegular {
+		_ = completeWithThumb()
+		return nil
 	}
 	referenced, err := s.gallery.IsGalleryFilenameReferenced(ctx, filename)
 	if err != nil {
@@ -241,26 +251,34 @@ func (s *Service) processThumbnailJob(ctx context.Context, filename, owner strin
 		completeJob()
 		return nil
 	}
+	if !imgRegular {
+		completeJob()
+		return nil
+	}
 	stat1, err := os.Stat(imgPath)
 	if err != nil || !stat1.Mode().IsRegular() {
 		completeJob()
 		return nil
 	}
 
-	conc := max(1, cfg.ThumbnailCPUConcurrency)
-	slotName, err := s.acquireThumbnailCPUSlot(ctx, owner, conc)
-	if err != nil || slotName == "" {
-		failJob("thumbnail CPU slot cancelled")
-		return nil
-	}
-	defer func() {
-		_, _ = s.coord.ReleaseBackgroundSlot(context.Background(), slotName, owner, s.now())
-	}()
-
-	if thumbPathOK {
-		if thumbInfo, tErr := os.Stat(thumbPath); tErr == nil && thumbInfo.Mode().IsRegular() {
-			_ = completeWithThumb()
+	// In single-instance deployments claimloop's RunningLimit already caps concurrent
+	// thumbnail workers in-process, avoiding extra SQLite background_leases transactions.
+	if s.topology == nil || !s.topology.IsSingleInstance() {
+		conc := max(1, cfg.ThumbnailCPUConcurrency)
+		slotName, err := s.acquireThumbnailCPUSlot(ctx, owner, conc)
+		if err != nil || slotName == "" {
+			failJob("thumbnail CPU slot cancelled")
 			return nil
+		}
+		defer func() {
+			_, _ = s.coord.ReleaseBackgroundSlot(context.Background(), slotName, owner, s.now())
+		}()
+
+		if thumbPathOK {
+			if thumbInfo, tErr := os.Stat(thumbPath); tErr == nil && thumbInfo.Mode().IsRegular() {
+				_ = completeWithThumb()
+				return nil
+			}
 		}
 	}
 

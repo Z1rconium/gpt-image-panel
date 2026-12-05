@@ -25,6 +25,29 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
+func isCanonicalStdBase64(s string) bool {
+	if len(s) == 0 || len(s)%4 != 0 {
+		return false
+	}
+	sawPad := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isData := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '+' || c == '/'
+		if isData {
+			if sawPad {
+				return false
+			}
+			continue
+		}
+		if c == '=' && i >= len(s)-2 {
+			sawPad = true
+			continue
+		}
+		return false
+	}
+	return true
+}
+
 // Service orchestrates OpenAI-compatible and declarative async_json upstream calls.
 type Service struct {
 	cfg    *config.Config
@@ -317,20 +340,38 @@ func (s *Service) ConsumeStreamingImageResponse(
 			}
 			pIdx := intFromAny(ev["partial_image_index"], nextPartial)
 			nextPartial = pIdx + 1
-			if hooks.Preview != nil {
-				imgBytes, derr := base64.StdEncoding.DecodeString(b64)
-				if derr != nil {
-					return nil
-				}
+			if hooks.PreviewB64 != nil || hooks.Preview != nil {
 				outFmt, _ := ev["output_format"].(string)
 				if outFmt == "" {
 					outFmt = "png"
 				}
 				mimeType := "image/" + strings.ToLower(outFmt)
-				if hooks.Progress != nil {
-					hooks.Progress("streaming_preview", fmt.Sprintf("Received partial preview %d", pIdx+1))
+				if hooks.PreviewB64 != nil && isCanonicalStdBase64(b64) {
+					if hooks.Progress != nil {
+						hooks.Progress("streaming_preview", fmt.Sprintf("Received partial preview %d", pIdx+1))
+					}
+					hooks.PreviewB64(pIdx, mimeType, b64, callIdx)
+					return nil
 				}
-				hooks.Preview(pIdx, mimeType, imgBytes, callIdx)
+				if hooks.Preview != nil {
+					imgBytes, derr := decodeBase64Image(b64, 64<<20)
+					if derr != nil {
+						return nil
+					}
+					if hooks.Progress != nil {
+						hooks.Progress("streaming_preview", fmt.Sprintf("Received partial preview %d", pIdx+1))
+					}
+					hooks.Preview(pIdx, mimeType, imgBytes, callIdx)
+				} else if hooks.PreviewB64 != nil {
+					imgBytes, derr := decodeBase64Image(b64, 64<<20)
+					if derr != nil {
+						return nil
+					}
+					if hooks.Progress != nil {
+						hooks.Progress("streaming_preview", fmt.Sprintf("Received partial preview %d", pIdx+1))
+					}
+					hooks.PreviewB64(pIdx, mimeType, base64.StdEncoding.EncodeToString(imgBytes), callIdx)
+				}
 			}
 
 		case evType == "response.output_item.done":

@@ -16,6 +16,9 @@ type ProgressFunc func(stage, message string)
 // PreviewFunc receives streamed partial image frames (0-based partial index, mime type, raw bytes, optional call index).
 type PreviewFunc func(partialIndex int, mimeType string, imageBytes []byte, callIndex int)
 
+// PreviewB64Func receives canonical un-decoded base64 partial image frames (avoids decode + re-encode).
+type PreviewB64Func func(partialIndex int, mimeType string, b64Payload string, callIndex int)
+
 // CheckpointFunc persists async provider checkpoint JSON state under the unit's claim fence.
 type CheckpointFunc func(ctx context.Context, state map[string]any) error
 
@@ -69,6 +72,7 @@ type EditUploads struct {
 type ExecutionHooks struct {
 	Progress           ProgressFunc
 	Preview            PreviewFunc
+	PreviewB64         PreviewB64Func
 	StageTimer         *observability.JobStageTimer
 	UsageSink          *observability.UsageSink
 	AsyncRemote        map[string]any

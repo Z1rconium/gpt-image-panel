@@ -13,6 +13,7 @@ import (
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/config"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/validators"
 	"golang.org/x/sync/semaphore"
+	"golang.org/x/sync/singleflight"
 )
 
 const (
@@ -22,6 +23,9 @@ const (
 	TimeoutVersionCheck    = "version_check"
 	TimeoutNodeImage       = "nodeimage"
 	TimeoutWebhook         = "webhook"
+
+	dnsValidationCacheTTL        = 5 * time.Second
+	dnsValidationCacheMaxEntries = 256
 )
 
 type poolKey struct {
@@ -72,6 +76,20 @@ func WithTestOrigins(upstreamOrigin, webhookOrigin string) PoolOption {
 	}
 }
 
+// WithNowFunc overrides time lookup for ClientPool validation caches (primarily for tests).
+func WithNowFunc(fn func() time.Time) PoolOption {
+	return func(p *ClientPool) {
+		if fn != nil {
+			p.nowFn = fn
+		}
+	}
+}
+
+type dnsCacheEntry struct {
+	ips       []string
+	expiresAt time.Time
+}
+
 // ClientPool caches SSRF-safe HTTP transports and clients keyed by (kind, socks5Proxy, disableRedirects).
 type ClientPool struct {
 	cfg               *config.Config
@@ -79,9 +97,13 @@ type ClientPool struct {
 	lookupIPAddr      func(context.Context, string) ([]net.IPAddr, error)
 	hostRewrite       func(string) string
 	testOrigins       []string
+	nowFn             func() time.Time
 	mu                sync.RWMutex
 	clients           map[poolKey]*http.Client
 	trKeys            map[transportKey]*http.Transport
+	dnsMu             sync.RWMutex
+	dnsCache          map[string]dnsCacheEntry
+	dnsSF             singleflight.Group
 }
 
 type transportKey struct {
@@ -92,9 +114,11 @@ type transportKey struct {
 // NewClientPool creates a ClientPool configured from cfg and optional PoolOptions.
 func NewClientPool(cfg *config.Config, opts ...PoolOption) *ClientPool {
 	p := &ClientPool{
-		cfg:     cfg,
-		clients: make(map[poolKey]*http.Client),
-		trKeys:  make(map[transportKey]*http.Transport),
+		cfg:      cfg,
+		nowFn:    time.Now,
+		clients:  make(map[poolKey]*http.Client),
+		trKeys:   make(map[transportKey]*http.Transport),
+		dnsCache: make(map[string]dnsCacheEntry),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -162,21 +186,76 @@ func (p *ClientPool) isAllowedTestOrigin(rawURL string) bool {
 	return false
 }
 
-func (p *ClientPool) validatorLookupFn() func(context.Context, string) ([]string, error) {
-	if p == nil || p.lookupIPAddr == nil {
-		return nil
+func (p *ClientPool) now() time.Time {
+	if p != nil && p.nowFn != nil {
+		return p.nowFn()
 	}
-	return func(ctx context.Context, host string) ([]string, error) {
-		addrs, err := p.lookupIPAddr(ctx, host)
+	return time.Now()
+}
+
+func (p *ClientPool) resolveForValidation(ctx context.Context, host string) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	now := p.now()
+	key := strings.ToLower(strings.TrimSpace(host))
+
+	p.dnsMu.RLock()
+	if entry, ok := p.dnsCache[key]; ok && now.Before(entry.expiresAt) {
+		p.dnsMu.RUnlock()
+		return entry.ips, nil
+	}
+	p.dnsMu.RUnlock()
+
+	val, err, _ := p.dnsSF.Do(key, func() (any, error) {
+		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+
+		lookupFn := p.lookupIPAddr
+		if lookupFn == nil {
+			lookupFn = func(c context.Context, h string) ([]net.IPAddr, error) {
+				return net.DefaultResolver.LookupIPAddr(c, h)
+			}
+		}
+		addrs, err := lookupFn(rctx, host)
 		if err != nil {
 			return nil, err
 		}
 		ips := make([]string, 0, len(addrs))
+		allPublic := len(addrs) > 0
 		for _, a := range addrs {
-			ips = append(ips, a.IP.String())
+			ipStr := a.IP.String()
+			ips = append(ips, ipStr)
+			if validators.IsPrivateIP(ipStr) {
+				allPublic = false
+			}
+		}
+		// Only cache positive public DNS results so errors and private-IP SSRF rejections re-resolve.
+		if allPublic {
+			exp := p.now().Add(dnsValidationCacheTTL)
+			p.dnsMu.Lock()
+			if len(p.dnsCache) >= dnsValidationCacheMaxEntries {
+				clear(p.dnsCache)
+			}
+			p.dnsCache[key] = dnsCacheEntry{ips: ips, expiresAt: exp}
+			p.dnsMu.Unlock()
 		}
 		return ips, nil
+	})
+	if err != nil {
+		return nil, err
 	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return val.([]string), nil
+}
+
+func (p *ClientPool) validatorLookupFn() func(context.Context, string) ([]string, error) {
+	if p == nil {
+		return nil
+	}
+	return p.resolveForValidation
 }
 
 // PrepareOutgoingURL applies pool test adapters when configured and otherwise runs validateFn / testhooks.
@@ -362,6 +441,10 @@ func (p *ClientPool) Close() {
 	clear(p.trKeys)
 	clear(p.clients)
 	p.mu.Unlock()
+
+	p.dnsMu.Lock()
+	clear(p.dnsCache)
+	p.dnsMu.Unlock()
 
 	for _, tr := range transports {
 		tr.CloseIdleConnections()

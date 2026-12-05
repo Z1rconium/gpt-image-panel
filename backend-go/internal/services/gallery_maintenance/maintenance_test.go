@@ -13,6 +13,7 @@ import (
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/observability"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/utils"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/services/gallery_jobs"
+	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/services/ssefeed"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/coordination"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/db"
 	gallerystore "github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/gallery"
@@ -205,5 +206,51 @@ func TestCleanupGalleryJobsOnceAndOrphanFiles(t *testing.T) {
 	}
 	if _, err := os.Stat(staleZip); !os.IsNotExist(err) {
 		t.Fatalf("stale export zip should be removed")
+	}
+}
+
+func TestThumbnailClaimJobsDistinctOwnersAndSingleInstanceFastPath(t *testing.T) {
+	svc, cfgStore, database, coord, _, thumbs := newTestMaintHarness(t)
+	cfg := cfgStore.Load()
+	ctx := context.Background()
+
+	insertEntryAndWriteFile(t, database, cfg.ImagesDir, "id-b1", "b1.png", tinyPNG)
+	insertEntryAndWriteFile(t, database, cfg.ImagesDir, "id-b2", "b2.png", tinyPNG)
+	now := time.Now().UTC()
+	if _, err := thumbs.Enqueue(ctx, "b1.png", true, now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := thumbs.Enqueue(ctx, "b2.png", true, now.Add(time.Millisecond)); err != nil {
+		t.Fatal(err)
+	}
+
+	claimed, err := thumbs.ClaimJobs(ctx, "thumbnail:w1:corr", 4, now.Add(time.Minute), now)
+	if err != nil {
+		t.Fatalf("ClaimJobs: %v", err)
+	}
+	if len(claimed) != 2 {
+		t.Fatalf("ClaimJobs len=%d want 2", len(claimed))
+	}
+	if claimed[0].LeaseOwner == nil || claimed[1].LeaseOwner == nil || *claimed[0].LeaseOwner == *claimed[1].LeaseOwner {
+		t.Fatalf("expected distinct per-job lease owners, got %+v and %+v", claimed[0].LeaseOwner, claimed[1].LeaseOwner)
+	}
+
+	// Single-instance topology skips background_leases CPU slot transactions.
+	topo := ssefeed.NewInstanceTopology("w1", ssefeed.DefaultPeerHeartbeatWindow)
+	if single, err := topo.Refresh(ctx, coord, now); err != nil || !single {
+		t.Fatalf("topo.Refresh single=%v err=%v", single, err)
+	}
+	WithTopology(topo)(svc)
+	if err := svc.processThumbnailJob(ctx, claimed[0].Filename, *claimed[0].LeaseOwner); err != nil {
+		t.Fatalf("processThumbnailJob b1: %v", err)
+	}
+	var slotCount int
+	if err := database.Read(ctx, func(conn *sql.Conn) error {
+		return conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM background_leases WHERE name LIKE 'thumbnail_cpu:%'`).Scan(&slotCount)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if slotCount != 0 {
+		t.Fatalf("expected 0 thumbnail_cpu lease rows in single-instance mode, got %d", slotCount)
 	}
 }

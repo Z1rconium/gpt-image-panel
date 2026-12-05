@@ -202,7 +202,10 @@ func New(ctx context.Context, cfgStore *config.Store, logger *slog.Logger, opts 
 		jobOpts = append(jobOpts, galleryjobs.WithNodeImageClient(o.nodeImageClient))
 	}
 	jobsService := galleryjobs.NewService(cfgStore, coordStore, galStore, setStore, metrics, logger, jobOpts...)
-	maintService = gallerymaintenance.NewService(cfgStore, coordStore, galStore, setStore, thumbStore, jobsService, metrics, logger)
+	maintService = gallerymaintenance.NewService(
+		cfgStore, coordStore, galStore, setStore, thumbStore, jobsService, metrics, logger,
+		gallerymaintenance.WithTopology(topology),
+	)
 
 	imageJobsService := imagejobs.NewService(imagejobs.Dependencies{
 		CfgStore:      cfgStore,

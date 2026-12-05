@@ -28,14 +28,83 @@ var TerminalEventTypes = map[string]bool{
 	"turn.cancelled": true,
 }
 
-func cloneBlock(src map[string]any) map[string]any {
-	b, err := json.Marshal(src)
-	if err != nil {
-		return maps.Clone(src)
+func cloneBlockValue(v any) any {
+	switch x := v.(type) {
+	case nil, bool, string, float64:
+		return x
+	case float32:
+		return float64(x)
+	case int:
+		return float64(x)
+	case int64:
+		return float64(x)
+	case int32:
+		return float64(x)
+	case int16:
+		return float64(x)
+	case int8:
+		return float64(x)
+	case uint:
+		return float64(x)
+	case uint64:
+		return float64(x)
+	case uint32:
+		return float64(x)
+	case json.Number:
+		if f, err := x.Float64(); err == nil {
+			return f
+		}
+		return x.String()
+	case map[string]any:
+		dst := make(map[string]any, len(x))
+		for k, mv := range x {
+			dst[k] = cloneBlockValue(mv)
+		}
+		return dst
+	case map[string]string:
+		dst := make(map[string]any, len(x))
+		for k, mv := range x {
+			dst[k] = mv
+		}
+		return dst
+	case []any:
+		dst := make([]any, len(x))
+		for i, item := range x {
+			dst[i] = cloneBlockValue(item)
+		}
+		return dst
+	case []string:
+		dst := make([]any, len(x))
+		for i, item := range x {
+			dst[i] = item
+		}
+		return dst
+	case []map[string]any:
+		dst := make([]any, len(x))
+		for i, item := range x {
+			dst[i] = cloneBlockValue(item)
+		}
+		return dst
+	default:
+		b, err := json.Marshal(v)
+		if err != nil {
+			return v
+		}
+		var dst any
+		if err := json.Unmarshal(b, &dst); err != nil {
+			return v
+		}
+		return dst
 	}
-	var dst map[string]any
-	if err := json.Unmarshal(b, &dst); err != nil {
-		return maps.Clone(src)
+}
+
+func cloneBlock(src map[string]any) map[string]any {
+	if src == nil {
+		return nil
+	}
+	dst := make(map[string]any, len(src))
+	for k, v := range src {
+		dst[k] = cloneBlockValue(v)
 	}
 	return dst
 }

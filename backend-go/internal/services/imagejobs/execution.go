@@ -272,7 +272,7 @@ func (e *unitExecution) run(ctx context.Context, rebuildErr error) error {
 		})
 		return nil
 	}
-	if e.parentWasCancelled(ctx) {
+	if e.parent != nil && e.parent.Status == "cancelled" {
 		e.cancel()
 		return nil
 	}
@@ -674,13 +674,25 @@ func buildPreviewDataURL(mimeType string, imgBytes []byte) string {
 	return string(buf)
 }
 
+func buildPreviewDataURLFromB64(mimeType, b64 string) string {
+	buf := make([]byte, 0, len("data:")+len(mimeType)+len(";base64,")+len(b64))
+	buf = append(buf, "data:"...)
+	buf = append(buf, mimeType...)
+	buf = append(buf, ";base64,"...)
+	buf = append(buf, b64...)
+	return string(buf)
+}
+
 func (e *unitExecution) runUpstream(callCtx context.Context) ([]upstream.RawImageArtifact, error) {
-	var previewFn upstream.PreviewFunc
+	var (
+		previewFn    upstream.PreviewFunc
+		previewB64Fn upstream.PreviewB64Func
+	)
 	if e.genReq.Stream {
 		e.svc.incMetric("image_job.streaming_requested", 1)
 		previewSeq := 0
 		unitIndex := e.unit.UnitIndex
-		previewFn = func(partialIdx int, mimeType string, imgBytes []byte, callIdx int) {
+		publish := func(partialIdx int, mimeType, dataURL string, callIdx int) {
 			previewSeq++
 			e.svc.PublishPreview(PreviewFrame{
 				JobID:             e.parentJobID,
@@ -689,8 +701,14 @@ func (e *unitExecution) runUpstream(callCtx context.Context) ([]upstream.RawImag
 				PartialImageIndex: partialIdx,
 				Sequence:          previewSeq,
 				MimeType:          mimeType,
-				DataURL:           buildPreviewDataURL(mimeType, imgBytes),
+				DataURL:           dataURL,
 			})
+		}
+		previewFn = func(partialIdx int, mimeType string, imgBytes []byte, callIdx int) {
+			publish(partialIdx, mimeType, buildPreviewDataURL(mimeType, imgBytes), callIdx)
+		}
+		previewB64Fn = func(partialIdx int, mimeType, b64Payload string, callIdx int) {
+			publish(partialIdx, mimeType, buildPreviewDataURLFromB64(mimeType, b64Payload), callIdx)
 		}
 	}
 
@@ -739,6 +757,7 @@ func (e *unitExecution) runUpstream(callCtx context.Context) ([]upstream.RawImag
 	hooks := upstream.ExecutionHooks{
 		Progress:    e.session.Progress,
 		Preview:     previewFn,
+		PreviewB64:  previewB64Fn,
 		StageTimer:  e.stageTimer,
 		UsageSink:   e.usageSink,
 		Diagnostics: e.diagnostics,
@@ -859,6 +878,7 @@ func (e *unitExecution) settleArtifact(
 		}
 	}
 
+	knownW, knownH := art.Width, art.Height
 	if e.operation == "edit" && e.editMaskSource != nil && e.editReq != nil && (e.editReq.PasteBack == nil || *e.editReq.PasteBack) && len(e.editImageSources) > 0 {
 		e.session.Progress("paste_back", fmt.Sprintf("Pasting masked edit (%d/%d)", idx+1, total))
 		pbOpts := imaging.PasteBackOptions{
@@ -867,7 +887,7 @@ func (e *unitExecution) settleArtifact(
 			Background:        e.editReq.Background,
 		}
 		pStart := time.Now()
-		outBytes, _, pMeta, perr := imaging.PasteBackFile(imgBytes, e.editImageSources[0].TempPath, e.editMaskSource.TempPath, pbOpts, maxFileBytesLimit(cfg, maxBytes), maxPixels)
+		outBytes, pbStatus, pMeta, perr := imaging.PasteBackFile(imgBytes, e.editImageSources[0].TempPath, e.editMaskSource.TempPath, pbOpts, maxFileBytesLimit(cfg, maxBytes), maxPixels)
 		e.stageTimer.ObserveSince("paste_back", pStart)
 		if perr != nil {
 			return nil, &upstream.UpstreamImageDownloadError{Message: perr.Error(), Err: perr}
@@ -880,6 +900,13 @@ func (e *unitExecution) settleArtifact(
 			detectedFormat = df
 			if de := upstream.DetectedFormatExtensions[df]; de != "" {
 				filename = imageID + "." + de
+			}
+		}
+		if !strings.HasPrefix(pbStatus, "skipped:") {
+			if hdr, herr := imaging.ProbeHeader(imgBytes, maxPixels); herr == nil && hdr.W > 0 && hdr.H > 0 {
+				knownW, knownH = hdr.W, hdr.H
+			} else {
+				knownW, knownH = 0, 0
 			}
 		}
 	}
@@ -910,7 +937,7 @@ func (e *unitExecution) settleArtifact(
 		saveMsg = "Saving edited images"
 	}
 	e.session.Progress("saving_images", fmt.Sprintf("%s (%d/%d)", saveMsg, idx+1, total))
-	saved, err := e.svc.gallery.AddToGallery(ctx, imgBytes, imageID, e.genReq.Prompt, e.genReq.Size, filename, entryMeta)
+	saved, err := e.svc.gallery.AddValidatedToGallery(ctx, imgBytes, imageID, e.genReq.Prompt, e.genReq.Size, filename, detectedFormat, knownW, knownH, entryMeta)
 	if err != nil {
 		return nil, err
 	}

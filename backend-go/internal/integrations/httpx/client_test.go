@@ -605,3 +605,104 @@ func BenchmarkClientPoolRoundTripAlternating(b *testing.B) {
 	b.StopTimer()
 	b.ReportMetric(float64(newConns.Load())/float64(b.N), "dials/op")
 }
+
+func TestClientPoolDNSValidationCacheSingleflightAndTTL(t *testing.T) {
+	t.Parallel()
+
+	cfg, err := config.Load(os.LookupEnv)
+	if err != nil {
+		t.Fatalf("load config: %v", err)
+	}
+
+	nowMu := sync.Mutex{}
+	nowVal := time.Date(2026, 1, 1, 12, 0, 0, 0, time.UTC)
+	var lookups atomic.Int32
+	gate := make(chan struct{})
+	var mode atomic.Int32 // 0: public IP, 1: private IP, 2: error
+
+	pool := NewClientPool(
+		cfg,
+		WithNowFunc(func() time.Time {
+			nowMu.Lock()
+			defer nowMu.Unlock()
+			return nowVal
+		}),
+		WithLookupIPAddr(func(ctx context.Context, host string) ([]net.IPAddr, error) {
+			n := lookups.Add(1)
+			if n == 1 {
+				<-gate
+			}
+			switch mode.Load() {
+			case 1:
+				return []net.IPAddr{{IP: net.ParseIP("127.0.0.1")}}, nil
+			case 2:
+				return nil, context.DeadlineExceeded
+			default:
+				return []net.IPAddr{{IP: net.ParseIP("93.184.216.34")}}, nil
+			}
+		}),
+	)
+	defer pool.Close()
+
+	// Concurrent callers coalesce via singleflight.
+	var wg sync.WaitGroup
+	errs := make(chan error, 4)
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, uerr := pool.PrepareUpstreamURL(context.Background(), "https://public.example.org/v1/images", false)
+			errs <- uerr
+		}()
+	}
+	time.Sleep(15 * time.Millisecond)
+	close(gate)
+	wg.Wait()
+	close(errs)
+	for uerr := range errs {
+		if uerr != nil {
+			t.Fatalf("concurrent PrepareUpstreamURL failed: %v", uerr)
+		}
+	}
+	if lookups.Load() != 1 {
+		t.Fatalf("lookups after singleflight=%d want 1", lookups.Load())
+	}
+
+	// Within 5s TTL, subsequent calls hit cache.
+	if _, err := pool.PrepareUpstreamURL(context.Background(), "https://PUBLIC.example.org/v1/images", false); err != nil {
+		t.Fatalf("cached PrepareUpstreamURL failed: %v", err)
+	}
+	if lookups.Load() != 1 {
+		t.Fatalf("expected cache hit within TTL, lookups=%d", lookups.Load())
+	}
+
+	// Past 5s TTL, private IP rejection is NOT cached and re-resolves on next call.
+	nowMu.Lock()
+	nowVal = nowVal.Add(dnsValidationCacheTTL + time.Second)
+	nowMu.Unlock()
+	mode.Store(1)
+	if _, err := pool.PrepareUpstreamURL(context.Background(), "https://private.example.org/v1/images", false); err == nil {
+		t.Fatal("expected private IP validation failure")
+	}
+	mode.Store(0)
+	if _, err := pool.PrepareUpstreamURL(context.Background(), "https://private.example.org/v1/images", false); err != nil {
+		t.Fatalf("expected private IP not to be cached, got err=%v", err)
+	}
+
+	// Lookup errors are NOT cached (validators degrade lookup error to empty list, then next lookup sees updated IP).
+	mode.Store(2)
+	beforeErrLookups := lookups.Load()
+	if _, err := pool.PrepareUpstreamURL(context.Background(), "https://err.example.org/v1/images", false); err != nil {
+		t.Fatalf("expected validators to tolerate lookup error cleanly, got %v", err)
+	}
+	if lookups.Load() != beforeErrLookups+1 {
+		t.Fatalf("expected lookup attempt during mode 2, got %d -> %d", beforeErrLookups, lookups.Load())
+	}
+	mode.Store(0)
+	if _, err := pool.PrepareUpstreamURL(context.Background(), "https://err.example.org/v1/images", false); err != nil {
+		t.Fatalf("expected error not to be cached, got err=%v", err)
+	}
+	if lookups.Load() != beforeErrLookups+2 {
+		t.Fatalf("expected uncached re-lookup after error, got %d -> %d", beforeErrLookups, lookups.Load())
+	}
+}

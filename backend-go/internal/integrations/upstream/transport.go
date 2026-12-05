@@ -129,7 +129,11 @@ func appendSSEDataLine(data, line []byte) []byte {
 }
 
 func decodeSSEFrame(frame []byte, label string) (map[string]any, error) {
-	var data []byte
+	var (
+		singleData []byte
+		hasSingle  bool
+		multiData  []byte
+	)
 	for len(frame) > 0 {
 		line := frame
 		if idx := bytes.IndexByte(frame, '\n'); idx >= 0 {
@@ -140,14 +144,24 @@ func decodeSSEFrame(frame []byte, label string) (map[string]any, error) {
 		if len(line) > 0 && line[len(line)-1] == '\r' {
 			line = line[:len(line)-1]
 		}
-		if bytes.HasPrefix(line, sseDataPrefix) {
-			data = appendSSEDataLine(data, line)
+		if !bytes.HasPrefix(line, sseDataPrefix) {
+			continue
 		}
+		if !hasSingle {
+			singleData = bytes.TrimSpace(line[len(sseDataPrefix):])
+			hasSingle = true
+			continue
+		}
+		if multiData == nil {
+			multiData = make([]byte, 0, len(singleData)+len(line)+1)
+			multiData = append(multiData, singleData...)
+		}
+		multiData = appendSSEDataLine(multiData, line)
 	}
-	if len(data) == 0 {
-		return nil, nil
+	data := singleData
+	if multiData != nil {
+		data = bytes.TrimSpace(multiData)
 	}
-	data = bytes.TrimSpace(data)
 	if len(data) == 0 || bytes.Equal(data, sseDoneMarker) {
 		return nil, nil
 	}
@@ -457,7 +471,14 @@ func decodeBase64Image(b64 string, maxBytes int64) ([]byte, error) {
 	var raw []byte
 	var err error
 	if len(b64) <= maxB64Chars {
-		raw, err = base64.StdEncoding.DecodeString(b64)
+		if !strings.HasSuffix(b64, "=") {
+			raw, err = base64.RawStdEncoding.DecodeString(b64)
+			if err != nil {
+				raw, err = base64.StdEncoding.DecodeString(b64)
+			}
+		} else {
+			raw, err = base64.StdEncoding.DecodeString(b64)
+		}
 	}
 	if len(b64) > maxB64Chars || err != nil {
 		// Also accept base64 without padding or whitespace if upstream inserted newlines.
