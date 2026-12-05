@@ -501,3 +501,103 @@ func TestPromptSearchOptimizationParity(t *testing.T) {
 		t.Fatalf("literal wildcard/quote search unexpected: %+v (err=%v)", lit, err)
 	}
 }
+
+func TestResolveGalleryThumbnailSkipsWriteTxWhenPopulated(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "app.sqlite3")
+	imagesDir := filepath.Join(tmp, "images")
+	thumbsDir := filepath.Join(imagesDir, "thumbs")
+	masksDir := filepath.Join(imagesDir, "masks")
+	for _, dir := range []string{imagesDir, thumbsDir, masksDir} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+	cfg, err := config.Load(func(k string) (string, bool) {
+		switch k {
+		case "DATA_DIR":
+			return tmp, true
+		case "DATABASE_FILE":
+			return dbPath, true
+		case "IMAGES_DIR":
+			return imagesDir, true
+		case "THUMBNAILS_DIR":
+			return thumbsDir, true
+		case "MASKS_DIR":
+			return masksDir, true
+		default:
+			return "", false
+		}
+	})
+	if err != nil {
+		t.Fatalf("config.Load: %v", err)
+	}
+	metrics := observability.NewMetricsStore(100)
+	d, err := db.Open(config.NewStore(cfg), metrics, slog.Default())
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	if err := d.EnsureSchema(ctx); err != nil {
+		t.Fatalf("EnsureSchema: %v", err)
+	}
+	if err := d.HandshakeSchema(ctx); err != nil {
+		t.Fatalf("HandshakeSchema: %v", err)
+	}
+	t.Cleanup(func() { _ = d.Close() })
+	s := NewStore(d)
+
+	filename := "thumb-fast.png"
+	if err := os.WriteFile(filepath.Join(imagesDir, filename), []byte("png"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	thumbName, ok := media.ThumbnailFilenameForImage(filename)
+	if !ok {
+		t.Fatal("ThumbnailFilenameForImage failed")
+	}
+	if err := os.WriteFile(filepath.Join(thumbsDir, thumbName), []byte("webp"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := d.WriteTx(ctx, func(conn *sql.Conn) error {
+		_, err := conn.ExecContext(ctx, `
+			INSERT INTO gallery_entries (
+				id, created_at, prompt, model, quality, size, filename, thumbnail_filename, output_format, api_preset_name, bytes, sort_seq
+			) VALUES ('g-thumb-1', '2026-01-01T00:00:00.000Z', 'p', 'gpt', 'high', '1024x1024', ?, ?, 'png', 'Default', 100, 1)
+		`, filename, thumbName)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	path, ready, enqueued, err := s.ResolveGalleryThumbnailPathWithEnqueue(ctx, filename)
+	if err != nil || !ready || enqueued || path == "" {
+		t.Fatalf("ResolveGalleryThumbnailPathWithEnqueue got path=%q ready=%v enqueued=%v err=%v", path, ready, enqueued, err)
+	}
+	if snap := metrics.Snapshot(); snap.TimingsMs["db.resolve_gallery_thumbnail"].Count != 1 {
+		t.Fatalf("expected 1 resolve_gallery_thumbnail read, got %+v", snap.TimingsMs["db.resolve_gallery_thumbnail"])
+	}
+
+	// When thumbnail_filename is NULL, it backfills via BestEffortWriteTx.
+	if err := d.WriteTx(ctx, func(conn *sql.Conn) error {
+		_, err := conn.ExecContext(ctx, `UPDATE gallery_entries SET thumbnail_filename = NULL WHERE id = 'g-thumb-1'`)
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	path, ready, enqueued, err = s.ResolveGalleryThumbnailPathWithEnqueue(ctx, filename)
+	if err != nil || !ready || enqueued || path == "" {
+		t.Fatalf("backfill resolve got path=%q ready=%v enqueued=%v err=%v", path, ready, enqueued, err)
+	}
+	var gotThumb sql.NullString
+	if err := d.Read(ctx, func(conn *sql.Conn) error {
+		return conn.QueryRowContext(ctx, `SELECT thumbnail_filename FROM gallery_entries WHERE id = 'g-thumb-1'`).Scan(&gotThumb)
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if !gotThumb.Valid || gotThumb.String != thumbName {
+		t.Fatalf("expected backfilled thumbnail_filename=%q, got %+v", thumbName, gotThumb)
+	}
+}

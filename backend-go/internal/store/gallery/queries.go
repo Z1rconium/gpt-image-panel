@@ -244,19 +244,17 @@ func isRegularFile(path string) bool {
 }
 
 func hydrateEntry(cfg *config.Config, entry *galleryschema.GalleryEntry, thumbStatusMap map[string]string, now time.Time) {
-	resolvedImagesDir, _ := media.ResolveSafeDir(cfg.ImagesDir)
-	resolvedThumbsDir, _ := media.ResolveSafeDir(cfg.ThumbnailsDir)
+	resolvedImagesDir, resolvedThumbsDir := media.ResolvedMediaDirs(cfg)
 	hydrateEntryWithResolvedDirs(cfg, entry, thumbStatusMap, now, resolvedImagesDir, resolvedThumbsDir)
 }
 
-func hydrateEntryWithResolvedDirs(
+func resolveEntryThumbnailAndURLs(
 	cfg *config.Config,
 	entry *galleryschema.GalleryEntry,
-	thumbStatusMap map[string]string,
 	now time.Time,
 	resolvedImagesDir string,
 	resolvedThumbsDir string,
-) {
+) bool {
 	thumbReady := false
 	thumbName := ""
 	if entry.ThumbnailFilename != nil {
@@ -277,17 +275,31 @@ func hydrateEntryWithResolvedDirs(
 		}
 	}
 
-	entry.ThumbnailStatus = "missing"
 	if thumbReady {
 		entry.ThumbnailStatus = "ready"
-	} else if entry.Filename != "" && thumbStatusMap != nil {
-		if status, ok := thumbStatusMap[entry.Filename]; ok && status != "" {
-			entry.ThumbnailStatus = status
-		}
+	} else {
+		entry.ThumbnailStatus = "missing"
 	}
 
 	if _, ok := media.SafeImagePathInResolvedDir(resolvedImagesDir, entry.Filename); ok {
 		entry.ImageURL, entry.ThumbnailURL = media.MediaURLsForValidatedFilename(cfg, entry.Filename, now)
+	}
+	return thumbReady
+}
+
+func hydrateEntryWithResolvedDirs(
+	cfg *config.Config,
+	entry *galleryschema.GalleryEntry,
+	thumbStatusMap map[string]string,
+	now time.Time,
+	resolvedImagesDir string,
+	resolvedThumbsDir string,
+) {
+	thumbReady := resolveEntryThumbnailAndURLs(cfg, entry, now, resolvedImagesDir, resolvedThumbsDir)
+	if !thumbReady && entry.Filename != "" && thumbStatusMap != nil {
+		if status, ok := thumbStatusMap[entry.Filename]; ok && status != "" {
+			entry.ThumbnailStatus = status
+		}
 	}
 }
 
@@ -345,6 +357,10 @@ func (s *Store) getThumbnailStatusMapOnConn(ctx context.Context, conn *sql.Conn,
 			filenames = append(filenames, r.entry.Filename)
 		}
 	}
+	return s.getThumbnailStatusMapForFilenamesOnConn(ctx, conn, filenames)
+}
+
+func (s *Store) getThumbnailStatusMapForFilenamesOnConn(ctx context.Context, conn *sql.Conn, filenames []string) (map[string]string, error) {
 	if len(filenames) == 0 {
 		return nil, nil
 	}
@@ -885,10 +901,12 @@ func (s *Store) GetGalleryPage(ctx context.Context, opts PageOptions) (*PageResu
 	started := time.Now()
 	dbFile := s.db.DatabaseFile()
 	cfg := s.db.Config()
-	resolvedImagesDir, _ := media.ResolveSafeDir(cfg.ImagesDir)
-	resolvedThumbsDir, _ := media.ResolveSafeDir(cfg.ThumbnailsDir)
+	resolvedImagesDir, resolvedThumbsDir := media.ResolvedMediaDirs(cfg)
 
-	var result *PageResult
+	var (
+		rows   []galleryRow
+		result *PageResult
+	)
 	err := s.db.Read(ctx, func(conn *sql.Conn) error {
 		galleryVersion, err := db.GetGalleryVersion(ctx, conn)
 		if err != nil {
@@ -911,7 +929,7 @@ func (s *Store) GetGalleryPage(ctx context.Context, opts PageOptions) (*PageResu
 			effectivePage = min(reqPage, totalPages)
 		}
 
-		var rows []galleryRow
+		rows = nil
 		var hasPrev, hasNext bool
 
 		if opts.IncludeCounts && total == 0 {
@@ -1107,11 +1125,6 @@ func (s *Store) GetGalleryPage(ctx context.Context, opts PageOptions) (*PageResu
 			timingsMs["filter_options_ms"] = roundMs(time.Since(fStart))
 		}
 
-		thumbStatusMap, err := s.getThumbnailStatusMapOnConn(ctx, conn, rows)
-		if err != nil {
-			return err
-		}
-
 		var prevCursor, nextCursor *string
 		if len(rows) > 0 && hasPrev {
 			c := EncodeGalleryCursor(rows[0].sortSeq, rows[0].entry.ID)
@@ -1121,14 +1134,6 @@ func (s *Store) GetGalleryPage(ctx context.Context, opts PageOptions) (*PageResu
 			last := rows[len(rows)-1]
 			c := EncodeGalleryCursor(last.sortSeq, last.entry.ID)
 			nextCursor = &c
-		}
-
-		now := time.Now().UTC()
-		images := make([]galleryschema.GalleryEntry, len(rows))
-		for i := range rows {
-			e := rows[i].entry
-			hydrateEntryWithResolvedDirs(cfg, &e, thumbStatusMap, now, resolvedImagesDir, resolvedThumbsDir)
-			images[i] = e
 		}
 
 		result = &PageResult{
@@ -1142,17 +1147,48 @@ func (s *Store) GetGalleryPage(ctx context.Context, opts PageOptions) (*PageResu
 				HasNext:       hasNext,
 				NextCursor:    nextCursor,
 				PrevCursor:    prevCursor,
-				Images:        images,
 				FilterOptions: filterOpts,
 			},
-			QueryElapsedMs:        roundMs(time.Since(started)),
 			TimingsMs:             timingsMs,
 			CountsIncluded:        opts.IncludeCounts,
 			FilterOptionsIncluded: opts.IncludeFilterOptions,
 		}
 		return nil
 	}, db.WithMetricName("get_gallery_page"))
-	return result, err
+	if err != nil {
+		return nil, err
+	}
+
+	now := time.Now().UTC()
+	images := make([]galleryschema.GalleryEntry, len(rows))
+	var pendingFilenames []string
+	var pendingIdx []int
+	for i := range rows {
+		e := rows[i].entry
+		if !resolveEntryThumbnailAndURLs(cfg, &e, now, resolvedImagesDir, resolvedThumbsDir) && e.Filename != "" {
+			pendingFilenames = append(pendingFilenames, e.Filename)
+			pendingIdx = append(pendingIdx, i)
+		}
+		images[i] = e
+	}
+	if len(pendingFilenames) > 0 {
+		var thumbStatusMap map[string]string
+		if err := s.db.Read(ctx, func(conn *sql.Conn) error {
+			var qErr error
+			thumbStatusMap, qErr = s.getThumbnailStatusMapForFilenamesOnConn(ctx, conn, pendingFilenames)
+			return qErr
+		}, db.WithMetricName("get_gallery_thumbnail_status")); err != nil {
+			return nil, err
+		}
+		for _, idx := range pendingIdx {
+			if status := thumbStatusMap[images[idx].Filename]; status != "" {
+				images[idx].ThumbnailStatus = status
+			}
+		}
+	}
+	result.Response.Images = images
+	result.QueryElapsedMs = roundMs(time.Since(started))
+	return result, nil
 }
 
 // GetGalleryEntry fetches a single gallery entry by ID. Returns (nil, nil) if not found.
@@ -1212,32 +1248,40 @@ func (s *Store) GetGalleryEntriesByIDs(ctx context.Context, imageIDs []string) (
 				byID[r.entry.ID] = r
 			}
 		}
-
-		allRows := make([]galleryRow, 0, len(byID))
-		for _, r := range byID {
-			allRows = append(allRows, r)
-		}
-		thumbStatusMap, err := s.getThumbnailStatusMapOnConn(ctx, conn, allRows)
-		if err != nil {
-			return err
-		}
-		now := time.Now().UTC()
-		resolvedImagesDir, _ := media.ResolveSafeDir(cfg.ImagesDir)
-		resolvedThumbsDir, _ := media.ResolveSafeDir(cfg.ThumbnailsDir)
-		for id, r := range byID {
-			hydrateEntryWithResolvedDirs(cfg, &r.entry, thumbStatusMap, now, resolvedImagesDir, resolvedThumbsDir)
-			byID[id] = r
-		}
 		return nil
 	}, db.WithMetricName("get_gallery_entries_by_ids"))
 	if err != nil {
 		return nil, err
 	}
 
+	now := time.Now().UTC()
+	resolvedImagesDir, resolvedThumbsDir := media.ResolvedMediaDirs(cfg)
 	out := make([]galleryschema.GalleryEntry, 0, len(byID))
+	var pendingFilenames []string
+	var pendingIdx []int
 	for _, id := range uniqueIDs {
 		if r, ok := byID[id]; ok {
-			out = append(out, r.entry)
+			e := r.entry
+			if !resolveEntryThumbnailAndURLs(cfg, &e, now, resolvedImagesDir, resolvedThumbsDir) && e.Filename != "" {
+				pendingFilenames = append(pendingFilenames, e.Filename)
+				pendingIdx = append(pendingIdx, len(out))
+			}
+			out = append(out, e)
+		}
+	}
+	if len(pendingFilenames) > 0 {
+		var thumbStatusMap map[string]string
+		if err := s.db.Read(ctx, func(conn *sql.Conn) error {
+			var qErr error
+			thumbStatusMap, qErr = s.getThumbnailStatusMapForFilenamesOnConn(ctx, conn, pendingFilenames)
+			return qErr
+		}, db.WithMetricName("get_gallery_thumbnail_status")); err != nil {
+			return nil, err
+		}
+		for _, idx := range pendingIdx {
+			if status := thumbStatusMap[out[idx].Filename]; status != "" {
+				out[idx].ThumbnailStatus = status
+			}
 		}
 	}
 	return out, nil
@@ -1276,11 +1320,28 @@ func (s *Store) IsGalleryFilenameReferenced(ctx context.Context, filename string
 // ResolveGalleryImagePath validates filename on disk and in gallery_entries.
 func (s *Store) ResolveGalleryImagePath(ctx context.Context, filename string) (string, bool, error) {
 	cfg := s.db.Config()
-	path, ok := media.SafeImagePathForConfig(cfg, filename)
-	if !ok || !isRegularFile(path) {
+	path, ok, regular := media.SafeImageFileForConfig(cfg, filename)
+	if !ok || !regular {
 		return "", false, nil
 	}
-	referenced, err := s.IsGalleryFilenameReferenced(ctx, filename)
+	normalized := strings.TrimSpace(filename)
+	var referenced bool
+	err := s.db.Read(ctx, func(conn *sql.Conn) error {
+		var dummy int
+		err := conn.QueryRowContext(
+			ctx,
+			`SELECT 1 FROM gallery_entries WHERE filename = ? LIMIT 1`,
+			normalized,
+		).Scan(&dummy)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		referenced = true
+		return nil
+	}, db.WithMetricName("is_gallery_filename_referenced"))
 	if err != nil || !referenced {
 		return "", false, err
 	}
@@ -1340,33 +1401,62 @@ func (s *Store) EnqueueThumbnailJob(ctx context.Context, filename string, force 
 
 // ResolveGalleryThumbnailPathWithEnqueue resolves a ready thumbnail on disk, or enqueues thumbnail generation when missing.
 func (s *Store) ResolveGalleryThumbnailPathWithEnqueue(ctx context.Context, filename string) (string, bool, bool, error) {
-	referenced, err := s.IsGalleryFilenameReferenced(ctx, filename)
+	cfg := s.db.Config()
+	normalized := strings.TrimSpace(filename)
+	if normalized == "" {
+		return "", false, false, nil
+	}
+	imgPath, imgOK, imgRegular := media.SafeImageFileForConfig(cfg, normalized)
+	if !imgOK {
+		return "", false, false, nil
+	}
+
+	var (
+		referenced  bool
+		storedThumb sql.NullString
+	)
+	err := s.db.Read(ctx, func(conn *sql.Conn) error {
+		err := conn.QueryRowContext(
+			ctx,
+			`SELECT thumbnail_filename FROM gallery_entries WHERE filename = ? LIMIT 1`,
+			normalized,
+		).Scan(&storedThumb)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		referenced = true
+		return nil
+	}, db.WithMetricName("resolve_gallery_thumbnail"))
 	if err != nil || !referenced {
 		return "", false, false, err
 	}
 
-	cfg := s.db.Config()
-	thumbFilename, ok := media.ThumbnailFilenameForImage(filename)
+	thumbFilename, ok := media.ThumbnailFilenameForImage(normalized)
 	if !ok {
 		return "", false, false, nil
 	}
 	thumbPath, ok, regular := media.SafeThumbnailPathForConfig(cfg, thumbFilename)
 	if ok && regular {
-		// Ensure gallery_entries.thumbnail_filename is populated (best-effort, matches Python ensure_thumbnail_for_image).
-		_ = s.db.BestEffortWriteTx(ctx, func(conn *sql.Conn) error {
-			_, err := conn.ExecContext(
-				ctx,
-				`UPDATE gallery_entries SET thumbnail_filename = ? WHERE filename = ? AND (thumbnail_filename IS NULL OR thumbnail_filename != ?)`,
-				thumbFilename, filename, thumbFilename,
-			)
-			return err
-		})
+		if !storedThumb.Valid || storedThumb.String != thumbFilename {
+			// Ensure gallery_entries.thumbnail_filename is populated (best-effort, matches Python ensure_thumbnail_for_image).
+			_ = s.db.BestEffortWriteTx(ctx, func(conn *sql.Conn) error {
+				_, err := conn.ExecContext(
+					ctx,
+					`UPDATE gallery_entries SET thumbnail_filename = ? WHERE filename = ? AND (thumbnail_filename IS NULL OR thumbnail_filename != ?)`,
+					thumbFilename, normalized, thumbFilename,
+				)
+				return err
+			})
+		}
 		return thumbPath, true, false, nil
 	}
 
 	// Thumbnail not on disk yet: enqueue thumbnail job if source image exists so dispatcher builds it.
-	if imgPath, ok := media.SafeImagePathForConfig(cfg, filename); ok && isRegularFile(imgPath) {
-		enqueued, err := s.EnqueueThumbnailJob(ctx, filename, true)
+	if imgPath != "" && imgRegular {
+		enqueued, err := s.EnqueueThumbnailJob(ctx, normalized, true)
 		return "", false, enqueued && err == nil, nil
 	}
 	return "", false, false, nil

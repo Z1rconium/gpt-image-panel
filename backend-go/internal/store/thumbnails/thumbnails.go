@@ -47,14 +47,6 @@ func NewStore(database *db.DB, cfgStore *config.Store) *Store {
 	return &Store{db: database, cfgStore: cfgStore}
 }
 
-func isRegularFile(path string) bool {
-	if path == "" {
-		return false
-	}
-	info, err := os.Stat(path)
-	return err == nil && info.Mode().IsRegular()
-}
-
 // enqueueThumbnailJobSQL re-queues a thumbnail job; prepared once per batch by
 // EnqueueOnConn instead of re-parsing the statement for every filename.
 const enqueueThumbnailJobSQL = `INSERT INTO thumbnail_jobs (filename, status, attempts, lease_owner, lease_expires_at, created_at, updated_at, error)
@@ -68,6 +60,10 @@ const enqueueThumbnailJobSQL = `INSERT INTO thumbnail_jobs (filename, status, at
 
 // EnqueueOnConn enqueues thumbnail_jobs rows for all existing safe image filenames on an open write tx conn.
 func EnqueueOnConn(ctx context.Context, conn *sql.Conn, imagesDir string, filenames []string, now time.Time) error {
+	resolvedImagesDir, dirOK := media.ResolveSafeDir(imagesDir)
+	if !dirOK {
+		return nil
+	}
 	var candidates []string
 	seen := make(map[string]struct{}, len(filenames))
 	for _, fn := range filenames {
@@ -78,8 +74,8 @@ func EnqueueOnConn(ctx context.Context, conn *sql.Conn, imagesDir string, filena
 		if _, dup := seen[norm]; dup {
 			continue
 		}
-		imgPath, ok := media.SafeImagePath(imagesDir, norm)
-		if !ok || !isRegularFile(imgPath) {
+		_, ok, regular := media.SafePathInResolvedDir(resolvedImagesDir, norm, media.ImageFileExtensions)
+		if !ok || !regular {
 			continue
 		}
 		seen[norm] = struct{}{}
@@ -153,8 +149,8 @@ func EnqueueOnConn(ctx context.Context, conn *sql.Conn, imagesDir string, filena
 func (s *Store) Enqueue(ctx context.Context, filename string, force bool, now time.Time) (bool, error) {
 	cfg := s.cfgStore.Load()
 	norm := strings.TrimSpace(filename)
-	imgPath, ok := media.SafeImagePath(cfg.ImagesDir, norm)
-	if norm == "" || !ok || !isRegularFile(imgPath) {
+	_, ok, regular := media.SafeImageFileForConfig(cfg, norm)
+	if norm == "" || !ok || !regular {
 		return false, nil
 	}
 	nowStr := utils.UTCNow(now)
@@ -221,15 +217,16 @@ func (s *Store) ClaimNextJob(ctx context.Context, owner string, leaseExpiresAt, 
 	expStr := utils.UTCNow(leaseExpiresAt)
 	var claimed *ThumbnailJob
 	err := s.db.WriteTx(ctx, func(conn *sql.Conn) error {
-		var fn string
+		var fn, createdAt string
+		var attempts int
 		err := conn.QueryRowContext(
 			ctx,
-			`SELECT filename FROM thumbnail_jobs
+			`SELECT filename, attempts, created_at FROM thumbnail_jobs
 			 WHERE status = 'queued' OR (status = 'running' AND lease_expires_at <= ?)
 			 ORDER BY created_at ASC, filename ASC
 			 LIMIT 1`,
 			nowStr,
-		).Scan(&fn)
+		).Scan(&fn, &attempts, &createdAt)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
@@ -245,32 +242,95 @@ func (s *Store) ClaimNextJob(ctx context.Context, owner string, leaseExpiresAt, 
 		); err != nil {
 			return err
 		}
-		var job ThumbnailJob
-		var lo, le, errStr sql.NullString
-		err = conn.QueryRowContext(
+		lo := owner
+		le := expStr
+		claimed = &ThumbnailJob{
+			Filename:       fn,
+			Status:         "running",
+			Attempts:       attempts + 1,
+			LeaseOwner:     &lo,
+			LeaseExpiresAt: &le,
+			CreatedAt:      createdAt,
+			UpdatedAt:      nowStr,
+		}
+		return nil
+	}, db.WithMetricName("claim_next_thumbnail_job"))
+	return claimed, err
+}
+
+// ClaimJobs claims up to limit oldest queued or expired-lease running thumbnail jobs
+// in one write transaction, assigning a distinct lease_owner per job.
+func (s *Store) ClaimJobs(ctx context.Context, ownerPrefix string, limit int, leaseExpiresAt, now time.Time) ([]*ThumbnailJob, error) {
+	limit = max(1, limit)
+	nowStr := utils.UTCNow(now)
+	expStr := utils.UTCNow(leaseExpiresAt)
+	var claimed []*ThumbnailJob
+	err := s.db.WriteTx(ctx, func(conn *sql.Conn) error {
+		type candidate struct {
+			fn        string
+			attempts  int
+			createdAt string
+		}
+		rows, err := conn.QueryContext(
 			ctx,
-			`SELECT filename, status, attempts, lease_owner, lease_expires_at, created_at, updated_at, error
-			 FROM thumbnail_jobs WHERE filename = ?`,
-			fn,
-		).Scan(&job.Filename, &job.Status, &job.Attempts, &lo, &le, &job.CreatedAt, &job.UpdatedAt, &errStr)
+			`SELECT filename, attempts, created_at FROM thumbnail_jobs
+			 WHERE status = 'queued' OR (status = 'running' AND lease_expires_at <= ?)
+			 ORDER BY created_at ASC, filename ASC
+			 LIMIT ?`,
+			nowStr, limit,
+		)
 		if err != nil {
 			return err
 		}
-		if lo.Valid {
-			v := lo.String
-			job.LeaseOwner = &v
+		var items []candidate
+		for rows.Next() {
+			var c candidate
+			if err := rows.Scan(&c.fn, &c.attempts, &c.createdAt); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			items = append(items, c)
 		}
-		if le.Valid {
-			v := le.String
-			job.LeaseExpiresAt = &v
+		if err := rows.Err(); err != nil {
+			_ = rows.Close()
+			return err
 		}
-		if errStr.Valid {
-			v := errStr.String
-			job.Error = &v
+		_ = rows.Close()
+		if len(items) == 0 {
+			return nil
 		}
-		claimed = &job
+
+		stmt, err := conn.PrepareContext(
+			ctx,
+			`UPDATE thumbnail_jobs
+			 SET status = 'running', attempts = attempts + 1, lease_owner = ?, lease_expires_at = ?, updated_at = ?, error = NULL
+			 WHERE filename = ?`,
+		)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = stmt.Close() }()
+
+		claimed = make([]*ThumbnailJob, 0, len(items))
+		for _, item := range items {
+			jobOwner := ownerPrefix + ":" + item.fn
+			if _, err := stmt.ExecContext(ctx, jobOwner, expStr, nowStr, item.fn); err != nil {
+				return err
+			}
+			lo := jobOwner
+			le := expStr
+			claimed = append(claimed, &ThumbnailJob{
+				Filename:       item.fn,
+				Status:         "running",
+				Attempts:       item.attempts + 1,
+				LeaseOwner:     &lo,
+				LeaseExpiresAt: &le,
+				CreatedAt:      item.createdAt,
+				UpdatedAt:      nowStr,
+			})
+		}
 		return nil
-	}, db.WithMetricName("claim_next_thumbnail_job"))
+	}, db.WithMetricName("claim_thumbnail_jobs"))
 	return claimed, err
 }
 

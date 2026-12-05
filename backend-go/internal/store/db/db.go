@@ -90,6 +90,17 @@ func buildPragmas(cfg *config.Config, readOnly bool) []string {
 	return pragmas
 }
 
+func sqliteDSNWithStmtCache(dbFile string, cacheSize int) string {
+	if cacheSize <= 0 || strings.Contains(dbFile, "_stmt_cache_size=") {
+		return dbFile
+	}
+	sep := "?"
+	if strings.Contains(dbFile, "?") {
+		sep = "&"
+	}
+	return fmt.Sprintf("%s%s_stmt_cache_size=%d", dbFile, sep, cacheSize)
+}
+
 // Open opens read and write SQLite pools configured identically to Python's _open_connection.
 func Open(cfgStore *config.Store, metrics *observability.MetricsStore, logger *slog.Logger) (*DB, error) {
 	if cfgStore == nil {
@@ -105,13 +116,14 @@ func Open(cfgStore *config.Store, metrics *observability.MetricsStore, logger *s
 	}
 
 	drv := &sqlite3.SQLiteDriver{}
+	dsn := sqliteDSNWithStmtCache(dbFile, 64)
 	readConn := &sqliteConnector{
-		dsn:     dbFile,
+		dsn:     dsn,
 		driver:  drv,
 		initSQL: buildPragmas(cfg, true),
 	}
 	writeConn := &sqliteConnector{
-		dsn:     dbFile,
+		dsn:     dsn,
 		driver:  drv,
 		initSQL: buildPragmas(cfg, false),
 	}

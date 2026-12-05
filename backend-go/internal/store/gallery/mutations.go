@@ -804,7 +804,8 @@ func scanGalleryRowWithSHA(scanner interface{ Scan(...any) error }) (galleryRowW
 }
 
 var (
-	galleryUpsertSQL = buildGalleryUpsertSQL()
+	galleryUpsertSQL          = buildGalleryUpsertSQL()
+	galleryUpsertReturningSQL = galleryUpsertSQL + " RETURNING " + galleryColumnsSQL
 
 	allGalleryColumns = []string{
 		"id", "prompt", "size", "filename", "thumbnail_filename", "created_at", "completed_at",
@@ -941,6 +942,33 @@ func CleanupImportRecords(records []ImportRecord) {
 	}
 }
 
+func writeTempImageFile(cfg *config.Config, imgBytes []byte, filename string) (tmpPath, destPath string, err error) {
+	target, ok := media.SafeImagePathForConfig(cfg, filename)
+	if !ok {
+		return "", "", fmt.Errorf("invalid image filename: %s", filename)
+	}
+	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
+		return "", "", err
+	}
+	ext := filepath.Ext(target)
+	stem := strings.TrimSuffix(filepath.Base(target), ext)
+	f, err := os.CreateTemp(filepath.Dir(target), "."+stem+"-*"+ext+".tmp")
+	if err != nil {
+		return "", "", err
+	}
+	tmpName := f.Name()
+	if _, err := f.Write(imgBytes); err != nil {
+		_ = f.Close()
+		_ = os.Remove(tmpName)
+		return "", "", err
+	}
+	if err := f.Close(); err != nil {
+		_ = os.Remove(tmpName)
+		return "", "", err
+	}
+	return tmpName, target, nil
+}
+
 func saveImportTempImage(cfg *config.Config, imgBytes []byte, filename string) (tmpPath, outFmt string, w, h int, err error) {
 	maxSVGBytes := max(1, cfg.MaxFileSizeMB) * 1024 * 1024
 	maxPixels := int64(cfg.MaxImagePixels)
@@ -951,27 +979,8 @@ func saveImportTempImage(cfg *config.Config, imgBytes []byte, filename string) (
 	if err != nil {
 		return "", "", 0, 0, err
 	}
-	target, ok := media.SafeImagePath(cfg.ImagesDir, filename)
-	if !ok {
-		return "", "", 0, 0, fmt.Errorf("invalid image filename: %s", filename)
-	}
-	if err := os.MkdirAll(filepath.Dir(target), 0o755); err != nil {
-		return "", "", 0, 0, err
-	}
-	ext := filepath.Ext(target)
-	stem := strings.TrimSuffix(filepath.Base(target), ext)
-	f, err := os.CreateTemp(filepath.Dir(target), "."+stem+"-*"+ext+".tmp")
+	tmpName, _, err := writeTempImageFile(cfg, imgBytes, filename)
 	if err != nil {
-		return "", "", 0, 0, err
-	}
-	tmpName := f.Name()
-	if _, err := f.Write(imgBytes); err != nil {
-		_ = f.Close()
-		_ = os.Remove(tmpName)
-		return "", "", 0, 0, err
-	}
-	if err := f.Close(); err != nil {
-		_ = os.Remove(tmpName)
 		return "", "", 0, 0, err
 	}
 	return tmpName, outFmt, w, h, nil
@@ -1279,6 +1288,18 @@ func (s *Store) AddToGallery(
 	imageID, prompt, size, filename string,
 	metadata map[string]any,
 ) (*galleryschema.GalleryEntry, error) {
+	return s.AddValidatedToGallery(ctx, imageBytes, imageID, prompt, size, filename, "", 0, 0, metadata)
+}
+
+// AddValidatedToGallery persists already-decoded/probed imageBytes to ImagesDir without
+// re-decoding pixels when knownFormat, knownWidth, and knownHeight are provided.
+func (s *Store) AddValidatedToGallery(
+	ctx context.Context,
+	imageBytes []byte,
+	imageID, prompt, size, filename, knownFormat string,
+	knownWidth, knownHeight int,
+	metadata map[string]any,
+) (*galleryschema.GalleryEntry, error) {
 	cfg := s.db.Config()
 	if cfg == nil {
 		return nil, fmt.Errorf("missing config")
@@ -1286,7 +1307,30 @@ func (s *Store) AddToGallery(
 	if strings.TrimSpace(imageID) == "" {
 		imageID = newUUIDv4()
 	}
-	tmpPath, outFmt, w, h, err := saveImportTempImage(cfg, imageBytes, filename)
+
+	maxSVGBytes := max(1, cfg.MaxFileSizeMB) * 1024 * 1024
+	maxPixels := int64(cfg.MaxImagePixels)
+	if maxPixels <= 0 {
+		maxPixels = 100_000_000
+	}
+	var (
+		outFmt string
+		w, h   int
+		err    error
+	)
+	if knownFormat != "" && knownWidth > 0 && knownHeight > 0 {
+		if _, herr := imaging.ValidateGeneratedImageHeaderBytes(imageBytes, filename, "", maxSVGBytes, maxPixels); herr != nil {
+			return nil, herr
+		}
+		outFmt, w, h = knownFormat, knownWidth, knownHeight
+	} else {
+		outFmt, w, h, err = imaging.ImageDimensionMetadata(imageBytes, filename, maxSVGBytes, maxPixels)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	tmpPath, dest, err := writeTempImageFile(cfg, imageBytes, filename)
 	if err != nil {
 		return nil, err
 	}
@@ -1322,12 +1366,10 @@ func (s *Store) AddToGallery(
 		entryMap["output_format"] = outFmt
 	}
 
-	dest, ok := media.SafeImagePath(cfg.ImagesDir, filename)
-	if !ok {
-		return nil, fmt.Errorf("invalid destination filename %s", filename)
-	}
-
-	var out *galleryschema.GalleryEntry
+	var (
+		insertedRow galleryRow
+		thumbMap    map[string]string
+	)
 	err = s.db.WriteTx(ctx, func(conn *sql.Conn) error {
 		var prevSeq sql.NullInt64
 		var prevModel, prevPreset, prevSize sql.NullString
@@ -1345,9 +1387,6 @@ func (s *Store) AddToGallery(
 			entryMap["sort_seq"] = maxSeq + 1
 		}
 
-		if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
-			return err
-		}
 		if err := os.Rename(tmpPath, dest); err != nil {
 			return err
 		}
@@ -1358,7 +1397,8 @@ func (s *Store) AddToGallery(
 		for idx, col := range allGalleryColumns {
 			vals[idx] = coerceGalleryColVal(col, entryMap[col])
 		}
-		if _, err := conn.ExecContext(ctx, galleryUpsertSQL, vals...); err != nil {
+		r, err := scanGalleryRow(conn.QueryRowContext(ctx, galleryUpsertReturningSQL, vals...))
+		if err != nil {
 			return err
 		}
 		if err := thumbnails.EnqueueOnConn(ctx, conn, cfg.ImagesDir, []string{filename}, time.Now().UTC()); err != nil {
@@ -1376,24 +1416,19 @@ func (s *Store) AddToGallery(
 		if err := invalidateGalleryQueryCachesOnConn(ctx, conn); err != nil {
 			return err
 		}
-		row := conn.QueryRowContext(ctx, `SELECT `+galleryColumnsSQL+` FROM gallery_entries WHERE id = ?`, imageID)
-		r, err := scanGalleryRow(row)
+		thumbMap, err = s.getThumbnailStatusMapOnConn(ctx, conn, []galleryRow{r})
 		if err != nil {
 			return err
 		}
-		thumbMap, err := s.getThumbnailStatusMapOnConn(ctx, conn, []galleryRow{r})
-		if err != nil {
-			return err
-		}
-		hydrateEntry(cfg, &r.entry, thumbMap, time.Now().UTC())
-		out = &r.entry
+		insertedRow = r
 		return nil
 	}, db.WithMetricName("insert_gallery_image"))
 	if err != nil {
 		return nil, err
 	}
+	hydrateEntry(cfg, &insertedRow.entry, thumbMap, time.Now().UTC())
 	s.InvalidateLocalCaches()
-	return out, nil
+	return &insertedRow.entry, nil
 }
 
 // UpdateGalleryEntry updates permitted non-nil metadata columns on an existing gallery entry.

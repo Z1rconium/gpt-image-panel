@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"fmt"
 	"log/slog"
 	"path/filepath"
 	"strings"
@@ -219,5 +220,63 @@ func TestDBBusyRetryAndSlowTxnWarning(t *testing.T) {
 	ran2, err := d.OptimizeIfDue(ctx)
 	if err != nil || ran2 {
 		t.Fatalf("expected second OptimizeIfDue to be throttled, got (%v, %v)", ran2, err)
+	}
+}
+
+func TestSQLiteStmtCacheDSNAndLifecycle(t *testing.T) {
+	t.Parallel()
+
+	if got := sqliteDSNWithStmtCache("/tmp/app.sqlite3", 64); got != "/tmp/app.sqlite3?_stmt_cache_size=64" {
+		t.Fatalf("sqliteDSNWithStmtCache plain = %q", got)
+	}
+	if got := sqliteDSNWithStmtCache("file:test.db?cache=shared", 64); got != "file:test.db?cache=shared&_stmt_cache_size=64" {
+		t.Fatalf("sqliteDSNWithStmtCache query = %q", got)
+	}
+	if got := sqliteDSNWithStmtCache("file:test.db?_stmt_cache_size=12", 64); got != "file:test.db?_stmt_cache_size=12" {
+		t.Fatalf("sqliteDSNWithStmtCache existing = %q", got)
+	}
+
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "stmtcache.sqlite3")
+	cfg, err := config.Load(func(k string) (string, bool) {
+		switch k {
+		case "DATA_DIR":
+			return tmp, true
+		case "DATABASE_FILE":
+			return dbPath, true
+		default:
+			return "", false
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	d, err := Open(config.NewStore(cfg), observability.NewMetricsStore(16), slog.Default())
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if err := d.EnsureSchema(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 8; i++ {
+		if err := d.WriteTx(ctx, func(conn *sql.Conn) error {
+			_, err := conn.ExecContext(ctx, "INSERT OR REPLACE INTO settings_kv (key, value) VALUES (?, ?)", "stmt_key", fmt.Sprintf("v-%d", i))
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var val string
+		if err := d.Read(ctx, func(conn *sql.Conn) error {
+			return conn.QueryRowContext(ctx, "SELECT value FROM settings_kv WHERE key = ?", "stmt_key").Scan(&val)
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if val != fmt.Sprintf("v-%d", i) {
+			t.Fatalf("val=%q want v-%d", val, i)
+		}
+	}
+	if err := d.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
 	}
 }
