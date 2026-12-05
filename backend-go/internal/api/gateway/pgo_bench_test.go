@@ -20,7 +20,9 @@ import (
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/app"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/config"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/imaging"
+	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/media"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/observability"
+	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/integrations/upstream"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/db"
 	ijstore "github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/imagejobs"
 )
@@ -144,8 +146,32 @@ func BenchmarkPGOWorkload(b *testing.B) {
 	primaryPNG := makeBenchPNG(96, 96, color.NRGBA{R: 120, G: 140, B: 180, A: 255})
 	resultPNG := makeBenchPNG(96, 96, color.NRGBA{R: 200, G: 90, B: 60, A: 255})
 	maskPNG := makeBenchPNG(96, 96, color.NRGBA{R: 0, G: 0, B: 0, A: 128})
+	chromaPNG := makeBenchPNG(96, 96, color.NRGBA{R: 0, G: 255, B: 0, A: 255})
 	pbOpts := imaging.PasteBackOptions{OutputFormat: "png"}
 	searchBody := []byte(`{"page":1,"page_size":20,"prompt":"portrait"}`)
+	sseSample := []byte("event: response.image_generation_call.partial_image\ndata: {\"type\":\"response.image_generation_call.partial_image\",\"partial_image_index\":0,\"b64_json\":\"QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo=\"}\n\n" +
+		"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":10,\"output_tokens\":20}}}\n\n")
+
+	if err := os.WriteFile(filepath.Join(imagesDir, "img-0000.png"), primaryPNG, 0o600); err != nil {
+		b.Fatal(err)
+	}
+	thumbName, ok := media.ThumbnailFilenameForImage("img-0000.png")
+	if !ok {
+		b.Fatal("ThumbnailFilenameForImage failed")
+	}
+	thumbBytes, _, _, _, herr := imaging.RenderThumbnailWebPFromFile(filepath.Join(imagesDir, "img-0000.png"), 64, 10<<20, 10_000_000)
+	if herr != nil {
+		b.Fatalf("RenderThumbnailWebPFromFile: %v", herr)
+	}
+	if err := os.WriteFile(filepath.Join(thumbsDir, thumbName), thumbBytes, 0o600); err != nil {
+		b.Fatal(err)
+	}
+	if err := database.WriteTx(ctx, func(conn *sql.Conn) error {
+		_, err := conn.ExecContext(ctx, `UPDATE gallery_entries SET thumbnail_filename = ? WHERE id = 'img-0000'`, thumbName)
+		return err
+	}); err != nil {
+		b.Fatal(err)
+	}
 
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
@@ -186,9 +212,25 @@ func BenchmarkPGOWorkload(b *testing.B) {
 			b.Fatalf("index status=%d", recIdx.Code)
 		}
 
-		// 4. Pure-Go imaging paste-back path
+		// 4. Pure-Go imaging paste-back & thumbnail delivery + SSE parsing + periodic chroma removal
 		if _, _, _, perr := imaging.PasteBackBytes(resultPNG, primaryPNG, maskPNG, pbOpts, 10<<20, 10_000_000); perr != nil {
 			b.Fatalf("PasteBackBytes: %v", perr)
+		}
+		reqThumb := httptest.NewRequest(http.MethodGet, "/api/thumb/img-0000.png", nil)
+		recThumb := httptest.NewRecorder()
+		handler.ServeHTTP(recThumb, reqThumb)
+		if recThumb.Code != http.StatusOK {
+			b.Fatalf("thumb status=%d", recThumb.Code)
+		}
+		if err := upstream.IterBoundedSSEJSONEvents(bytes.NewReader(sseSample), 64*1024, 16*1024, "pgo", func(map[string]any) error {
+			return nil
+		}); err != nil {
+			b.Fatalf("IterBoundedSSEJSONEvents: %v", err)
+		}
+		if i%4 == 0 {
+			if _, _, cerr := imaging.RemoveChromaBackground(chromaPNG, "chroma_green", 10_000_000); cerr != nil {
+				b.Fatalf("RemoveChromaBackground: %v", cerr)
+			}
 		}
 
 		// 5. Periodic group-commit progress batching
