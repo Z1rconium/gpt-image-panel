@@ -78,21 +78,6 @@ func NewService(cfgStore *config.Store, pool *httpx.ClientPool, logger *slog.Log
 	}
 }
 
-// Close waits for in-flight background webhook deliveries to finish (or until ctx expires).
-func (s *Service) Close(ctx context.Context) error {
-	done := make(chan struct{})
-	go func() {
-		s.wg.Wait()
-		close(done)
-	}()
-	select {
-	case <-done:
-		return nil
-	case <-ctx.Done():
-		return ctx.Err()
-	}
-}
-
 // ValidateJobWebhookURL validates webhookURL (SSRF + >=32-byte WEBHOOK_SIGNING_SECRET).
 func ValidateJobWebhookURL(cfg *config.Config, rawURL string) (string, error) {
 	trimmed := strings.TrimSpace(rawURL)

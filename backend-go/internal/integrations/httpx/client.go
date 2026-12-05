@@ -58,13 +58,6 @@ func WithLookupIPAddr(fn func(context.Context, string) ([]net.IPAddr, error)) Po
 	}
 }
 
-// WithHostRewrite injects a URL rewrite hook applied before outgoing URL validation.
-func WithHostRewrite(fn func(string) string) PoolOption {
-	return func(p *ClientPool) {
-		p.hostRewrite = fn
-	}
-}
-
 // WithTestOrigins configures explicit local httptest origins for example.com hosts and enables loopback dialing.
 func WithTestOrigins(upstreamOrigin, webhookOrigin string) PoolOption {
 	return func(p *ClientPool) {
@@ -466,14 +459,6 @@ func NewMemoryBudget(limitBytes int64) *MemoryBudget {
 		limitBytes: limitBytes,
 		sem:        semaphore.NewWeighted(limitBytes),
 	}
-}
-
-// LimitBytes returns the configured byte budget.
-func (b *MemoryBudget) LimitBytes() int64 {
-	if b == nil {
-		return 0
-	}
-	return b.limitBytes
 }
 
 // Reserve waits until bytes fit in the memory budget and returns a release closure.

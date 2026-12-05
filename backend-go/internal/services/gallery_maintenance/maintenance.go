@@ -59,16 +59,6 @@ type Service struct {
 // Option customizes maintenance Service construction.
 type Option func(*Service)
 
-// WithSVGSubprocessRunner injects an SVG rasterizer subprocess hook (for tests).
-func WithSVGSubprocessRunner(fn imaging.SVGSubprocessFunc) Option {
-	return func(s *Service) { s.svgRunner = fn }
-}
-
-// WithNowFunc overrides time lookup (for tests).
-func WithNowFunc(fn func() time.Time) Option {
-	return func(s *Service) { s.nowFn = fn }
-}
-
 // WithTopology attaches instance topology used to fast-path single-instance CPU slot gating.
 func WithTopology(topology *ssefeed.InstanceTopology) Option {
 	return func(s *Service) { s.topology = topology }

@@ -88,22 +88,6 @@ export function binarizeMaskAlphaData(data: Uint8ClampedArray): number {
   return transparent / total;
 }
 
-/** Number of fully marked pixels (alpha >= 128) in the buffer. */
-export function countMarked(data: Uint8ClampedArray): number {
-  let marked = 0;
-  for (let index = 3; index < data.length; index += 4) {
-    if (data[index] >= MARK_ALPHA_THRESHOLD) marked += 1;
-  }
-  return marked;
-}
-
-/** Ratio of fully marked pixels on the marks canvas (alpha >= 128). */
-export function countMarkedPixels(data: Uint8ClampedArray): number {
-  const total = data.length / 4;
-  if (!total) return 0;
-  return countMarked(data) / total;
-}
-
 /**
  * Pixel size straight from the IHDR chunk (bytes 16-19 width, 20-23 height,
  * big-endian), so a caller that only needs dimensions never has to decode the

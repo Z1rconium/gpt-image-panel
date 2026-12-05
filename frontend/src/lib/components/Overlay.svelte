@@ -21,7 +21,6 @@
   export let panelId: string | undefined = undefined;
   export let maxWidthClass = 'max-w-lg';
   export let panelClass = '';
-  export let backdropClass = 'bg-stone-950/60 dark:bg-zinc-950/75';
   export let backdropBlur = false;
   export let mobileDvh = false;
   export let swipeToClose = variant === 'drawer';
@@ -34,7 +33,7 @@
   <div
     class={variant === 'drawer'
       ? 'mobile-drawer-root fixed inset-0'
-      : `fixed inset-0 flex items-center justify-center p-4 ${backdropClass} ${backdropBlur ? 'backdrop-blur' : ''} ${mobileDvh ? 'mobile-dialog-root' : ''}`}
+      : `fixed inset-0 flex items-center justify-center p-4 bg-stone-950/60 dark:bg-zinc-950/75 ${backdropBlur ? 'backdrop-blur' : ''} ${mobileDvh ? 'mobile-dialog-root' : ''}`}
     style:z-index={z}
     in:overlayIn
     out:overlayOut

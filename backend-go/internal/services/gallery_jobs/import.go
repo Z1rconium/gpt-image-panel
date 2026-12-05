@@ -4,7 +4,6 @@ import (
 	"context"
 	"log/slog"
 	"math"
-	"strconv"
 
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/utils"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/services/gallery_archive"
@@ -195,10 +194,4 @@ func (s *Service) RunImportJob(ctx context.Context, job *coordination.GalleryJob
 		"missing_count":   skippedCount,
 	}), leaseOwner, "finish_gallery_import_job")
 	return nil
-}
-
-var _ = int64Str
-
-func int64Str(n int64) string {
-	return strconv.FormatInt(n, 10)
 }

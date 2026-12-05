@@ -14,7 +14,6 @@ import (
 	"sort"
 	"strings"
 
-	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/apipaths"
 	domainerr "github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/errors"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/media"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/schemas/generation"
@@ -29,31 +28,6 @@ const (
 )
 
 var errorJobStatuses = []string{"partial_failure", "error", "upstream_error"}
-
-// ResolveEffectiveModel resolves the effective model name without mutating caller requests.
-func (s *Service) ResolveEffectiveModel(ctx context.Context, explicitModel, apiPresetID *string, apiPath string) (string, error) {
-	st, err := s.settings.LoadSettings(ctx)
-	if err != nil {
-		return "", err
-	}
-	preset, err := ResolveEffectivePreset(apiPresetID, st, nil)
-	if err != nil {
-		// Match Python resolve_effective_model fallback behavior.
-		preset = settings.PresetRecord{APIPath: apiPath}
-	}
-	explicit := ""
-	if explicitModel != nil {
-		explicit = strings.TrimSpace(*explicitModel)
-	}
-	if explicit != "" {
-		return explicit, nil
-	}
-	resolvedPath := strings.TrimSpace(preset.APIPath)
-	if resolvedPath == "" {
-		resolvedPath = apiPath
-	}
-	return apipaths.NormalizeDefaultModel(preset.DefaultModel, resolvedPath, s.cfgStore.Load()), nil
-}
 
 // RequestImageUnits returns the number of SQLite image units for req (1 per requested image).
 func RequestImageUnits(req *generation.GenerateRequest) int {

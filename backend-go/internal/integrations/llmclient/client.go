@@ -32,14 +32,6 @@ func NewClient(cfgStore *config.Store, pool *httpx.ClientPool) *Client {
 	return &Client{cfgStore: cfgStore, pool: pool}
 }
 
-// Pool returns the underlying httpx.ClientPool.
-func (c *Client) Pool() *httpx.ClientPool {
-	if c == nil {
-		return nil
-	}
-	return c.pool
-}
-
 // JSONRequestParams configures one non-streaming JSON POST request.
 type JSONRequestParams struct {
 	TargetURL        string

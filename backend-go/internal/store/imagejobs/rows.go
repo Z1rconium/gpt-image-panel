@@ -325,13 +325,6 @@ type UnitAggregate struct {
 	Units          []*UnitRecord
 }
 
-// QueueRuntimeMetrics holds unit running/queued counts and pending edit-source bytes.
-type QueueRuntimeMetrics struct {
-	Running                int64
-	Queued                 int64
-	PendingEditSourceBytes int64
-}
-
 func sanitizeJobText(p *string) *string {
 	if p == nil {
 		return nil

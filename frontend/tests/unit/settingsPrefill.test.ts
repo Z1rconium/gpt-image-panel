@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { readSettingsPrefill, stripSettingsPrefill } from '$lib/utils/settingsPrefill';
+import { readSettingsPrefill } from '$lib/utils/settingsPrefill';
 
 const at = (search: string) => new URL(`https://panel.example/${search}`);
 
@@ -46,14 +46,3 @@ describe('readSettingsPrefill', () => {
   });
 });
 
-describe('stripSettingsPrefill', () => {
-  it('removes prefill and key parameters but keeps the rest', () => {
-    expect(
-      stripSettingsPrefill(at('?apiUrl=https://x.example&apiModel=m&apiKey=sk&model=gallery&mode=agent#top'))
-    ).toBe('/?model=gallery&mode=agent#top');
-  });
-
-  it('returns null when nothing needs stripping', () => {
-    expect(stripSettingsPrefill(at('?mode=agent'))).toBeNull();
-  });
-});

@@ -8,11 +8,6 @@ import (
 	"strings"
 )
 
-// TestHooksEnabled reports whether the testhooks build tag is active.
-func TestHooksEnabled() bool {
-	return true
-}
-
 // RewriteTestURL rewrites https://api.example.com, https://cdn.example.com, and
 // https://hooks.example.com to local FakeUpstream/webhook origins during contract tests
 // when GO_TEST_REWRITE_EXAMPLE_HOSTS is set.

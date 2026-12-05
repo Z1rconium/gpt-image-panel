@@ -150,11 +150,6 @@ type SettingsPayload struct {
 	NodeImage           settingsschema.NodeImageSettings `json:"nodeimage"`
 }
 
-// GetSettingValue reads one raw value from settings_kv.
-func (s *Store) GetSettingValue(ctx context.Context, key string) (string, bool, error) {
-	return s.readSettingValue(ctx, key)
-}
-
 // SetSettingValue writes or updates one raw key/value pair in settings_kv.
 func (s *Store) SetSettingValue(ctx context.Context, key, value string) error {
 	err := s.db.WriteTx(ctx, func(conn *sql.Conn) error {

@@ -175,13 +175,6 @@ func (d *DB) FTSAvailable() bool {
 	return d.ftsAvailable.Load()
 }
 
-// SetFTSAvailable overrides FTS availability (primarily for unit tests).
-func (d *DB) SetFTSAvailable(available bool) {
-	if d != nil {
-		d.ftsAvailable.Store(available)
-	}
-}
-
 // DatabaseFile returns the configured SQLite file path.
 func (d *DB) DatabaseFile() string {
 	if d == nil || d.cfgStore == nil {

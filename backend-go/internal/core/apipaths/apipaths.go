@@ -115,50 +115,6 @@ func BuildOptimizerEndpointURL(apiURL string) string {
 	return BuildUpstreamURL(baseURL, ChatCompletionsAPIPath)
 }
 
-// NormalizeSupportsMask converts optional bool/string values with default true.
-func NormalizeSupportsMask(value any) bool {
-	if value == nil {
-		return true
-	}
-	switch v := value.(type) {
-	case bool:
-		return v
-	case string:
-		s := strings.ToLower(strings.TrimSpace(v))
-		return s != "0" && s != "false" && s != "no" && s != "off"
-	case int:
-		return v != 0
-	case int64:
-		return v != 0
-	case float64:
-		return v != 0
-	default:
-		return true
-	}
-}
-
-// NormalizePromptGuard converts optional bool/string values with default false.
-func NormalizePromptGuard(value any) bool {
-	if value == nil {
-		return false
-	}
-	switch v := value.(type) {
-	case bool:
-		return v
-	case string:
-		s := strings.ToLower(strings.TrimSpace(v))
-		return s == "1" || s == "true" || s == "yes" || s == "on"
-	case int:
-		return v != 0
-	case int64:
-		return v != 0
-	case float64:
-		return v != 0
-	default:
-		return false
-	}
-}
-
 // NormalizeProviderKind normalizes provider_kind to "openai" or "async_json".
 func NormalizeProviderKind(value any) string {
 	if s, ok := value.(string); ok {

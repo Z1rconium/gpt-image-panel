@@ -69,11 +69,6 @@ type Service struct {
 // Option customizes Agent Service construction.
 type Option func(*Service)
 
-// WithAgentClient overrides the LLM streaming client (for tests).
-func WithAgentClient(c *agentclient.Client) Option {
-	return func(s *Service) { s.client = c }
-}
-
 // WithHTTPPool injects a shared outbound HTTP client pool.
 func WithHTTPPool(pool *httpx.ClientPool) Option {
 	return func(s *Service) { s.pool = pool }
@@ -87,11 +82,6 @@ func WithLogger(l *slog.Logger) Option {
 // WithWorkerID overrides the lease-owner worker prefix.
 func WithWorkerID(id string) Option {
 	return func(s *Service) { s.workerID = id }
-}
-
-// WithNowFunc overrides the wall clock source.
-func WithNowFunc(fn func() time.Time) Option {
-	return func(s *Service) { s.nowFn = fn }
 }
 
 // WithSSELimiter overrides the SSE slot limiter (for sharing across services).

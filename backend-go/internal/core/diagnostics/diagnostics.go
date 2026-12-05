@@ -83,14 +83,6 @@ func (d *UnitDiagnostics) redact(v any) string {
 	return redaction.RedactSensitiveText(s, d.secretValues...)
 }
 
-// Code returns the diagnostic code if set.
-func (d *UnitDiagnostics) Code() string {
-	if d == nil {
-		return ""
-	}
-	return d.code
-}
-
 // HasRecords reports whether any diagnostic code, stages, or recovery info was recorded.
 func (d *UnitDiagnostics) HasRecords() bool {
 	if d == nil {

@@ -140,8 +140,8 @@ func (s *Service) RunSyncJob(ctx context.Context, job *coordination.GalleryJob, 
 			FullReconcile: fullReconcile,
 			DryRun:        dryRun,
 			Concurrency:   concurrency,
-			ImagesDir:     cfg.ImagesDir,
 			ClientFactory: s.r2ClientFactory,
+			ImagesDir:     cfg.ImagesDir,
 			StateRecorder: func(rCtx context.Context, rows []r2.SyncStateRow) error {
 				recs := make([]gallerystore.R2SyncStateRecord, len(rows))
 				for i, r := range rows {

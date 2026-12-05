@@ -42,19 +42,9 @@ func WithClientPool(pool *httpx.ClientPool) Option {
 	return func(s *Service) { s.pool = pool }
 }
 
-// WithNowFunc overrides wall clock lookup (for deterministic tests).
-func WithNowFunc(fn func() time.Time) Option {
-	return func(s *Service) { s.nowFn = fn }
-}
-
 // WithLookupIPs injects a custom DNS resolver (for tests).
 func WithLookupIPs(fn func(context.Context, string) ([]string, error)) Option {
 	return func(s *Service) { s.lookupIPs = fn }
-}
-
-// WithS3ClientFactory injects an S3 client factory (for R2 health tests).
-func WithS3ClientFactory(fn func(r2.EffectiveSettings, int) r2.S3Client) Option {
-	return func(s *Service) { s.s3ClientFactory = fn }
 }
 
 // WithConfigReloader attaches the shared OverallConfigReloader invoked after PUT /api/settings/overall-config.

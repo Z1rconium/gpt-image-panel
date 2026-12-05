@@ -58,10 +58,8 @@ type StaticHandler struct {
 	embeddedFS    fs.FS
 	getenv        func(string) string
 	nowFn         func() time.Time
-	readyFn       func() bool
 	releaseURLFmt string
 	rawVersionFmt string
-	httpClientFn  func(cfg *config.Config) *http.Client
 
 	cacheMu      sync.Mutex
 	latestCache  map[string]versionCacheEntry
@@ -94,13 +92,6 @@ func WithEmbeddedFS(fsys fs.FS) StaticOption {
 	}
 }
 
-// WithReadyCheck configures a readiness predicate for /health.
-func WithReadyCheck(fn func() bool) StaticOption {
-	return func(s *StaticHandler) {
-		s.readyFn = fn
-	}
-}
-
 // WithStaticNowFunc injects a clock function for testing.
 func WithStaticNowFunc(fn func() time.Time) StaticOption {
 	return func(s *StaticHandler) {
@@ -120,13 +111,6 @@ func WithVersionFetchURLs(releaseFmt, rawFmt string) StaticOption {
 	}
 }
 
-// WithStaticHTTPClient injects an HTTP client factory for testing.
-func WithStaticHTTPClient(fn func(*config.Config) *http.Client) StaticOption {
-	return func(s *StaticHandler) {
-		s.httpClientFn = fn
-	}
-}
-
 // NewStaticHandler constructs a StaticHandler.
 func NewStaticHandler(cfgStore *config.Store, opts ...StaticOption) *StaticHandler {
 	s := &StaticHandler{
@@ -139,7 +123,6 @@ func NewStaticHandler(cfgStore *config.Store, opts ...StaticOption) *StaticHandl
 		indexCache:    make(map[string]indexCacheEntry),
 		buildDirMap:   make(map[string]string),
 	}
-	s.httpClientFn = s.defaultHTTPClient
 	for _, opt := range opts {
 		opt(s)
 	}
@@ -185,19 +168,7 @@ func (s *StaticHandler) defaultHTTPClient(cfg *config.Config) *http.Client {
 }
 
 // Health handles GET /health.
-func (s *StaticHandler) Health(w http.ResponseWriter, r *http.Request) {
-	if s.readyFn != nil && !s.readyFn() {
-		middleware.WriteError(
-			w,
-			middleware.CorrelationIDFromContext(r.Context()),
-			http.StatusServiceUnavailable,
-			"service_unavailable",
-			"Service unavailable",
-			nil,
-			false,
-		)
-		return
-	}
+func (s *StaticHandler) Health(w http.ResponseWriter, _ *http.Request) {
 	middleware.WriteJSON(w, http.StatusOK, HealthResponse{
 		Status: "ok",
 		Time:   utils.UTCNow(s.nowFn()),
@@ -334,7 +305,7 @@ func (s *StaticHandler) LatestVersion(w http.ResponseWriter, r *http.Request) {
 		if entry, ok := s.cachedLatest(repo, cacheTTL); ok {
 			return entry, nil
 		}
-		client := s.httpClientFn(cfg)
+		client := s.defaultHTTPClient(cfg)
 		latest := s.fetchLatestReleaseVersion(fetchCtx, cfg, client, repo)
 		if latest == "" {
 			latest = s.fetchBranchVersionText(fetchCtx, cfg, client, repo)

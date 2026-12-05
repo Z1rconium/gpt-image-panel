@@ -60,33 +60,6 @@ func (s *Store) AppendTurnEvents(ctx context.Context, turnID string, events []Pe
 	return lastSeq, err
 }
 
-// AppendTurnEvent appends one event computing MAX(seq)+1 in the transaction.
-func (s *Store) AppendTurnEvent(ctx context.Context, turnID, eventType string, data map[string]any) (int64, error) {
-	if data == nil {
-		data = map[string]any{}
-	}
-	b, err := utils.MarshalNoEscapeHTML(data)
-	if err != nil {
-		return 0, err
-	}
-	nowStr := utils.UTCNow(s.now())
-	var seq int64
-	err = s.db.WriteTx(ctx, func(conn *sql.Conn) error {
-		var maxSeq int64
-		if err := conn.QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM agent_turn_events WHERE turn_id = ?`, turnID).Scan(&maxSeq); err != nil {
-			return err
-		}
-		seq = maxSeq + 1
-		_, err := conn.ExecContext(
-			ctx,
-			`INSERT INTO agent_turn_events (turn_id, seq, type, data_json, created_at) VALUES (?, ?, ?, ?, ?)`,
-			turnID, seq, eventType, string(b), nowStr,
-		)
-		return err
-	}, db.WithMetricName("agent_append_turn_event"))
-	return seq, err
-}
-
 // ListTurnEvents returns events with seq > afterSeq ordered ascending up to limit.
 func (s *Store) ListTurnEvents(ctx context.Context, turnID string, afterSeq int64, limit int) ([]TurnEventRecord, error) {
 	if limit <= 0 {

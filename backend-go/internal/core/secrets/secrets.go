@@ -479,33 +479,3 @@ func (r *Registry) ResolveSecretReference(
 
 	return raw, nil
 }
-
-// ActiveSecretValues returns all resolved registry secrets combined with config direct secrets.
-func (r *Registry) ActiveSecretValues(cfg *config.Config) []string {
-	uniq := make(map[string]struct{})
-	if r != nil {
-		for _, e := range r.entries {
-			if v := e.Resolve(r.getenv); v != "" {
-				uniq[v] = struct{}{}
-			}
-		}
-	}
-	if cfg != nil {
-		for _, v := range cfg.ActiveSecretValues() {
-			if v != "" {
-				uniq[v] = struct{}{}
-			}
-		}
-	}
-	out := make([]string, 0, len(uniq))
-	for v := range uniq {
-		out = append(out, v)
-	}
-	sort.SliceStable(out, func(i, j int) bool {
-		if len(out[i]) != len(out[j]) {
-			return len(out[i]) > len(out[j])
-		}
-		return out[i] < out[j]
-	})
-	return out
-}

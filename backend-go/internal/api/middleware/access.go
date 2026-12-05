@@ -128,13 +128,6 @@ type accessControlConfig struct {
 	onMetrics func(durationMs float64)
 }
 
-// WithNowFunc injects a clock function for testing.
-func WithNowFunc(fn func() time.Time) AccessControlOption {
-	return func(c *accessControlConfig) {
-		c.nowFn = fn
-	}
-}
-
 // WithRequestMetricHook attaches a latency callback for http.request timing.
 func WithRequestMetricHook(fn func(durationMs float64)) AccessControlOption {
 	return func(c *accessControlConfig) {
@@ -171,7 +164,6 @@ func AccessControl(cfgStore *config.Store, logger *slog.Logger, opts ...AccessCo
 				cfg.TrustProxyHeaders,
 				networks,
 			)
-			trustedProxy := security.IsTrustedProxy(peerIP, cfg.TrustProxyHeaders, networks)
 			hsts := RequestIsHTTPS(r, d)
 
 			if ok, detail := RequestHostAllowed(r, d); !ok {
@@ -225,7 +217,7 @@ func AccessControl(cfgStore *config.Store, logger *slog.Logger, opts ...AccessCo
 				}
 			}
 
-			r = r.WithContext(WithRequestMeta(r.Context(), corrID, clientIP, trustedProxy))
+			r = r.WithContext(WithRequestMeta(r.Context(), corrID, clientIP))
 
 			hooked := &headerHookResponseWriter{
 				w:             w,

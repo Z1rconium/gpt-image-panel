@@ -36,7 +36,7 @@
   let dragDepth = 0;
   let isDraggingFiles = false;
 
-  export function openPicker() {
+  function openPicker() {
     input?.click();
   }
 

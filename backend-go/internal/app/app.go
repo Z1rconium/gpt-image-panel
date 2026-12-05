@@ -14,8 +14,6 @@ import (
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/config"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/observability"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/integrations/httpx"
-	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/integrations/nodeimage"
-	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/integrations/turnstile"
 	accesssvc "github.com/Z1rconium/gpt-image-panel/backend-go/internal/services/access"
 	agentsvc "github.com/Z1rconium/gpt-image-panel/backend-go/internal/services/agent"
 	assistantsvc "github.com/Z1rconium/gpt-image-panel/backend-go/internal/services/assistant"
@@ -40,11 +38,8 @@ import (
 type Option func(*options)
 
 type options struct {
-	db              *db.DB
-	httpPool        *httpx.ClientPool
-	metrics         *observability.MetricsStore
-	turnstileClient *turnstile.Client
-	nodeImageClient *nodeimage.Client
+	db      *db.DB
+	metrics *observability.MetricsStore
 }
 
 // WithDB attaches a pre-opened SQLite DB (Container will not close it on Shutdown).
@@ -52,24 +47,9 @@ func WithDB(database *db.DB) Option {
 	return func(o *options) { o.db = database }
 }
 
-// WithHTTPPool attaches a custom outbound HTTP client pool (used in tests).
-func WithHTTPPool(pool *httpx.ClientPool) Option {
-	return func(o *options) { o.httpPool = pool }
-}
-
 // WithMetrics attaches a custom MetricsStore.
 func WithMetrics(m *observability.MetricsStore) Option {
 	return func(o *options) { o.metrics = m }
-}
-
-// WithTurnstileClient injects a custom Turnstile verification client (used in tests).
-func WithTurnstileClient(c *turnstile.Client) Option {
-	return func(o *options) { o.turnstileClient = c }
-}
-
-// WithNodeImageClient injects a custom NodeImage client (used in tests).
-func WithNodeImageClient(c *nodeimage.Client) Option {
-	return func(o *options) { o.nodeImageClient = c }
 }
 
 // Container owns the runtime graph of stores, shared transports, domain services, and background workers.
@@ -77,15 +57,13 @@ type Container struct {
 	CfgStore *config.Store
 	Logger   *slog.Logger
 
-	DB              *db.DB
-	Metrics         *observability.MetricsStore
-	Reloader        *db.OverallConfigReloader
-	HTTPPool        *httpx.ClientPool
-	WorkerID        string
-	Topology        *ssefeed.InstanceTopology
-	SSELimiter      *ssefeed.Limiter
-	TurnstileClient *turnstile.Client
-	NodeImageClient *nodeimage.Client
+	DB         *db.DB
+	Metrics    *observability.MetricsStore
+	Reloader   *db.OverallConfigReloader
+	HTTPPool   *httpx.ClientPool
+	WorkerID   string
+	Topology   *ssefeed.InstanceTopology
+	SSELimiter *ssefeed.Limiter
 
 	Coord          *coordination.Store
 	Gallery        *gallerystore.Store
@@ -164,10 +142,7 @@ func New(ctx context.Context, cfgStore *config.Store, logger *slog.Logger, opts 
 		}
 	}
 
-	pool := o.httpPool
-	if pool == nil {
-		pool = httpx.NewClientPool(cfg)
-	}
+	pool := httpx.NewClientPool(cfg)
 
 	coordStore := coordination.NewStore(database)
 	galStore := gallerystore.NewStore(database)
@@ -197,9 +172,6 @@ func New(ctx context.Context, cfgStore *config.Store, logger *slog.Logger, opts 
 				maintService.KickThumbnail()
 			}
 		}),
-	}
-	if o.nodeImageClient != nil {
-		jobOpts = append(jobOpts, galleryjobs.WithNodeImageClient(o.nodeImageClient))
 	}
 	jobsService := galleryjobs.NewService(cfgStore, coordStore, galStore, setStore, metrics, logger, jobOpts...)
 	maintService = gallerymaintenance.NewService(
@@ -266,37 +238,35 @@ func New(ctx context.Context, cfgStore *config.Store, logger *slog.Logger, opts 
 		agentsvc.WithTopology(topology),
 	)
 
-	accessService := accesssvc.NewService(cfgStore, coordStore, o.turnstileClient)
+	accessService := accesssvc.NewService(cfgStore, coordStore, nil)
 
 	return &Container{
-		CfgStore:        cfgStore,
-		Logger:          logger,
-		DB:              database,
-		Metrics:         metrics,
-		Reloader:        reloader,
-		HTTPPool:        pool,
-		WorkerID:        workerID,
-		Topology:        topology,
-		SSELimiter:      sseLimiter,
-		TurnstileClient: o.turnstileClient,
-		NodeImageClient: o.nodeImageClient,
-		Coord:           coordStore,
-		Gallery:         galStore,
-		Snippets:        snipStore,
-		Settings:        setStore,
-		Thumbnails:      thumbStore,
-		ImageJobsStore:  ijStore,
-		AgentStore:      agStore,
-		RuntimeMetrics:  rmService,
-		GalleryJobs:     jobsService,
-		GalleryMaint:    maintService,
-		ImageJobs:       imageJobsService,
-		VisionPreviews:  visionPreviews,
-		SettingsSvc:     settingsService,
-		AssistantSvc:    assistantService,
-		AgentSvc:        agentService,
-		AccessSvc:       accessService,
-		ownsDB:          ownsDB,
+		CfgStore:       cfgStore,
+		Logger:         logger,
+		DB:             database,
+		Metrics:        metrics,
+		Reloader:       reloader,
+		HTTPPool:       pool,
+		WorkerID:       workerID,
+		Topology:       topology,
+		SSELimiter:     sseLimiter,
+		Coord:          coordStore,
+		Gallery:        galStore,
+		Snippets:       snipStore,
+		Settings:       setStore,
+		Thumbnails:     thumbStore,
+		ImageJobsStore: ijStore,
+		AgentStore:     agStore,
+		RuntimeMetrics: rmService,
+		GalleryJobs:    jobsService,
+		GalleryMaint:   maintService,
+		ImageJobs:      imageJobsService,
+		VisionPreviews: visionPreviews,
+		SettingsSvc:    settingsService,
+		AssistantSvc:   assistantService,
+		AgentSvc:       agentService,
+		AccessSvc:      accessService,
+		ownsDB:         ownsDB,
 	}, nil
 }
 

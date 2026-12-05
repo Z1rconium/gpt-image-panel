@@ -409,14 +409,6 @@ func (s *Store) FailJob(ctx context.Context, filename, owner, errMsg string, max
 	return ok, err
 }
 
-// SetThumbnailFilenameForImage persists the generated thumbnail_filename on gallery_entries.
-func (s *Store) SetThumbnailFilenameForImage(ctx context.Context, filename, thumbFilename string) error {
-	return s.db.WriteTx(ctx, func(conn *sql.Conn) error {
-		_, err := conn.ExecContext(ctx, `UPDATE gallery_entries SET thumbnail_filename = ? WHERE filename = ?`, thumbFilename, filename)
-		return err
-	}, db.WithMetricName("set_thumbnail_filename_for_image"))
-}
-
 // DeleteThumbnailFile removes the cached thumbnail file on disk if present.
 func DeleteThumbnailFile(thumbsDir, imageFilename string) {
 	thumbName, ok := media.ThumbnailFilenameForImage(imageFilename)

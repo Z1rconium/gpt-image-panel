@@ -284,5 +284,3 @@ export function createTrackedJobsController() {
     }
   };
 }
-
-export type TrackedJobsController = ReturnType<typeof createTrackedJobsController>;

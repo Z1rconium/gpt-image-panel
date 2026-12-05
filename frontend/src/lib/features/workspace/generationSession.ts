@@ -272,5 +272,3 @@ export function createGenerationSession({
     dispose
   };
 }
-
-export type GenerationSession = ReturnType<typeof createGenerationSession>;

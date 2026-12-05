@@ -530,23 +530,6 @@ func (s *Store) ListPersistedMaskJobStems(ctx context.Context) (map[string]bool,
 	return stems, nil
 }
 
-// GetImageQueueRuntimeMetrics reads active running/queued unit counts and edit_source_reservations bytes.
-func (s *Store) GetImageQueueRuntimeMetrics(ctx context.Context) (QueueRuntimeMetrics, error) {
-	var m QueueRuntimeMetrics
-	err := s.db.Read(ctx, func(conn *sql.Conn) error {
-		if err := conn.QueryRowContext(ctx, `
-			SELECT
-				COALESCE(SUM(CASE WHEN status = 'running' THEN 1 ELSE 0 END), 0),
-				COALESCE(SUM(CASE WHEN status = 'queued' THEN 1 ELSE 0 END), 0)
-			FROM image_job_units
-			WHERE status IN ('queued', 'running')`).Scan(&m.Running, &m.Queued); err != nil {
-			return err
-		}
-		return conn.QueryRowContext(ctx, `SELECT COALESCE(SUM(byte_count), 0) FROM edit_source_reservations`).Scan(&m.PendingEditSourceBytes)
-	}, db.WithMetricName("get_image_queue_metrics"))
-	return m, err
-}
-
 // ReleaseEditSourceReservation deletes any reservation for jobID and returns its prior byte count.
 func (s *Store) ReleaseEditSourceReservation(ctx context.Context, jobID string) (int64, error) {
 	var released int64

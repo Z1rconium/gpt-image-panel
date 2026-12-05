@@ -98,28 +98,6 @@ func (s *Service) prepareExportCollectionSummary(payload map[string]any) *galler
 	return &galleryarchive.CollectionSummary{ID: id, Name: name}
 }
 
-// ResolveBatchDownloadEntries filters entries whose image files exist on disk vs missing_file skipped entries.
-func ResolveBatchDownloadEntries(imagesDir string, entries []galleryschema.GalleryEntry) ([]gallerystore.ExportRow, []galleryarchive.SkippedEntry) {
-	rows := make([]gallerystore.ExportRow, 0, len(entries))
-	skipped := make([]galleryarchive.SkippedEntry, 0)
-	for _, entry := range entries {
-		p, ok := media.SafeImagePath(imagesDir, entry.Filename)
-		if ok {
-			if info, err := os.Stat(p); err == nil && info.Mode().IsRegular() {
-				rows = append(rows, gallerystore.ExportRow{Entry: entry})
-				continue
-			}
-		}
-		idCopy := entry.ID
-		skipped = append(skipped, galleryarchive.SkippedEntry{
-			ID:       &idCopy,
-			Filename: entry.Filename,
-			Reason:   "image_file_missing",
-		})
-	}
-	return rows, skipped
-}
-
 // BuildSelectionSkippedAndRows resolves explicit IDs into ExportRows and initial SkippedEntry records for missing IDs.
 func BuildSelectionSkippedAndRows(requestedIDs []string, entries []galleryschema.GalleryEntry) ([]gallerystore.ExportRow, []galleryarchive.SkippedEntry) {
 	byID := make(map[string]galleryschema.GalleryEntry, len(entries))

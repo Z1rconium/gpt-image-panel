@@ -210,18 +210,6 @@ func loadEnvRates(cfg *config.Config) map[string]RateCard {
 	return out
 }
 
-// ConfiguredModelCount returns the count of models with builtin or env-overridden rates.
-func ConfiguredModelCount(cfg *config.Config) int {
-	seen := make(map[string]bool, len(builtinRatesPerMillion))
-	for k := range builtinRatesPerMillion {
-		seen[k] = true
-	}
-	for k := range loadEnvRates(cfg) {
-		seen[k] = true
-	}
-	return len(seen)
-}
-
 func resolveRates(model string, cfg *config.Config) (*RateCard, string) {
 	norm := strings.TrimSpace(model)
 	if norm == "" {

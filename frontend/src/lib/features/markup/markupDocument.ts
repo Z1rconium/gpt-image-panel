@@ -26,7 +26,6 @@ export const MARKUP_COLORS = [
   { id: 'black', value: '#111111' },
   { id: 'white', value: '#ffffff' }
 ] as const;
-export type MarkupColorId = (typeof MARKUP_COLORS)[number]['id'];
 export const DEFAULT_MARKUP_COLOR: string = MARKUP_COLORS[0].value;
 
 type CommandBase = { readonly id: number };

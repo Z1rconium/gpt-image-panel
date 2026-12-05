@@ -6,8 +6,6 @@ export type SettingsPrefill = {
   apiModel?: string;
 };
 
-const PREFILL_PARAMS = ['apiUrl', 'apiModel'];
-const KEY_PARAMS = ['apikey', 'api_key'];
 const MAX_API_URL_LENGTH = 2048;
 const MAX_MODEL_LENGTH = 128;
 
@@ -36,17 +34,4 @@ export function readSettingsPrefill(url: URL): SettingsPrefill | null {
   const apiModel = normalizeModel(url.searchParams.get('apiModel') ?? '');
   if (!apiUrl && !apiModel) return null;
   return { ...(apiUrl ? { apiUrl } : {}), ...(apiModel ? { apiModel } : {}) };
-}
-
-/** Returns the URL without prefill or key-like parameters, or null if nothing changed. */
-export function stripSettingsPrefill(url: URL): string | null {
-  const next = new URL(url.href);
-  let changed = false;
-  for (const name of [...next.searchParams.keys()]) {
-    if (PREFILL_PARAMS.includes(name) || KEY_PARAMS.includes(name.toLowerCase())) {
-      next.searchParams.delete(name);
-      changed = true;
-    }
-  }
-  return changed ? `${next.pathname}${next.search}${next.hash}` : null;
 }

@@ -49,29 +49,14 @@ type Service struct {
 // Option customizes Service construction.
 type Option func(*Service)
 
-// WithAssistantClient overrides the Assistant HTTP client (for tests).
-func WithAssistantClient(c *assistantclient.Client) Option {
-	return func(s *Service) { s.client = c }
-}
-
 // WithHTTPPool injects a shared outbound HTTP client pool.
 func WithHTTPPool(pool *httpx.ClientPool) Option {
 	return func(s *Service) { s.pool = pool }
 }
 
-// WithUpstreamService overrides the upstream image generation client used by prompt/optimize (for tests).
-func WithUpstreamService(u *upstream.Service) Option {
-	return func(s *Service) { s.upstreamSvc = u }
-}
-
 // WithLogger overrides the service logger.
 func WithLogger(l *slog.Logger) Option {
 	return func(s *Service) { s.logger = l }
-}
-
-// WithNowFunc overrides wall clock lookup (for deterministic tests).
-func WithNowFunc(fn func() time.Time) Option {
-	return func(s *Service) { s.nowFn = fn }
 }
 
 // NewService constructs an AI Assistant Service.

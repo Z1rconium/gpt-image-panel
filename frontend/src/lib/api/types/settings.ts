@@ -80,14 +80,6 @@ export type PromptOptimizerSettings = {
   api_key_secret_id?: string | null;
 };
 
-export type PromptOptimizerHealthResponse = {
-  status: 'ok' | 'warning' | 'error';
-  message: string;
-  model: string;
-  duration_ms: number;
-  status_code?: number | null;
-};
-
 export type AssistantHealthResponse = {
   status: 'ok' | 'warning' | 'error';
   message: string;

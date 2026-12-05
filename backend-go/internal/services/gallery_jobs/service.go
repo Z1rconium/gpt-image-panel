@@ -52,9 +52,9 @@ type Service struct {
 	nowFn    func() time.Time
 
 	onKickThumbnail func()
-	r2ClientFactory func(r2.EffectiveSettings, int) r2.S3Client
 	nodeImageClient *nodeimage.Client
 	aiAnalyzeRunner func(context.Context, *coordination.GalleryJob, string) error
+	r2ClientFactory func(r2.EffectiveSettings, int) r2.S3Client
 }
 
 // Option customizes Service construction.
@@ -63,26 +63,6 @@ type Option func(*Service)
 // WithKickThumbnail registers a callback invoked after imports commit new images.
 func WithKickThumbnail(fn func()) Option {
 	return func(s *Service) { s.onKickThumbnail = fn }
-}
-
-// WithR2ClientFactory overrides S3 client construction in R2 sync jobs (for tests).
-func WithR2ClientFactory(fn func(r2.EffectiveSettings, int) r2.S3Client) Option {
-	return func(s *Service) { s.r2ClientFactory = fn }
-}
-
-// WithNodeImageClient overrides the NodeImage client used by batch upload jobs.
-func WithNodeImageClient(c *nodeimage.Client) Option {
-	return func(s *Service) { s.nodeImageClient = c }
-}
-
-// WithNowFunc overrides time lookup (for deterministic tests).
-func WithNowFunc(fn func() time.Time) Option {
-	return func(s *Service) { s.nowFn = fn }
-}
-
-// WithAIAnalyzeRunner registers the batch AI analyze worker function for KindAIAnalyze jobs.
-func WithAIAnalyzeRunner(fn func(context.Context, *coordination.GalleryJob, string) error) Option {
-	return func(s *Service) { s.aiAnalyzeRunner = fn }
 }
 
 // WithSSELimiter overrides the SSE slot limiter (for sharing across services).
@@ -185,13 +165,6 @@ func (s *Service) Kick(kind string) {
 	select {
 	case ch <- struct{}{}:
 	default:
-	}
-}
-
-// KickAll wakes all five gallery job dispatcher loops.
-func (s *Service) KickAll() {
-	for _, kind := range []string{KindExport, KindSync, KindImport, KindNodeImageUpload, KindAIAnalyze} {
-		s.Kick(kind)
 	}
 }
 

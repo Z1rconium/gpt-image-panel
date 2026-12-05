@@ -17,7 +17,6 @@ const (
 
 var (
 	labelPatternStr = `round-\d+-(?:image|input)-\d+`
-	labelRe         = regexp.MustCompile(`^` + labelPatternStr + `$`)
 	refTagRe        = regexp.MustCompile(`<ref\s+id="(` + labelPatternStr + `)"\s*/>`)
 	anyRefTagRe     = regexp.MustCompile(`<(?:removed_)?ref\b[^>]*>`)
 	// RE2-compatible matchers: negative lookahead/lookbehind enforced in Go helpers below.
@@ -28,11 +27,6 @@ var (
 // OutputLabel formats the canonical label `round-N-image-M`.
 func OutputLabel(roundNo, imageIndex int) string {
 	return fmt.Sprintf("round-%d-image-%d", roundNo, imageIndex)
-}
-
-// IsValidLabel reports whether value matches `round-N-(image|input)-M`.
-func IsValidLabel(value string) bool {
-	return labelRe.MatchString(value)
 }
 
 // ToRefTag formats `<ref id="..."/>`.

@@ -100,11 +100,6 @@ func ValidateEndpointWithPool(ctx context.Context, pool *httpx.ClientPool, apiUR
 	return pool.PrepareUpstreamURL(ctx, endpoint, false)
 }
 
-// ValidateEndpoint normalizes and SSRF-validates the configured assistant endpoint.
-func ValidateEndpoint(ctx context.Context, apiURL, apiPath string) (string, error) {
-	return ValidateEndpointWithPool(ctx, nil, apiURL, apiPath)
-}
-
 func buildSystemInstruction(sysPrompt string, schema map[string]any) string {
 	base := strings.TrimSpace(sysPrompt)
 	if len(schema) == 0 {

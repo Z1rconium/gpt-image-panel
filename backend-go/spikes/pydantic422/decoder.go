@@ -24,10 +24,6 @@ type ValidationErrors struct {
 	Issues []ValidationIssue
 }
 
-func (e *ValidationErrors) Error() string {
-	return e.Detail()
-}
-
 func (e *ValidationErrors) Add(msg string, loc ...string) {
 	e.Issues = append(e.Issues, ValidationIssue{Loc: loc, Msg: msg})
 }

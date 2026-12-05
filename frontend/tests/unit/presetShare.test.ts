@@ -5,8 +5,7 @@ import {
   buildPresetShareUrl,
   decodePresetShare,
   encodePresetShare,
-  readPresetShare,
-  stripPresetShare
+  readPresetShare
 } from '$lib/utils/presetShare';
 
 const samplePackage = {
@@ -31,12 +30,10 @@ describe('preset share links', () => {
     expect(decodePresetShare(btoa('not json'))).toBeNull();
   });
 
-  it('reads and strips only the preset parameter', () => {
+  it('reads only the preset parameter', () => {
     const encoded = encodePresetShare(samplePackage) as string;
     const url = new URL(`https://panel.example/?${PRESET_SHARE_PARAM}=${encoded}&apiUrl=https%3A%2F%2Fapi.example.com&mode=studio`);
     expect(readPresetShare(url)).toEqual(samplePackage);
-    expect(stripPresetShare(url)).toBe(`/?apiUrl=https%3A%2F%2Fapi.example.com&mode=studio`);
-    expect(stripPresetShare(new URL('https://panel.example/?mode=studio'))).toBeNull();
   });
 
   it('builds a share URL or reports that the package does not fit', () => {

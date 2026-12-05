@@ -35,16 +35,6 @@ func (g *WriteGuard) Begin() func() {
 	}
 }
 
-// Generation returns the monotonic write generation.
-func (g *WriteGuard) Generation() uint64 {
-	return g.gen.Load()
-}
-
-// Pending reports whether a write is currently in flight.
-func (g *WriteGuard) Pending() bool {
-	return g.pending.Load()
-}
-
 func upsertSettingOnConn(ctx context.Context, conn *sql.Conn, key, value string) error {
 	_, err := conn.ExecContext(
 		ctx,

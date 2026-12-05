@@ -1057,15 +1057,6 @@ html.dark .gallery-loading-overlay {
     min-height: min(420px, 42dvh);
   }
 
-  .gallery-card-action {
-    display: inline-flex;
-    flex: 1 1 calc(50% - 4px);
-    align-items: center;
-    justify-content: center;
-    min-height: 44px;
-    text-align: center;
-  }
-
   .drawer-backdrop {
     background: rgba(0, 0, 0, 0.5);
     backdrop-filter: none;

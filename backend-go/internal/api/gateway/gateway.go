@@ -21,20 +21,12 @@ type GatewayOption func(*gatewayOptions)
 
 type gatewayOptions struct {
 	staticOpts []routers.StaticOption
-	mwOpts     []middleware.AccessControlOption
 }
 
 // WithStaticOptions forwards options to routers.NewStaticHandler.
 func WithStaticOptions(opts ...routers.StaticOption) GatewayOption {
 	return func(o *gatewayOptions) {
 		o.staticOpts = append(o.staticOpts, opts...)
-	}
-}
-
-// WithMiddlewareOptions forwards options to middleware constructors.
-func WithMiddlewareOptions(opts ...middleware.AccessControlOption) GatewayOption {
-	return func(o *gatewayOptions) {
-		o.mwOpts = append(o.mwOpts, opts...)
 	}
 }
 
@@ -119,9 +111,6 @@ func New(container *app.Container, opts ...GatewayOption) *Gateway {
 		var galOpts []routers.GalleryOption
 		if container.Settings != nil {
 			galOpts = append(galOpts, routers.WithGallerySettings(container.Settings))
-		}
-		if container.NodeImageClient != nil {
-			galOpts = append(galOpts, routers.WithGalleryNodeImageClient(container.NodeImageClient))
 		}
 		galleryHandler := routers.NewGalleryHandler(cfgStore, container.Gallery, container.Metrics, logger, galOpts...)
 		collectionsHandler := routers.NewCollectionsHandler(cfgStore, container.Gallery, container.GalleryJobs)
@@ -416,7 +405,7 @@ func New(container *app.Container, opts ...GatewayOption) *Gateway {
 		notFound(w, r)
 	})
 
-	mwOpts := append([]middleware.AccessControlOption(nil), goOpts.mwOpts...)
+	mwOpts := []middleware.AccessControlOption{}
 	if container.Metrics != nil {
 		m := container.Metrics
 		mwOpts = append(mwOpts, middleware.WithRequestMetricHook(func(durationMs float64) {

@@ -16,8 +16,6 @@ import {
 import {
   MaskImportError,
   binarizeMaskAlphaData,
-  countMarked,
-  countMarkedPixels,
   pngHasAlphaChannel,
   readPngSize
 } from '$lib/features/mask/maskImage';
@@ -55,21 +53,6 @@ describe('binarizeMaskAlphaData', () => {
 
   it('returns zero for empty data', () => {
     expect(binarizeMaskAlphaData(new Uint8ClampedArray(0))).toBe(0);
-  });
-});
-
-describe('countMarkedPixels', () => {
-  it('counts fully marked pixels at or above the 128 threshold', () => {
-    const data = new Uint8ClampedArray([0, 0, 0, 0, 0, 0, 0, 127, 0, 0, 0, 128, 0, 0, 0, 255]);
-    expect(countMarkedPixels(data)).toBe(0.5);
-  });
-});
-
-describe('countMarked', () => {
-  it('counts marked pixels absolutely', () => {
-    const data = new Uint8ClampedArray([0, 0, 0, 0, 0, 0, 0, 128, 0, 0, 0, 127, 0, 0, 0, 255]);
-    expect(countMarked(data)).toBe(2);
-    expect(countMarked(new Uint8ClampedArray(0))).toBe(0);
   });
 });
 

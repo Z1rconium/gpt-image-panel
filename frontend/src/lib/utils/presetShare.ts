@@ -61,14 +61,6 @@ export function readPresetShare(url: URL): Record<string, unknown> | null {
   return decodePresetShare(url.searchParams.get(PRESET_SHARE_PARAM));
 }
 
-/** Returns the URL without the share parameter, or null if nothing changed. */
-export function stripPresetShare(url: URL): string | null {
-  if (!url.searchParams.has(PRESET_SHARE_PARAM)) return null;
-  const next = new URL(url.href);
-  next.searchParams.delete(PRESET_SHARE_PARAM);
-  return `${next.pathname}${next.search}${next.hash}`;
-}
-
 export function buildPresetShareUrl(packageValue: unknown, href: string): string | null {
   const encoded = encodePresetShare(packageValue);
   if (!encoded) return null;
