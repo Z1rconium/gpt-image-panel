@@ -1,10 +1,10 @@
 package main
 
 import (
+	"bufio"
 	"fmt"
 	"io"
 	"net"
-	"net/http"
 	"net/url"
 	"os"
 	"regexp"
@@ -12,6 +12,13 @@ import (
 	"strings"
 	"time"
 )
+
+// probeTimeout bounds both the TCP connect and the status-line read. The shim
+// speaks HTTP/1.1 on a plain loopback socket instead of linking net/http: the
+// binary ships in the runtime image, where the HTTP client stack (TLS, x509,
+// h2) is the single largest chunk of its size and the only thing it ever did
+// was a `GET /health`.
+const probeTimeout = 5 * time.Second
 
 var (
 	urlopenRe = regexp.MustCompile(`urllib\.request\.urlopen\s*\(\s*['"]([^'"]+)['"]`)
@@ -55,33 +62,66 @@ func parseLegacyHealthcheckArgs(args []string, getenv func(string) string) (stri
 	if port == "" {
 		port = resolveDefaultPort(getenv)
 	}
-	return fmt.Sprintf("http://%s/health", net.JoinHostPort("127.0.0.1", port)), nil
+	return "http://" + net.JoinHostPort("127.0.0.1", port) + "/health", nil
 }
 
-func run(args []string, getenv func(string) string, stderr io.Writer, client *http.Client) int {
+// probeHealth performs the single GET the legacy healthcheck expressed and
+// returns the HTTP status code.
+func probeHealth(targetURL string) (int, error) {
+	parsed, err := url.Parse(targetURL)
+	if err != nil {
+		return 0, err
+	}
+	conn, err := net.DialTimeout("tcp", parsed.Host, probeTimeout)
+	if err != nil {
+		return 0, err
+	}
+	defer conn.Close()
+	if err := conn.SetDeadline(time.Now().Add(probeTimeout)); err != nil {
+		return 0, err
+	}
+	request := "GET " + parsed.RequestURI() + " HTTP/1.1\r\n" +
+		"Host: " + parsed.Host + "\r\n" +
+		"Connection: close\r\n" +
+		"User-Agent: gpt-image-panel-python-shim\r\n\r\n"
+	if _, err := io.WriteString(conn, request); err != nil {
+		return 0, err
+	}
+	statusLine, err := bufio.NewReader(conn).ReadString('\n')
+	if err != nil {
+		return 0, err
+	}
+	// A response looks like "HTTP/1.1 200 OK\r\n".
+	fields := strings.SplitN(strings.TrimSpace(statusLine), " ", 3)
+	if len(fields) < 2 || !strings.HasPrefix(fields[0], "HTTP/") {
+		return 0, fmt.Errorf("unexpected status line %q", strings.TrimSpace(statusLine))
+	}
+	code, err := strconv.Atoi(fields[1])
+	if err != nil {
+		return 0, fmt.Errorf("unexpected status code in %q", strings.TrimSpace(statusLine))
+	}
+	return code, nil
+}
+
+func run(args []string, getenv func(string) string, stderr io.Writer) int {
 	targetURL, err := parseLegacyHealthcheckArgs(args, getenv)
 	if err != nil {
 		fmt.Fprintf(stderr, "error: %v\n", err)
 		return 2
 	}
 	fmt.Fprintln(stderr, "DEPRECATION: python healthcheck shim is deprecated and will be removed in a future release; update HEALTHCHECK to `/usr/local/bin/gpt-image-panel healthcheck`")
-	if client == nil {
-		client = &http.Client{Timeout: 5 * time.Second}
-	}
-	resp, err := client.Get(targetURL)
+	code, err := probeHealth(targetURL)
 	if err != nil {
 		fmt.Fprintf(stderr, "healthcheck request failed: %v\n", err)
 		return 1
 	}
-	_, _ = io.Copy(io.Discard, resp.Body)
-	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusOK {
-		fmt.Fprintf(stderr, "healthcheck returned status %d\n", resp.StatusCode)
+	if code != 200 {
+		fmt.Fprintf(stderr, "healthcheck returned status %d\n", code)
 		return 1
 	}
 	return 0
 }
 
 func main() {
-	os.Exit(run(os.Args[1:], os.Getenv, os.Stderr, nil))
+	os.Exit(run(os.Args[1:], os.Getenv, os.Stderr))
 }

@@ -28,7 +28,7 @@ func TestPythonHealthcheckShimSuccessAndDeprecationWarning(t *testing.T) {
 	}
 	script := "import urllib.request; urllib.request.urlopen('http://localhost:" + u.Port() + "/health')"
 	var stderr bytes.Buffer
-	code := run([]string{"-c", script}, func(string) string { return "" }, &stderr, srv.Client())
+	code := run([]string{"-c", script}, func(string) string { return "" }, &stderr)
 	if code != 0 {
 		t.Fatalf("exit code = %d, want 0 (stderr=%s)", code, stderr.String())
 	}
@@ -48,7 +48,7 @@ func TestPythonHealthcheckShimNon200ReturnsOne(t *testing.T) {
 	u, _ := url.Parse(srv.URL)
 	script := `import urllib.request; urllib.request.urlopen("http://127.0.0.1:` + u.Port() + `/health")`
 	var stderr bytes.Buffer
-	code := run([]string{"-c", script}, func(string) string { return "" }, &stderr, srv.Client())
+	code := run([]string{"-c", script}, func(string) string { return "" }, &stderr)
 	if code != 1 {
 		t.Fatalf("exit code = %d, want 1", code)
 	}
@@ -66,7 +66,7 @@ func TestPythonHealthcheckShimRejectsArbitraryCommandsAndNonLoopback(t *testing.
 	}
 	for _, args := range cases {
 		var stderr bytes.Buffer
-		code := run(args, func(string) string { return "" }, &stderr, nil)
+		code := run(args, func(string) string { return "" }, &stderr)
 		if code != 2 {
 			t.Fatalf("args %v exit code = %d, want 2 (stderr=%s)", args, code, stderr.String())
 		}
