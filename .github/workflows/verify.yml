@@ -1,7 +1,8 @@
 # Required validation for a commit. Runs on pushes to main and on pull requests;
 # tag pushes do not start it. Container images are built and pushed from a
 # workstation with deploy/docker-release.sh, so verify this suite is green on the
-# commit you tag before running the release.
+# commit you tag before running the release. CI only builds the image as a
+# smoke test (the `image` job) and never pushes it.
 name: Verify
 
 on:
@@ -83,6 +84,84 @@ jobs:
         run: |
           python -m pip install -r .migration-baseline/requirements.lock
           python -m pytest backend/tests/test_migration_replay.py -q
+
+  # The release image runs on Alpine (musl) with Alpine's libvips and its
+  # opt-in codec subpackages, so the Debian job above cannot see musl-only
+  # breakage (cgo, sqlite FTS5, vips module loading) or a codec the image
+  # drops. This job compiles and tests against exactly what the Dockerfile
+  # installs, and lints/builds the same binary the image ships.
+  backend-go-alpine:
+    name: Go tests and release binary on the image's Alpine toolchain
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    container:
+      # Keep in sync with GO_BASE_IMAGE in the Dockerfile.
+      image: golang:1.24-alpine@sha256:8bee1901f1e530bfb4a7850aa7a479d17ae3a18beb6e09064ed54cfd245b7191
+    steps:
+      - uses: actions/checkout@v7
+      # vips-dev + the three -dev packages match the `#cgo pkg-config` line in
+      # internal/core/imaging; vips-heif, vips-magick, imagemagick and librsvg
+      # are the loader modules the runtime stage installs.
+      - name: Install the image's vips packages and headers
+        run: |
+          apk add --no-cache \
+            build-base pkgconf \
+            vips-dev libpng-dev libjpeg-turbo-dev libwebp-dev \
+            vips-heif vips-magick imagemagick librsvg font-dejavu
+      - name: Go vet (-tags sqlite_fts5, embed_frontend)
+        run: |
+          cd backend-go
+          go vet -tags sqlite_fts5 ./...
+          go vet -tags "sqlite_fts5 embed_frontend" ./...
+      - name: Go test suite (FTS5 and libvips on musl)
+        run: cd backend-go && go test -tags sqlite_fts5 ./internal/... ./cmd/...
+      - name: Build the binary the image ships (PGO, embedded frontend)
+        run: |
+          cd backend-go
+          CGO_ENABLED=1 go build -tags "sqlite_fts5 embed_frontend" -pgo=auto \
+            -trimpath -ldflags="-s -w" -o bin/gpt-image-panel ./cmd/gpt-image-panel
+      - name: Start it and poll the healthcheck
+        run: |
+          cd backend-go
+          export GRANIAN_HOST=127.0.0.1 GRANIAN_PORT=19090 ALLOW_UNAUTHENTICATED=true
+          export DATA_DIR="$(mktemp -d)" IMAGES_DIR="$(mktemp -d)"
+          ./bin/gpt-image-panel serve &
+          for attempt in $(seq 1 30); do
+            if ./bin/gpt-image-panel healthcheck; then exit 0; fi
+            sleep 1
+          done
+          echo "::error::server never answered its healthcheck"
+          exit 1
+
+  # Nothing else compiles the Dockerfile: published images are built on a
+  # workstation with deploy/docker-release.sh, so a stale base-image digest, a
+  # renamed apk package or a dropped loader would only surface at release time.
+  # Build amd64 (never pushed) and assert the container starts and answers.
+  image:
+    name: Dockerfile builds and the container reports healthy
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build linux/amd64 image
+        run: docker buildx build --load --platform linux/amd64 -t gpt-image-panel:verify .
+      - name: Container healthcheck and legacy python shim
+        run: |
+          cid="$(docker run -d -e ALLOW_UNAUTHENTICATED=true gpt-image-panel:verify)"
+          trap 'docker rm -f "$cid" >/dev/null 2>&1 || true' EXIT
+          for attempt in $(seq 1 30); do
+            if docker exec "$cid" /usr/local/bin/gpt-image-panel healthcheck; then
+              break
+            fi
+            if [ "$attempt" = 30 ]; then
+              docker logs "$cid" || true
+              echo "::error::container never answered its healthcheck"
+              exit 1
+            fi
+            sleep 1
+          done
+          docker exec "$cid" /usr/local/bin/python -c \
+            "import urllib.request; urllib.request.urlopen('http://localhost:9090/health')"
 
   frontend:
     name: Frontend check, unit tests, build
