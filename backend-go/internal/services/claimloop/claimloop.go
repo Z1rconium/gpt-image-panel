@@ -94,30 +94,32 @@ func Run[T any](ctx context.Context, cfg Config[T]) error {
 		claimed := 0
 
 		if cfg.BatchClaimFn != nil {
-			skipClaim := false
-			if cfg.PrecheckFn != nil {
-				// Fail-open precheck: any error treats work as possibly claimable.
-				hasWork, perr := cfg.PrecheckFn(ctx)
-				if perr == nil && !hasWork {
-					if cfg.OnPrecheckSkipped != nil {
-						cfg.OnPrecheckSkipped()
+			if getActive() < limit {
+				skipClaim := false
+				if !forceClaim && cfg.PrecheckFn != nil {
+					// Fail-open precheck: any error treats work as possibly claimable.
+					hasWork, perr := cfg.PrecheckFn(ctx)
+					if perr == nil && !hasWork {
+						if cfg.OnPrecheckSkipped != nil {
+							cfg.OnPrecheckSkipped()
+						}
+						skipClaim = true
 					}
-					skipClaim = true
 				}
-			}
-			if !skipClaim {
-				batchClaimed, err := claimBatch(ctx, cfg, limit, &activeCount, &mu, &wg, doneCh)
-				if err != nil {
-					if ctx.Err() != nil {
-						return nil
+				if !skipClaim {
+					batchClaimed, err := claimBatch(ctx, cfg, limit, &activeCount, &mu, &wg, doneCh)
+					if err != nil {
+						if ctx.Err() != nil {
+							return nil
+						}
+						if cfg.Logger != nil {
+							cfg.Logger.Warn("Claim-loop batch claim error", slog.String("dispatcher", cfg.Name), slog.String("error", err.Error()))
+						}
+					} else if batchClaimed == 0 && getActive() < limit && cfg.OnClaimMiss != nil {
+						cfg.OnClaimMiss()
 					}
-					if cfg.Logger != nil {
-						cfg.Logger.Warn("Claim-loop batch claim error", slog.String("dispatcher", cfg.Name), slog.String("error", err.Error()))
-					}
-				} else if batchClaimed == 0 && getActive() < limit && cfg.OnClaimMiss != nil {
-					cfg.OnClaimMiss()
+					claimed = batchClaimed
 				}
-				claimed = batchClaimed
 			}
 			forceClaim = false
 			if cfg.AfterClaims != nil && claimed > 0 {

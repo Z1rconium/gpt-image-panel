@@ -243,4 +243,30 @@ func TestParseImportArchiveStreamsMembersAndCleansUpOnError(t *testing.T) {
 	if cols, err := ReadArchiveCollections(okPath, cfg); err != nil || len(cols) != 0 {
 		t.Fatalf("ReadArchiveCollections=(%+v,%v)", cols, err)
 	}
+
+	// metadata.json without an images list must fail validation in both Count and Parse.
+	for _, metaBody := range []string{`{}`, `{"images": "bad"}`} {
+		var badBuf bytes.Buffer
+		badZip := zip.NewWriter(&badBuf)
+		mw, err := badZip.Create("metadata.json")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := mw.Write([]byte(metaBody)); err != nil {
+			t.Fatal(err)
+		}
+		if err := badZip.Close(); err != nil {
+			t.Fatal(err)
+		}
+		badPath := filepath.Join(filepath.Dir(imagesDir), "bad-images.zip")
+		if err := os.WriteFile(badPath, badBuf.Bytes(), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := CountImportGalleryEntries(badPath, cfg); err == nil || !strings.Contains(err.Error(), "metadata.json images must be a list") {
+			t.Fatalf("CountImportGalleryEntries(%s) expected images-list error, got %v", metaBody, err)
+		}
+		if _, err := ParseImportArchive(badPath, cfg, nil); err == nil || !strings.Contains(err.Error(), "metadata.json images must be a list") {
+			t.Fatalf("ParseImportArchive(%s) expected images-list error, got %v", metaBody, err)
+		}
+	}
 }

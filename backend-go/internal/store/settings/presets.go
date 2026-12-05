@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"strings"
+	"time"
 
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/config"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/apipaths"
@@ -334,26 +335,46 @@ func normalizePresetRecord(cfg *config.Config, raw PresetRecord) PresetRecord {
 // successful settings write or config swap invalidates the cache. The returned payload is a private deep
 // copy, so callers may freely mutate it without corrupting the shared cache.
 func (s *Store) LoadSettings(ctx context.Context) (*SettingsPayload, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	if payload := s.cachedSettingsForCfg(); payload != nil {
 		return payload.Clone(), nil
 	}
-	v, err, _ := s.loadSF.Do("load-settings", func() (any, error) {
-		if payload := s.cachedSettingsForCfg(); payload != nil {
-			return payload, nil
+	ch := s.loadSF.DoChan("load-settings", func() (any, error) {
+		s.cacheMu.Lock()
+		gen := s.cacheGen
+		cfg := s.cfgStore.Load()
+		if s.cached != nil && s.cached.cfg == cfg {
+			cached := s.cached.payload
+			s.cacheMu.Unlock()
+			return cached, nil
 		}
-		payload, err := s.loadSettingsFromDB(ctx)
+		s.cacheMu.Unlock()
+
+		dbCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		payload, err := s.loadSettingsFromDB(dbCtx, cfg)
 		if err != nil {
 			return nil, err
 		}
+
 		s.cacheMu.Lock()
-		s.cached = &cachedSettingsPayload{cfg: s.cfgStore.Load(), payload: payload}
+		if s.cacheGen == gen && s.cfgStore.Load() == cfg {
+			s.cached = &cachedSettingsPayload{cfg: cfg, payload: payload}
+		}
 		s.cacheMu.Unlock()
 		return payload, nil
 	})
-	if err != nil {
-		return nil, err
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case res := <-ch:
+		if res.Err != nil {
+			return nil, res.Err
+		}
+		return res.Val.(*SettingsPayload).Clone(), nil
 	}
-	return v.(*SettingsPayload).Clone(), nil
 }
 
 func (s *Store) cachedSettingsForCfg() *SettingsPayload {
@@ -372,12 +393,33 @@ func (s *Store) cachedSettingsForCfg() *SettingsPayload {
 // LoadSettings calls coherent.
 func (s *Store) InvalidateCachedSettings() {
 	s.cacheMu.Lock()
+	s.cacheGen++
 	s.cached = nil
+	s.loadSF.Forget("load-settings")
 	s.cacheMu.Unlock()
 }
 
-// Clone returns a private deep copy of the payload (ProviderConfig maps are
-// shallow-copied; all other fields are value or string copies).
+func cloneAny(v any) any {
+	switch tv := v.(type) {
+	case map[string]any:
+		out := make(map[string]any, len(tv))
+		for k, val := range tv {
+			out[k] = cloneAny(val)
+		}
+		return out
+	case []any:
+		out := make([]any, len(tv))
+		for i, val := range tv {
+			out[i] = cloneAny(val)
+		}
+		return out
+	default:
+		return v
+	}
+}
+
+// Clone returns a private deep copy of the payload (nested ProviderConfig maps
+// and slices are copied recursively; all other fields are value or string copies).
 func (p *SettingsPayload) Clone() *SettingsPayload {
 	if p == nil {
 		return nil
@@ -396,19 +438,14 @@ func (p *SettingsPayload) Clone() *SettingsPayload {
 		for i := range p.Presets {
 			out.Presets[i] = p.Presets[i]
 			if pc := p.Presets[i].ProviderConfig; pc != nil {
-				clone := make(map[string]any, len(pc))
-				for k, v := range pc {
-					clone[k] = v
-				}
-				out.Presets[i].ProviderConfig = clone
+				out.Presets[i].ProviderConfig = cloneAny(pc).(map[string]any)
 			}
 		}
 	}
 	return out
 }
 
-func (s *Store) loadSettingsFromDB(ctx context.Context) (*SettingsPayload, error) {
-	cfg := s.cfgStore.Load()
+func (s *Store) loadSettingsFromDB(ctx context.Context, cfg *config.Config) (*SettingsPayload, error) {
 	reg, _ := secrets.NewRegistry(cfg, nil)
 
 	var presets []PresetRecord

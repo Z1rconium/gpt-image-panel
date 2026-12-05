@@ -31,9 +31,12 @@ static int img_vips_init() {
 		return -1;
 	}
 	vips_concurrency_set(img_env_positive_int("VIPS_CONCURRENCY", 1));
-	vips_cache_set_max(img_env_positive_int("VIPS_CACHE_MAX", 0));
-	vips_cache_set_max_mem(0);
-	vips_cache_set_max_files(0);
+	int cache_max = img_env_positive_int("VIPS_CACHE_MAX", 0);
+	vips_cache_set_max(cache_max);
+	if (cache_max == 0) {
+		vips_cache_set_max_mem(0);
+		vips_cache_set_max_files(0);
+	}
 	return 0;
 }
 

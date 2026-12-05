@@ -3,6 +3,7 @@ package visionpreviews
 import (
 	"bytes"
 	"context"
+	"errors"
 	"image"
 	"image/color"
 	"image/png"
@@ -129,5 +130,107 @@ func TestVisionPreviewCPUSlotsHonourContext(t *testing.T) {
 	svc.releaseCPU()
 	if svc.cpu.usedNow() != 0 {
 		t.Fatalf("expected zero held CPU slots after release, got %d", svc.cpu.usedNow())
+	}
+}
+
+func TestLoadPreviewDataURLCancelDoesNotPoisonSharedWaiters(t *testing.T) {
+	t.Parallel()
+	cfg, _ := config.Load(func(string) (string, bool) { return "", false })
+	cfg.ImageCPUConcurrency = 1
+	cfgStore := config.NewStore(cfg)
+	svc := NewService(cfgStore, observability.NewMetricsStore(64))
+
+	img := image.NewNRGBA(image.Rect(0, 0, 24, 24))
+	var buf bytes.Buffer
+	_ = png.Encode(&buf, img)
+	path := filepath.Join(t.TempDir(), "shared.png")
+	if err := os.WriteFile(path, buf.Bytes(), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hold the sole CPU slot so both callers join the same in-flight decode and wait.
+	if !svc.acquireCPU(context.Background()) {
+		t.Fatal("failed to hold CPU slot")
+	}
+
+	ctxA, cancelA := context.WithCancel(context.Background())
+	type callRes struct {
+		p   *LoadedPreview
+		err error
+	}
+	resA := make(chan callRes, 1)
+	resB := make(chan callRes, 1)
+
+	go func() {
+		p, err := svc.LoadPreviewDataURL(ctxA, path)
+		resA <- callRes{p: p, err: err}
+	}()
+	// Wait until flight is registered by caller A before starting caller B.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		svc.cacheMu.Lock()
+		nFlights := len(svc.flights)
+		svc.cacheMu.Unlock()
+		if nFlights == 1 {
+			break
+		}
+		if time.Now().After(deadline) {
+			svc.releaseCPU()
+			t.Fatal("timed out waiting for caller A flight")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	go func() {
+		p, err := svc.LoadPreviewDataURL(context.Background(), path)
+		resB <- callRes{p: p, err: err}
+	}()
+	// Wait until caller B has joined the flight (waiters == 2).
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		svc.cacheMu.Lock()
+		var waiters int
+		for _, c := range svc.flights {
+			waiters = c.waiters
+		}
+		svc.cacheMu.Unlock()
+		if waiters == 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			svc.releaseCPU()
+			t.Fatal("timed out waiting for caller B to join flight")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+
+	// Cancel caller A, then release the CPU slot; caller B must still receive a decoded preview.
+	cancelA()
+	gotA := <-resA
+	if !errors.Is(gotA.err, context.Canceled) || gotA.p != nil {
+		svc.releaseCPU()
+		t.Fatalf("caller A expected (nil, context.Canceled), got (%+v, %v)", gotA.p, gotA.err)
+	}
+
+	svc.releaseCPU()
+	gotB := <-resB
+	if gotB.err != nil || gotB.p == nil || gotB.p.Bytes <= 0 {
+		t.Fatalf("caller B poisoned by caller A cancel: (%+v, %v)", gotB.p, gotB.err)
+	}
+
+	// Verify cancelling the sole waiter still cancels the underlying wait promptly.
+	svc.ClearCache()
+	if !svc.acquireCPU(context.Background()) {
+		t.Fatal("failed to hold CPU slot for sole-waiter test")
+	}
+	defer svc.releaseCPU()
+	ctxSole, cancelSole := context.WithCancel(context.Background())
+	go func() {
+		time.Sleep(15 * time.Millisecond)
+		cancelSole()
+	}()
+	pSole, errSole := svc.LoadPreviewDataURL(ctxSole, path)
+	if !errors.Is(errSole, context.Canceled) || pSole != nil {
+		t.Fatalf("sole waiter expected (nil, context.Canceled), got (%+v, %v)", pSole, errSole)
 	}
 }

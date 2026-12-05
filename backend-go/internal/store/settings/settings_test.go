@@ -3,7 +3,9 @@ package settings
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -209,6 +211,138 @@ func TestLoadSettingsCacheCoherence(t *testing.T) {
 	}
 }
 
+func TestLoadSettingsDeepCloneAndCancelIsolation(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "app.sqlite3")
+
+	cfg, err := config.Load(func(k string) (string, bool) {
+		switch k {
+		case "DATABASE_FILE":
+			return dbPath, true
+		case "DATA_DIR":
+			return dir, true
+		default:
+			return "", false
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfgStore := config.NewStore(cfg)
+	database, err := db.Open(cfgStore, observability.NewMetricsStore(64), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = database.Close() }()
+	ctx := context.Background()
+	if err := database.EnsureSchema(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.HandshakeSchema(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	st := NewStore(database, cfgStore)
+	base, err := st.LoadSettings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	seed := base.Clone()
+	seed.Presets = append(seed.Presets, PresetRecord{
+		ID:           "p-deep",
+		Name:         "DeepClone",
+		APIURL:       "https://api.example.com",
+		APIPath:      "/v1/images/generations",
+		ProviderKind: "async_json",
+		ProviderConfig: map[string]any{
+			"version": 2,
+			"nested": map[string]any{
+				"key": "orig",
+				"arr": []any{"a", map[string]any{"inner": "keep"}},
+			},
+		},
+	})
+	if err := st.ReplaceSettings(ctx, seed, time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+
+	loaded, err := st.LoadSettings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var target *PresetRecord
+	for i := range loaded.Presets {
+		if loaded.Presets[i].ID == "p-deep" {
+			target = &loaded.Presets[i]
+			break
+		}
+	}
+	if target == nil {
+		t.Fatalf("missing seeded preset p-deep")
+	}
+	nested := target.ProviderConfig["nested"].(map[string]any)
+	nested["key"] = "mutated"
+	arr := nested["arr"].([]any)
+	arr[0] = "mutated"
+	arr[1].(map[string]any)["inner"] = "mutated"
+
+	reloaded, err := st.LoadSettings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range reloaded.Presets {
+		if p.ID != "p-deep" {
+			continue
+		}
+		n := p.ProviderConfig["nested"].(map[string]any)
+		a := n["arr"].([]any)
+		if n["key"] != "orig" || a[0] != "a" || a[1].(map[string]any)["inner"] != "keep" {
+			t.Fatalf("nested ProviderConfig mutation leaked into cache: %+v", p.ProviderConfig)
+		}
+	}
+
+	// Cancelling one caller sharing an in-flight LoadSettings must not fail sibling callers,
+	// and an invalidation mid-load must prevent stale data from sticking in cache.
+	st.InvalidateCachedSettings()
+	cancelCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := st.LoadSettings(cancelCtx); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected context.Canceled for already-cancelled caller, got %v", err)
+	}
+
+	st.InvalidateCachedSettings()
+	var wg sync.WaitGroup
+	errs := make(chan error, 8)
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			cctx, ccancel := context.WithCancel(ctx)
+			if idx == 0 {
+				ccancel()
+			} else {
+				defer ccancel()
+			}
+			_, lerr := st.LoadSettings(cctx)
+			if idx == 0 {
+				if lerr != nil && !errors.Is(lerr, context.Canceled) {
+					errs <- lerr
+				}
+				return
+			}
+			if lerr != nil {
+				errs <- lerr
+			}
+		}(i)
+	}
+	wg.Wait()
+	close(errs)
+	for lerr := range errs {
+		t.Fatalf("concurrent LoadSettings failed due to sibling cancel: %v", lerr)
+	}
+}
+
 func BenchmarkLoadSettingsCached(b *testing.B) {
 	dir := b.TempDir()
 	dbPath := filepath.Join(dir, "bench.sqlite3")
@@ -282,7 +416,7 @@ func BenchmarkLoadSettingsUncachedDB(b *testing.B) {
 	st := NewStore(database, cfgStore)
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if _, err := st.loadSettingsFromDB(ctx); err != nil {
+		if _, err := st.loadSettingsFromDB(ctx, cfg); err != nil {
 			b.Fatal(err)
 		}
 	}

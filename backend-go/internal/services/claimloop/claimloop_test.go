@@ -2,6 +2,7 @@ package claimloop
 
 import (
 	"context"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -155,4 +156,98 @@ func TestClaimLoopBatchClaimRespectsRunningLimit(t *testing.T) {
 	if got := maxInFlight.Load(); got > 2 {
 		t.Fatalf("batch claim exceeded the running limit: %d in flight", got)
 	}
+}
+
+func TestClaimLoopBatchSkipsPrecheckWhenFullAndOnKick(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	kickCh := make(chan struct{}, 2)
+	releaseCh := make(chan struct{})
+	var precheckAllow atomic.Bool
+	precheckAllow.Store(true)
+	var precheckCalls atomic.Int32
+	var claimCalls atomic.Int32
+	var claimedOne atomic.Bool
+	var startOnce sync.Once
+	runningStarted := make(chan struct{})
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = Run[int](ctx, Config[int]{
+			Name:         "batch-precheck",
+			IdleInterval: 10 * time.Millisecond,
+			MaxBackoff:   20 * time.Millisecond,
+			KickCh:       kickCh,
+			RunningLimit: func() int { return 1 },
+			PrecheckFn: func(context.Context) (bool, error) {
+				precheckCalls.Add(1)
+				return precheckAllow.Load(), nil
+			},
+			BatchClaimFn: func(_ context.Context, n int) ([]*int, error) {
+				claimCalls.Add(1)
+				if claimedOne.CompareAndSwap(false, true) {
+					v := 1
+					return []*int{&v}, nil
+				}
+				return nil, nil
+			},
+			ClaimFn: func(context.Context) (*int, error) { return nil, nil },
+			RunFn: func(context.Context, *int) error {
+				startOnce.Do(func() { close(runningStarted) })
+				<-releaseCh
+				return nil
+			},
+		})
+	}()
+
+	<-runningStarted
+	// Pool is now full (1/1): reset precheck counter and trigger kicks + idle ticks.
+	precheckCalls.Store(0)
+	precheckAllow.Store(false)
+	kickCh <- struct{}{}
+	time.Sleep(45 * time.Millisecond)
+	if got := precheckCalls.Load(); got != 0 {
+		close(releaseCh)
+		cancel()
+		<-done
+		t.Fatalf("expected 0 PrecheckFn calls while running limit is full, got %d", got)
+	}
+	if got := claimCalls.Load(); got != 1 {
+		close(releaseCh)
+		cancel()
+		<-done
+		t.Fatalf("expected 1 BatchClaimFn call while full, got %d", got)
+	}
+
+	// Drain the running item; let idle loop enter precheck-skip state, then kick.
+	close(releaseCh)
+	deadline := time.Now().Add(time.Second)
+	for precheckCalls.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	beforeKickPrecheck := precheckCalls.Load()
+	beforeKickClaim := claimCalls.Load()
+	if beforeKickPrecheck == 0 {
+		cancel()
+		<-done
+		t.Fatal("expected idle cycle to consult PrecheckFn once active < limit")
+	}
+	// Kick when idle: BatchClaimFn must run bypassing PrecheckFn.
+	claimedOne.Store(false)
+	kickCh <- struct{}{}
+	deadline = time.Now().Add(time.Second)
+	for claimCalls.Load() <= beforeKickClaim && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+	if claimCalls.Load() <= beforeKickClaim {
+		cancel()
+		<-done
+		t.Fatal("expected kick to invoke BatchClaimFn immediately")
+	}
+	cancel()
+	<-done
 }

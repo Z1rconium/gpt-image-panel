@@ -185,8 +185,9 @@ func (s *Store) ClaimNextImageJobUnit(
 }
 
 // ClaimImageJobUnits claims up to limit expired-or-queued units in one write
-// transaction, returning them in claim order. The single-unit claim path costs
-// one write transaction per unit, which is what a dispatch burst amplifies.
+// transaction, selecting candidates in priority order (reclaimed expired units
+// before queued units, oldest first). The single-unit claim path costs one
+// write transaction per unit, which is what a dispatch burst amplifies.
 func (s *Store) ClaimImageJobUnits(
 	ctx context.Context,
 	workerID, claimToken, leaseExpiresAt, now string,
@@ -210,6 +211,7 @@ func (s *Store) ClaimImageJobUnits(
 
 	var claimed []*UnitRecord
 	err := s.db.WriteTx(ctx, func(conn *sql.Conn) error {
+		claimed = claimed[:0]
 		rows, err := conn.QueryContext(ctx, `
 			WITH
 				running_count(value) AS (
@@ -227,7 +229,7 @@ func (s *Store) ClaimImageJobUnits(
 				selected(unit_id) AS (
 					SELECT unit_id FROM candidate
 					ORDER BY priority ASC, claim_expires_at ASC, created_at ASC, unit_index ASC
-					LIMIT ?
+					LIMIT MAX(0, MIN(?, ? - (SELECT value FROM running_count)))
 				)
 			UPDATE image_job_units
 			SET status = 'running',
@@ -243,7 +245,7 @@ func (s *Store) ClaimImageJobUnits(
 			WHERE unit_id IN (SELECT unit_id FROM selected)
 			  AND (SELECT value FROM running_count) < ?
 			RETURNING `+imageJobUnitColumnsSQL,
-			now, now, maxAttempts, maxRecoveries, limit,
+			now, now, maxAttempts, maxRecoveries, limit, runningLimit,
 			workerID, claimToken, leaseExpiresAt, now, now, runningLimit,
 		)
 		if err != nil {

@@ -537,12 +537,92 @@ func TestPreviewCacheByteBudgetEviction(t *testing.T) {
 		t.Fatalf("replacement misaccounted bytes: %d (want %d)", afterReplace, cachedBytes-1_000_000+100)
 	}
 
-	// Clearing a job must zero its contribution.
+	// Clearing a job must zero its contribution and compact previewOrder.
 	svc.dropJobMemory("job-budget")
 	svc.mu.Lock()
 	afterClear := svc.previewBytesSum
+	afterClearOrderLen := len(svc.previewOrder)
 	svc.mu.Unlock()
-	if afterClear != 0 {
-		t.Fatalf("expected zero cached preview bytes after dropJobMemory, got %d", afterClear)
+	if afterClear != 0 || afterClearOrderLen != 0 {
+		t.Fatalf("expected zero cached preview bytes and order entries after dropJobMemory, got bytes=%d order=%d", afterClear, afterClearOrderLen)
+	}
+}
+
+func TestPreviewCacheLRUOrderAndUnitCleanup(t *testing.T) {
+	t.Parallel()
+	svc, _, cfgStore, _ := newTestImageJobsService(t, nil)
+	cfg := cfgStore.Load().Clone()
+	cfg.PreviewCacheMaxEntries = 2
+	cfgStore.Swap(cfg)
+
+	svc.PublishPreview(PreviewFrame{JobID: "j", UnitIndex: 0, DataURL: "aaa"})
+	svc.PublishPreview(PreviewFrame{JobID: "j", UnitIndex: 1, DataURL: "bbb"})
+	// Refresh unit 0 so unit 1 becomes the LRU victim.
+	svc.PublishPreview(PreviewFrame{JobID: "j", UnitIndex: 0, DataURL: "aaa2"})
+	svc.PublishPreview(PreviewFrame{JobID: "j", UnitIndex: 2, DataURL: "ccc"})
+
+	svc.mu.Lock()
+	_, hasU0 := svc.previews["j"][previewSlotKey{unitIndex: 0}]
+	_, hasU1 := svc.previews["j"][previewSlotKey{unitIndex: 1}]
+	_, hasU2 := svc.previews["j"][previewSlotKey{unitIndex: 2}]
+	svc.mu.Unlock()
+	if !hasU0 || hasU1 || !hasU2 {
+		t.Fatalf("expected LRU eviction of unit 1; got u0=%v u1=%v u2=%v", hasU0, hasU1, hasU2)
+	}
+
+	svc.ClearUnitPreviews("j", 0)
+	svc.mu.Lock()
+	orderLen := len(svc.previewOrder)
+	svc.mu.Unlock()
+	if orderLen != 1 {
+		t.Fatalf("expected previewOrder compacted to 1 after ClearUnitPreviews, got %d", orderLen)
+	}
+}
+
+func TestUnitCleanupClearsPreviewsAndThrottlesIntermediateAggregation(t *testing.T) {
+	svc, _, _, _ := newTestImageJobsService(t, nil)
+	ctx := context.Background()
+	now := utils.UTCNow(time.Now().UTC())
+	op := "generation"
+	nVal := 2
+	job := &ijstore.JobRecord{JobID: "job-mid", Status: "queued", Operation: &op, N: &nVal, CreatedAt: now, UpdatedAt: now}
+	if _, _, err := svc.store.EnqueueImageJob(ctx, job, op, map[string]any{"prompt": "hi"}, 2, "", "", "/v1/images/generations", nil, 0, 2, 10, 0); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+	u0, err := svc.store.ClaimNextImageJobUnit(ctx, "w1", "tok-0", utils.UTCNow(time.Now().UTC().Add(time.Minute)), now, 2, 2, 5)
+	if err != nil || u0 == nil {
+		t.Fatalf("claim u0: %v", err)
+	}
+	// Leave u1 queued (active) while u0 completes.
+	if _, err := svc.store.CompleteImageJobUnit(ctx, u0.UnitID, "tok-0", map[string]any{
+		"images": []any{map[string]any{"image_id": "img-0", "image_url": "/api/image/0.png", "filename": "0.png"}},
+	}, map[string]float64{}, "0.10s", now, nil, nil); err != nil {
+		t.Fatalf("complete u0: %v", err)
+	}
+
+	svc.PublishPreview(PreviewFrame{JobID: "job-mid", UnitIndex: u0.UnitIndex, DataURL: "preview-0"})
+	ex := &unitExecution{
+		svc:         svc,
+		unit:        u0,
+		unitID:      u0.UnitID,
+		parentJobID: "job-mid",
+		claimToken:  "tok-0",
+		session:     NewImageUnitSession(svc, u0.UnitID, "job-mid", op, "tok-0", "w1"),
+	}
+	ex.cleanup()
+
+	svc.mu.Lock()
+	_, previewStillCached := svc.previews["job-mid"][previewSlotKey{unitIndex: u0.UnitIndex}]
+	svc.mu.Unlock()
+	if previewStillCached {
+		t.Fatal("expected unit 0 preview cleared immediately on cleanup even while sibling units remain active")
+	}
+
+	parent, err := svc.store.GetGenerateJob(ctx, "job-mid")
+	if err != nil || parent == nil {
+		t.Fatalf("get parent: %v", err)
+	}
+	if parent.CompletedCount == nil || *parent.CompletedCount != 1 || len(parent.Images) != 1 {
+		t.Fatalf("expected parent immediately updated with unit 0 completion, got completed=%v images=%d", parent.CompletedCount, len(parent.Images))
 	}
 }

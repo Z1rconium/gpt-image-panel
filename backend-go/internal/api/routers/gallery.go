@@ -379,7 +379,7 @@ func (h *GalleryHandler) UploadNodeImage(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	cfg := h.cfgStore.Load()
-	path, ok := media.SafeImagePath(cfg.ImagesDir, entry.Filename)
+	path, ok := media.SafeImagePathForConfig(cfg, entry.Filename)
 	if !ok {
 		writeRouteError(w, r, h.cfgStore, http.StatusNotFound, "", "Image file not found", nil)
 		return

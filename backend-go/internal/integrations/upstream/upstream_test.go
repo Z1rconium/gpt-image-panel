@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"strings"
 	"testing"
 
@@ -249,5 +250,79 @@ func TestExtractImageBytesDataURL(t *testing.T) {
 	}
 	if hasInlineImageData(map[string]any{"url": "https://cdn.example.com/a.png"}) {
 		t.Fatal("expected hasInlineImageData=false for https URL")
+	}
+}
+
+type twoStepReader struct {
+	payload []byte
+	pos     int
+}
+
+func (r *twoStepReader) Read(p []byte) (int, error) {
+	if r.pos >= len(r.payload) {
+		return 0, io.EOF
+	}
+	n := copy(p, r.payload[r.pos:])
+	r.pos += n
+	return n, nil
+}
+
+func TestReadAllSizedNoDoublingOnEOFRead(t *testing.T) {
+	const size = 64 * 1024
+	data := bytes.Repeat([]byte("a"), size)
+	got, err := readAllSized(&twoStepReader{payload: data}, int64(size), int64(size*4))
+	if err != nil {
+		t.Fatalf("readAllSized: %v", err)
+	}
+	if len(got) != size {
+		t.Fatalf("len=%d want %d", len(got), size)
+	}
+	if cap(got) >= size*2 {
+		t.Fatalf("readAllSized doubled capacity to %d for contentLength=%d", cap(got), size)
+	}
+}
+
+func TestIterBoundedSSEJSONEvents64KiBBoundaryLines(t *testing.T) {
+	// Test exact 65536-byte line (followed by \n) and 65535-byte line (followed by \r\n)
+	// inside multi-line SSE frames so ReadSlice's ErrBufferFull boundary does not split frames.
+	for _, tc := range []struct {
+		name    string
+		lineLen int
+		eol     string
+	}{
+		{"exact_64k_lf", 65536, "\n"},
+		{"64k_minus_1_crlf", 65535, "\r\n"},
+		{"exact_64k_crlf", 65536, "\r\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			prefix := `data: {"type":"partial","b64":"`
+			suffix := `"}`
+			padLen := tc.lineLen - len(prefix) - len(suffix)
+			line1 := prefix + strings.Repeat("x", padLen) + suffix
+			if len(line1) != tc.lineLen {
+				t.Fatalf("line1 len=%d want %d", len(line1), tc.lineLen)
+			}
+			// Split JSON across two data lines so any premature frame flush fails json.Unmarshal.
+			part1 := `data: {"type":"multi",`
+			part2 := `data: "pad":"` + strings.Repeat("y", tc.lineLen-len(`data: "pad":"`)-2) + `",`
+			part3 := `data: "ok":true}`
+			stream := line1 + tc.eol + tc.eol +
+				part1 + tc.eol + part2 + tc.eol + part3 + tc.eol + tc.eol
+
+			var events []map[string]any
+			err := IterBoundedSSEJSONEvents(strings.NewReader(stream), 1024*1024, 512*1024, "test", func(ev map[string]any) error {
+				events = append(events, ev)
+				return nil
+			})
+			if err != nil {
+				t.Fatalf("IterBoundedSSEJSONEvents: %v", err)
+			}
+			if len(events) != 2 {
+				t.Fatalf("expected 2 events, got %d", len(events))
+			}
+			if events[0]["type"] != "partial" || events[1]["type"] != "multi" || events[1]["ok"] != true {
+				t.Fatalf("unexpected decoded events: %+v", events)
+			}
+		})
 	}
 }

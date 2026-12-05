@@ -3,6 +3,7 @@ package imagejobs
 import (
 	"context"
 	"log/slog"
+	"slices"
 	"sync"
 	"time"
 
@@ -83,6 +84,7 @@ type Service struct {
 	mu              sync.Mutex
 	jobs            map[string]generation.GenerateJobStatus
 	lastPersistAt   map[string]time.Time
+	lastAggAt       map[string]time.Time
 	previews        map[string]map[previewSlotKey]PreviewFrame
 	previewOrder    []previewSlotKeyWithJob
 	previewBytesSum int
@@ -136,6 +138,7 @@ func NewService(deps Dependencies) *Service {
 		kickCh:        make(chan struct{}, 1),
 		jobs:          make(map[string]generation.GenerateJobStatus),
 		lastPersistAt: make(map[string]time.Time),
+		lastAggAt:     make(map[string]time.Time),
 		previews:      make(map[string]map[previewSlotKey]PreviewFrame),
 		listDebounce:  make(map[string]*time.Timer),
 	}
@@ -182,8 +185,32 @@ func (s *Service) dropJobMemory(jobID string) {
 	s.mu.Lock()
 	delete(s.jobs, jobID)
 	delete(s.lastPersistAt, jobID)
+	delete(s.lastAggAt, jobID)
 	s.clearJobPreviewsLocked(jobID)
 	s.mu.Unlock()
+}
+
+func (s *Service) noteParentAggregated(jobID string) {
+	s.mu.Lock()
+	if s.lastAggAt == nil {
+		s.lastAggAt = make(map[string]time.Time)
+	}
+	s.lastAggAt[jobID] = time.Now()
+	s.mu.Unlock()
+}
+
+func (s *Service) markIntermediateAggregateIfDue(jobID string, minInterval time.Duration) bool {
+	now := time.Now()
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if last, ok := s.lastAggAt[jobID]; ok && now.Sub(last) < minInterval {
+		return false
+	}
+	if s.lastAggAt == nil {
+		s.lastAggAt = make(map[string]time.Time)
+	}
+	s.lastAggAt[jobID] = now
+	return true
 }
 
 func (s *Service) ClearUnitPreviews(jobID string, unitIndex int) {
@@ -202,6 +229,9 @@ func (s *Service) ClearUnitPreviews(jobID string, unitIndex int) {
 		if len(slots) == 0 {
 			delete(s.previews, jobID)
 		}
+		s.previewOrder = slices.DeleteFunc(s.previewOrder, func(e previewSlotKeyWithJob) bool {
+			return e.jobID == jobID && e.unitIndex == unitIndex
+		})
 	}
 	s.mu.Unlock()
 }
@@ -214,6 +244,9 @@ func (s *Service) clearJobPreviewsLocked(jobID string) {
 		if s.previewBytesSum < 0 {
 			s.previewBytesSum = 0
 		}
+		s.previewOrder = slices.DeleteFunc(s.previewOrder, func(e previewSlotKeyWithJob) bool {
+			return e.jobID == jobID
+		})
 	}
 	delete(s.previews, jobID)
 }
@@ -239,17 +272,21 @@ func (s *Service) PublishPreview(frame PreviewFrame) {
 			s.previews[frame.JobID] = slots
 		}
 		key := previewSlotKey{unitIndex: frame.UnitIndex, callIndex: frame.CallIndex}
+		orderKey := previewSlotKeyWithJob{
+			jobID: frame.JobID, unitIndex: frame.UnitIndex, callIndex: frame.CallIndex,
+		}
 		if old, exists := slots[key]; exists {
 			s.previewBytesSum -= old.BytesLen
+			if idx := slices.Index(s.previewOrder, orderKey); idx >= 0 {
+				s.previewOrder = append(slices.Delete(s.previewOrder, idx, idx+1), orderKey)
+			}
 		} else if maxEntries > 0 {
 			for len(s.previewOrder) >= maxEntries {
 				oldest := s.previewOrder[0]
 				s.previewOrder = s.previewOrder[1:]
 				s.evictPreviewSlotLocked(oldest)
 			}
-			s.previewOrder = append(s.previewOrder, previewSlotKeyWithJob{
-				jobID: frame.JobID, unitIndex: frame.UnitIndex, callIndex: frame.CallIndex,
-			})
+			s.previewOrder = append(s.previewOrder, orderKey)
 		}
 		slots[key] = frame
 		s.previewBytesSum += frame.BytesLen

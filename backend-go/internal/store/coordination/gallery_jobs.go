@@ -857,6 +857,7 @@ func (s *Store) CleanupExpiredGalleryJobs(ctx context.Context, kind string, now 
 	nowStr := utils.UTCNow(now)
 	var removed []*GalleryJob
 	err := s.db.WriteTx(ctx, func(conn *sql.Conn) error {
+		removed = removed[:0]
 		rows, err := conn.QueryContext(
 			ctx,
 			`SELECT `+galleryJobColumnsSQL+` FROM gallery_jobs
@@ -908,6 +909,7 @@ func (s *Store) CleanupStaleGalleryJobs(
 
 	var removed []*GalleryJob
 	err := s.db.WriteTx(ctx, func(conn *sql.Conn) error {
+		removed = removed[:0]
 		args := make([]any, 0, len(statuses)+2)
 		args = append(args, kind)
 		for _, st := range statuses {

@@ -1196,11 +1196,15 @@ func (e *unitExecution) cleanup() {
 		}
 		return
 	}
-	// Aggregating here for every unit made a parent job cost O(units²) aggregate reads. Only the
-	// last unit to land settles the parent; intermediate counts are published by the 5s progress
-	// aggregation inside the unit session, which keeps running until this point.
+	// Free finished unit previews immediately rather than waiting for the last sibling unit.
+	e.svc.ClearUnitPreviews(e.parentJobID, e.unit.UnitIndex)
+	// Throttle intermediate parent aggregation while sibling units are still active:
+	// finishing bursts stay O(1), while non-streaming multi-unit jobs still surface
+	// completed images promptly instead of blocking behind a slow sibling HTTP call.
 	if active, err := e.svc.store.HasActiveImageJobUnits(bgCtx, e.parentJobID); err == nil && active {
-		return
+		if !e.svc.markIntermediateAggregateIfDue(e.parentJobID, time.Second) {
+			return
+		}
 	}
 	if _, err := e.svc.AggregateParentImageJob(bgCtx, e.parentJobID, true); err != nil && e.svc.logger != nil {
 		e.svc.logger.Warn("Failed to aggregate parent image job",

@@ -539,7 +539,16 @@ func (s *StaticHandler) serveFrontendIndex(w http.ResponseWriter, r *http.Reques
 	if ok && cached.size == info.Size() && cached.modTime.Equal(info.ModTime()) {
 		return s.serveFrontendIndexBytes(w, r, cached.raw)
 	}
-	raw, err := os.ReadFile(indexPath)
+	f, err := os.Open(indexPath)
+	if err != nil {
+		return false
+	}
+	defer func() { _ = f.Close() }()
+	finfo, err := f.Stat()
+	if err != nil {
+		return false
+	}
+	raw, err := io.ReadAll(f)
 	if err != nil {
 		return false
 	}
@@ -547,7 +556,7 @@ func (s *StaticHandler) serveFrontendIndex(w http.ResponseWriter, r *http.Reques
 	if s.indexCache == nil {
 		s.indexCache = make(map[string]indexCacheEntry)
 	}
-	s.indexCache[indexPath] = indexCacheEntry{modTime: info.ModTime(), size: int64(len(raw)), raw: raw}
+	s.indexCache[indexPath] = indexCacheEntry{modTime: finfo.ModTime(), size: int64(len(raw)), raw: raw}
 	s.indexMu.Unlock()
 	return s.serveFrontendIndexBytes(w, r, raw)
 }

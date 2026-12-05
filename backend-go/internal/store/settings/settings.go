@@ -30,9 +30,10 @@ type Store struct {
 	// LoadSettings results are cached in-process and invalidated by every
 	// successful settings write and config swap; concurrent loads share one
 	// DB roundtrip via singleflight.
-	cacheMu sync.Mutex
-	cached  *cachedSettingsPayload
-	loadSF  singleflight.Group
+	cacheMu  sync.Mutex
+	cacheGen uint64
+	cached   *cachedSettingsPayload
+	loadSF   singleflight.Group
 }
 
 // cachedSettingsPayload pins the payload to the config snapshot it was

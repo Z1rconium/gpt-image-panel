@@ -507,3 +507,40 @@ func TestClaimImageJobUnitsBatchHonoursLimitAndOrder(t *testing.T) {
 		t.Fatalf("expected 10 running units, got %d", running)
 	}
 }
+
+func TestClaimImageJobUnitsDoesNotExceedRunningLimitWhenPartiallyOccupied(t *testing.T) {
+	store, database := openTestImageJobsStore(t)
+	ctx := context.Background()
+	now := utils.UTCNow(time.Now().UTC())
+	lease := utils.UTCNow(time.Now().UTC().Add(2 * time.Minute))
+
+	parent := &JobRecord{JobID: "job-partial", Status: "queued"}
+	if _, _, err := store.EnqueueImageJob(ctx, parent, "generation", map[string]any{"prompt": "p"}, 7, "p1", "Default", "/v1/images/generations", nil, 0, 0, 20, 800); err != nil {
+		t.Fatalf("enqueue: %v", err)
+	}
+
+	// Simulate 2 units already running on another worker.
+	first, err := store.ClaimImageJobUnits(ctx, "worker-1", "tok-1", lease, now, 2, 3, 2, ImageJobUnitMaxRecoveries)
+	if err != nil || len(first) != 2 {
+		t.Fatalf("initial claim=(%d, %v), want 2", len(first), err)
+	}
+
+	// Requesting limit=5 with runningLimit=3 while 2 are active must only claim 1 unit (total=3).
+	second, err := store.ClaimImageJobUnits(ctx, "worker-2", "tok-2", lease, now, 5, 3, 2, ImageJobUnitMaxRecoveries)
+	if err != nil {
+		t.Fatalf("partial claim: %v", err)
+	}
+	if len(second) != 1 {
+		t.Fatalf("expected exactly 1 claimed unit to respect runningLimit=3, got %d", len(second))
+	}
+
+	var running int
+	if err := database.Read(ctx, func(conn *sql.Conn) error {
+		return conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM image_job_units WHERE status = 'running'`).Scan(&running)
+	}); err != nil {
+		t.Fatalf("count running: %v", err)
+	}
+	if running != 3 {
+		t.Fatalf("expected 3 running units, got %d", running)
+	}
+}

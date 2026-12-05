@@ -794,9 +794,13 @@ func (s *Store) SweepStaleTurns(ctx context.Context) ([]*TurnRecord, error) {
 	// One write transaction for the whole batch: the previous shape opened (and
 	// paid WAL commit for) up to 100 serial write transactions per sweep.
 	if err := s.db.WriteTx(ctx, func(conn *sql.Conn) error {
+		interrupted = interrupted[:0]
 		for _, id := range candidateIDs {
 			tr, ferr := s.finishTurnOnConn(ctx, conn, id, "interrupted", &msg, nil, &nowStr, nil, nowStr, messageStatusForTurn["interrupted"])
-			if ferr == nil && tr != nil {
+			if ferr != nil {
+				return ferr
+			}
+			if tr != nil {
 				interrupted = append(interrupted, tr)
 			}
 		}

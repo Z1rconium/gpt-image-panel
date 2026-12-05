@@ -27,10 +27,11 @@ func resolveConfiguredDir(baseDir string) string {
 	if err != nil {
 		return ""
 	}
-	if resolved, rerr := filepath.EvalSymlinks(abs); rerr == nil {
-		abs = resolved
+	resolved, rerr := filepath.EvalSymlinks(abs)
+	if rerr != nil {
+		return ""
 	}
-	return abs
+	return resolved
 }
 
 // Config holds an immutable snapshot of all backend and gateway runtime settings.

@@ -315,9 +315,9 @@ func (a *ImportArchive) Close() error {
 
 // iterMetadataEntries visits metadata entries in archive order for both metadata formats.
 // metadata.json is flattened into the same {"type": "collection"|"image"} record stream as
-// metadata.ndjson, and collections are visited first so invalid collection metadata still
-// fails an import before any image is staged, matching the previous two-pass behavior.
-func (a *ImportArchive) iterMetadataEntries(cfg *config.Config, fn func(rec map[string]any) error) error {
+// metadata.ndjson, with collections visited before images. When requireImages is true,
+// metadata.json must contain an "images" list.
+func (a *ImportArchive) iterMetadataEntries(cfg *config.Config, requireImages bool, fn func(rec map[string]any) error) error {
 	if a.manifest.UseNDJSON {
 		return iterNDJSONRecords(a.manifest, cfg, fn)
 	}
@@ -336,12 +336,17 @@ func (a *ImportArchive) iterMetadataEntries(cfg *config.Config, fn func(rec map[
 			}
 		}
 	}
-	if imgs, ok := meta["images"].([]any); ok {
-		for _, item := range imgs {
-			if m, ok := item.(map[string]any); ok && m != nil {
-				if err := fn(map[string]any{"type": "image", "image": m}); err != nil {
-					return err
-				}
+	imgs, hasImagesList := meta["images"].([]any)
+	if !hasImagesList {
+		if requireImages {
+			return &ImportValidationError{Message: "metadata.json images must be a list"}
+		}
+		return nil
+	}
+	for _, item := range imgs {
+		if m, ok := item.(map[string]any); ok && m != nil {
+			if err := fn(map[string]any{"type": "image", "image": m}); err != nil {
+				return err
 			}
 		}
 	}
@@ -464,7 +469,7 @@ func (c *importCollectionSet) finish() ([]gallerystore.ExportedCollection, error
 
 func (a *ImportArchive) collectCollections(cfg *config.Config) (*importCollectionSet, error) {
 	set := newImportCollectionSet(cfg)
-	err := a.iterMetadataEntries(cfg, func(rec map[string]any) error {
+	err := a.iterMetadataEntries(cfg, false, func(rec map[string]any) error {
 		switch rec["type"] {
 		case "collection":
 			return set.addCollection(rec["collection"])
@@ -492,7 +497,10 @@ func (a *ImportArchive) CountEntries(cfg *config.Config) (int, error) {
 
 	count := 0
 	seen := make(map[string]bool)
-	err := a.iterMetadataEntries(cfg, func(rec map[string]any) error {
+	err := a.iterMetadataEntries(cfg, true, func(rec map[string]any) error {
+		if rec["type"] != "image" {
+			return nil
+		}
 		img, ok := rec["image"].(map[string]any)
 		if !ok || img == nil {
 			return nil
@@ -588,7 +596,7 @@ func (a *ImportArchive) Parse(cfg *config.Config, progress ProgressCallback) (*P
 		return nil
 	}
 
-	err := a.iterMetadataEntries(cfg, func(rec map[string]any) error {
+	err := a.iterMetadataEntries(cfg, true, func(rec map[string]any) error {
 		switch rec["type"] {
 		case "collection":
 			return collections.addCollection(rec["collection"])

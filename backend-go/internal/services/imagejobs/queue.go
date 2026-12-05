@@ -578,17 +578,19 @@ func (s *Service) LoadJobLayerPath(ctx context.Context, jobID string, isMarkup b
 		}
 	}
 	cfg := s.cfgStore.Load()
-	masksDir := "./images/masks"
-	if cfg != nil && cfg.MasksDir != "" {
-		masksDir = cfg.MasksDir
-	}
 	fn := jobID + ".png"
 	fileMissingDetail := "Mask file not found"
 	if isMarkup {
 		fn = jobID + "-markup.png"
 		fileMissingDetail = "Markup file not found"
 	}
-	path, ok := media.SafeMaskPath(masksDir, fn)
+	var path string
+	var ok bool
+	if cfg != nil && cfg.MasksDir != "" {
+		path, ok = media.SafeMaskPathForConfig(cfg, fn)
+	} else {
+		path, ok = media.SafeMaskPath("./images/masks", fn)
+	}
 	if !ok {
 		return "", nil, &domainerr.DomainError{Status: http.StatusNotFound, Detail: fileMissingDetail}
 	}

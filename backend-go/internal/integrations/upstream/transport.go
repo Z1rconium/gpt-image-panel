@@ -25,6 +25,8 @@ const (
 	upstreamLabel             = "Upstream API"
 )
 
+const maxReadAllPrealloc = 16 * 1024 * 1024
+
 // readAllSized reads r to EOF, pre-sizing the destination from the declared
 // Content-Length when it is known and in bounds. io.ReadAll ignores any caller
 // capacity, so known-length bodies are otherwise copied through doubling growth
@@ -35,7 +37,11 @@ func readAllSized(r io.Reader, contentLength int64, maxBytes int64) ([]byte, err
 		return io.ReadAll(limited)
 	}
 	var buf bytes.Buffer
-	buf.Grow(int(contentLength) + 1)
+	// Reserve bytes.MinRead headroom so bytes.Buffer.ReadFrom does not double-grow
+	// the buffer on the trailing EOF read, while capping upfront allocation for
+	// untrusted Content-Length headers.
+	prealloc := min(contentLength, maxReadAllPrealloc) + bytes.MinRead
+	buf.Grow(int(prealloc))
 	if _, err := buf.ReadFrom(limited); err != nil {
 		return nil, err
 	}
@@ -191,6 +197,7 @@ func IterBoundedSSEJSONEvents(
 		return nil
 	}
 
+	inLongLine := false
 	for {
 		line, rerr := br.ReadSlice('\n')
 		if len(line) > 0 {
@@ -198,7 +205,7 @@ func IterBoundedSSEJSONEvents(
 			if total > maxTotalBytes {
 				return &UpstreamAPIError{Message: fmt.Sprintf("%s exceeded max size (%d bytes)", label, maxTotalBytes)}
 			}
-			if bytes.Equal(line, lfLine) || bytes.Equal(line, crlfLine) {
+			if !inLongLine && (bytes.Equal(line, lfLine) || bytes.Equal(line, crlfLine)) {
 				if err := handleFrame(); err != nil {
 					return err
 				}
@@ -213,8 +220,10 @@ func IterBoundedSSEJSONEvents(
 			break
 		}
 		if rerr == bufio.ErrBufferFull {
+			inLongLine = true
 			continue
 		}
+		inLongLine = false
 		if rerr != nil {
 			return &UpstreamAPIError{Message: fmt.Sprintf("%s read error: %v", label, rerr), Err: rerr}
 		}

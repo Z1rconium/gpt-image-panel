@@ -45,9 +45,11 @@ type cacheEntry struct {
 }
 
 type inflightCall struct {
-	done chan struct{}
-	res  *LoadedPreview
-	err  error
+	done    chan struct{}
+	waiters int
+	cancel  context.CancelFunc
+	res     *LoadedPreview
+	err     error
 }
 
 // LoadedPreview holds a cached or decoded data URL + compressed byte length.
@@ -294,6 +296,9 @@ func estimateWeight(raw []byte, filename, contentType string, maxSide, maxBytes 
 // LoadPreviewDataURL returns a cached or singleflight-decoded vision preview data URL.
 // Returns (nil, nil) if the image alone exceeds the decode memory budget.
 func (s *Service) LoadPreviewDataURL(ctx context.Context, path string) (*LoadedPreview, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
 	absPath, err := filepath.Abs(path)
 	if err != nil {
 		absPath = path
@@ -330,16 +335,22 @@ func (s *Service) LoadPreviewDataURL(ctx context.Context, path string) (*LoadedP
 	call, inflight := s.flights[fk]
 	if !inflight {
 		s.incMetric("vision_preview.cache_misses", 1)
-		call = &inflightCall{done: make(chan struct{})}
+		flightCtx, cancel := context.WithCancel(context.Background())
+		call = &inflightCall{
+			done:    make(chan struct{}),
+			waiters: 1,
+			cancel:  cancel,
+		}
 		s.flights[fk] = call
 		s.cacheMu.Unlock()
 
 		s.directWg.Add(1)
 		go func() {
 			defer s.directWg.Done()
+			defer cancel()
 			defer close(call.done)
 
-			res, decErr := s.decodeForCache(ctx, absPath, key, gen)
+			res, decErr := s.decodeForCache(flightCtx, absPath, key, gen)
 			call.res = res
 			call.err = decErr
 
@@ -348,12 +359,19 @@ func (s *Service) LoadPreviewDataURL(ctx context.Context, path string) (*LoadedP
 			s.cacheMu.Unlock()
 		}()
 	} else {
+		call.waiters++
 		s.cacheMu.Unlock()
 		s.incMetric("vision_preview.shared_decodes", 1)
 	}
 
 	select {
 	case <-ctx.Done():
+		s.cacheMu.Lock()
+		call.waiters--
+		if call.waiters == 0 && call.cancel != nil {
+			call.cancel()
+		}
+		s.cacheMu.Unlock()
 		return nil, ctx.Err()
 	case <-call.done:
 		return call.res, call.err
