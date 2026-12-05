@@ -15,7 +15,23 @@ const (
 	ctxKeyCorrelationID ctxKey = iota + 1
 	ctxKeyClientIP
 	ctxKeyTrustedProxy
+	ctxKeyRequestMeta
 )
+
+type requestMeta struct {
+	correlationID string
+	clientIP      string
+	trustedProxy  bool
+}
+
+// WithRequestMeta stores correlationID, clientIP, and trustedProxy in a single context value.
+func WithRequestMeta(ctx context.Context, corrID, clientIP string, trusted bool) context.Context {
+	return context.WithValue(ctx, ctxKeyRequestMeta, requestMeta{
+		correlationID: corrID,
+		clientIP:      clientIP,
+		trustedProxy:  trusted,
+	})
+}
 
 // WithCorrelationID stores correlationID in ctx.
 func WithCorrelationID(ctx context.Context, id string) context.Context {
@@ -24,6 +40,9 @@ func WithCorrelationID(ctx context.Context, id string) context.Context {
 
 // CorrelationIDFromContext retrieves correlationID from ctx.
 func CorrelationIDFromContext(ctx context.Context) string {
+	if meta, ok := ctx.Value(ctxKeyRequestMeta).(requestMeta); ok {
+		return meta.correlationID
+	}
 	v, _ := ctx.Value(ctxKeyCorrelationID).(string)
 	return v
 }
@@ -35,6 +54,9 @@ func WithClientIP(ctx context.Context, ip string) context.Context {
 
 // ClientIPFromContext retrieves resolved client IP from ctx.
 func ClientIPFromContext(ctx context.Context) string {
+	if meta, ok := ctx.Value(ctxKeyRequestMeta).(requestMeta); ok {
+		return meta.clientIP
+	}
 	v, _ := ctx.Value(ctxKeyClientIP).(string)
 	return v
 }
@@ -46,6 +68,9 @@ func WithTrustedProxy(ctx context.Context, trusted bool) context.Context {
 
 // TrustedProxyFromContext reports whether the request arrived via a trusted proxy.
 func TrustedProxyFromContext(ctx context.Context) bool {
+	if meta, ok := ctx.Value(ctxKeyRequestMeta).(requestMeta); ok {
+		return meta.trustedProxy
+	}
 	v, _ := ctx.Value(ctxKeyTrustedProxy).(bool)
 	return v
 }

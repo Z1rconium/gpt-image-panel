@@ -129,6 +129,25 @@ type GallerySearchRequest struct {
 	Direction            string
 }
 
+var gallerySearchAllowedFields = map[string]struct{}{
+	"prompt":                 {},
+	"model":                  {},
+	"preset":                 {},
+	"size":                   {},
+	"date_from":              {},
+	"date_to":                {},
+	"favorite":               {},
+	"mask_only":              {},
+	"collection_id":          {},
+	"page":                   {},
+	"page_size":              {},
+	"include_total_bytes":    {},
+	"include_counts":         {},
+	"include_filter_options": {},
+	"cursor":                 {},
+	"direction":              {},
+}
+
 // GalleryThumbnailStatusRequest mirrors GalleryThumbnailStatusRequest.
 type GalleryThumbnailStatusRequest struct {
 	IDs []string
@@ -218,25 +237,7 @@ func DecodeGallerySearchRequest(raw []byte) (GallerySearchRequest, *validate.Val
 		}
 	}
 
-	allowed := map[string]struct{}{
-		"prompt":                 {},
-		"model":                  {},
-		"preset":                 {},
-		"size":                   {},
-		"date_from":              {},
-		"date_to":                {},
-		"favorite":               {},
-		"mask_only":              {},
-		"collection_id":          {},
-		"page":                   {},
-		"page_size":              {},
-		"include_total_bytes":    {},
-		"include_counts":         {},
-		"include_filter_options": {},
-		"cursor":                 {},
-		"direction":              {},
-	}
-	validate.CheckAllowedFields(obj, allowed, nil, errs)
+	validate.CheckAllowedFields(obj, gallerySearchAllowedFields, nil, errs)
 	if errs.HasErrors() {
 		return GallerySearchRequest{}, errs
 	}

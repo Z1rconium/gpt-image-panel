@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/config"
@@ -182,26 +183,54 @@ type readChunk struct {
 	err  error
 }
 
-// bufferedJSONBodyKey carries the body-limit middleware's fully buffered JSON
-// request body down to the handler.
-type bufferedJSONBodyKey struct{}
+// bodyLimitStateKey carries the buffered JSON body and pre-verified config snapshot
+// in one context entry so BodyLimit does not stack multiple context values per request.
+type bodyLimitStateKey struct{}
+
+type bodyLimitState struct {
+	body        []byte
+	hasBody     bool
+	verifiedCfg *config.Config
+}
+
+var bodyReadBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, 32*1024)
+		return &b
+	},
+}
 
 // WithBufferedJSONBody records the already-read JSON request body on ctx so the
 // handler can decode it without copying the stream a second time.
 func WithBufferedJSONBody(ctx context.Context, body []byte) context.Context {
-	return context.WithValue(ctx, bufferedJSONBodyKey{}, body)
+	st, _ := ctx.Value(bodyLimitStateKey{}).(bodyLimitState)
+	st.body = body
+	st.hasBody = true
+	return context.WithValue(ctx, bodyLimitStateKey{}, st)
 }
 
 // BufferedJSONBody returns the body buffered by the body-limit middleware.
 func BufferedJSONBody(ctx context.Context) ([]byte, bool) {
-	body, ok := ctx.Value(bufferedJSONBodyKey{}).([]byte)
-	return body, ok
+	st, ok := ctx.Value(bodyLimitStateKey{}).(bodyLimitState)
+	if !ok || !st.hasBody {
+		return nil, false
+	}
+	return st.body, true
+}
+
+func verifiedAccessConfigFromContext(ctx context.Context) *config.Config {
+	st, ok := ctx.Value(bodyLimitStateKey{}).(bodyLimitState)
+	if !ok {
+		return nil
+	}
+	return st.verifiedCfg
 }
 
 func readBoundedJSONBody(
 	ctx context.Context,
 	w http.ResponseWriter,
 	body io.ReadCloser,
+	contentLength int64,
 	maxBytes int64,
 	idleTimeout time.Duration,
 	totalTimeout time.Duration,
@@ -220,18 +249,34 @@ func readBoundedJSONBody(
 	// Fast native path when underlying ResponseWriter supports SetReadDeadline.
 	if err := rc.SetReadDeadline(minTime(now.Add(idleTimeout), totalDeadline)); err == nil {
 		defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
+		bufPtr := bodyReadBufPool.Get().(*[]byte)
+		defer bodyReadBufPool.Put(bufPtr)
+		tmp := *bufPtr
+
 		var buf bytes.Buffer
-		tmp := make([]byte, 32*1024)
+		firstRead := true
 		for {
-			stepDeadline := minTime(time.Now().Add(idleTimeout), totalDeadline)
-			if !stepDeadline.After(time.Now()) {
-				return nil, http.StatusRequestTimeout, "Request body read timed out"
+			if !firstRead {
+				now = time.Now()
+				stepDeadline := minTime(now.Add(idleTimeout), totalDeadline)
+				if !stepDeadline.After(now) {
+					return nil, http.StatusRequestTimeout, "Request body read timed out"
+				}
+				_ = rc.SetReadDeadline(stepDeadline)
 			}
-			_ = rc.SetReadDeadline(stepDeadline)
+			firstRead = false
 			n, rerr := body.Read(tmp)
 			if n > 0 {
 				if int64(buf.Len()+n) > maxBytes {
 					return nil, http.StatusRequestEntityTooLarge, "Request body too large"
+				}
+				if buf.Len() == 0 && rerr == io.EOF {
+					out := make([]byte, n)
+					copy(out, tmp[:n])
+					return out, 0, ""
+				}
+				if buf.Cap() == 0 && contentLength > int64(n) && contentLength <= maxBytes && contentLength <= 64*1024 {
+					buf.Grow(int(contentLength))
 				}
 				buf.Write(tmp[:n])
 			}
@@ -256,7 +301,9 @@ func readBoundedJSONBody(
 	done := make(chan struct{})
 	go func() {
 		defer close(ch)
-		tmp := make([]byte, 32*1024)
+		bufPtr := bodyReadBufPool.Get().(*[]byte)
+		defer bodyReadBufPool.Put(bufPtr)
+		tmp := *bufPtr
 		for {
 			n, rerr := body.Read(tmp)
 			var cp []byte
@@ -276,6 +323,9 @@ func readBoundedJSONBody(
 	}()
 
 	var buf bytes.Buffer
+	if contentLength > 0 && contentLength <= maxBytes && contentLength <= 64*1024 {
+		buf.Grow(int(contentLength))
+	}
 	totalTimer := time.NewTimer(totalTimeout)
 	defer totalTimer.Stop()
 	idleTimer := time.NewTimer(idleTimeout)
@@ -358,15 +408,19 @@ func BodyLimit(cfgStore *config.Store, opts ...AccessControlOption) func(http.Ha
 				return
 			}
 
-			if jsonBody && needsAccessTokenForBodyLimit(cfg, path) && !hasValidAccessTokenForBodyLimit(cfg, r, acCfg.nowFn()) {
-				next.ServeHTTP(w, r)
-				return
+			var verifiedCfg *config.Config
+			if jsonBody && needsAccessTokenForBodyLimit(cfg, path) {
+				if !hasValidAccessTokenForBodyLimit(cfg, r, acCfg.nowFn()) {
+					next.ServeHTTP(w, r)
+					return
+				}
+				verifiedCfg = cfg
 			}
 
 			if jsonBody && r.Body != nil {
 				idle := time.Duration(cfg.RequestBodyIdleTimeoutSeconds * float64(time.Second))
 				total := time.Duration(cfg.RequestBodyTotalTimeoutSeconds * float64(time.Second))
-				buffered, errStatus, errDetail := readBoundedJSONBody(r.Context(), w, r.Body, maxBytes, idle, total)
+				buffered, errStatus, errDetail := readBoundedJSONBody(r.Context(), w, r.Body, r.ContentLength, maxBytes, idle, total)
 				if errStatus != 0 {
 					WriteBodyLimitError(w, errStatus, errDetail)
 					return
@@ -374,9 +428,19 @@ func BodyLimit(cfgStore *config.Store, opts ...AccessControlOption) func(http.Ha
 				_ = r.Body.Close()
 				r.Body = io.NopCloser(bytes.NewReader(buffered))
 				r.ContentLength = int64(len(buffered))
-				r = r.WithContext(WithBufferedJSONBody(r.Context(), buffered))
+				r = r.WithContext(context.WithValue(r.Context(), bodyLimitStateKey{}, bodyLimitState{
+					body:        buffered,
+					hasBody:     true,
+					verifiedCfg: verifiedCfg,
+				}))
 				next.ServeHTTP(w, r)
 				return
+			}
+
+			if verifiedCfg != nil {
+				r = r.WithContext(context.WithValue(r.Context(), bodyLimitStateKey{}, bodyLimitState{
+					verifiedCfg: verifiedCfg,
+				}))
 			}
 
 			if r.Body != nil {

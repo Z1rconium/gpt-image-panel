@@ -63,7 +63,11 @@ func (e *ValidationErrors) Detail() string {
 
 // DecodeJSONObject decodes a single JSON object using json.Number for exact integer parsing.
 func DecodeJSONObject(raw []byte) (map[string]any, error) {
-	dec := json.NewDecoder(bytes.NewReader(raw))
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) < 2 || trimmed[0] != '{' {
+		return nil, fmt.Errorf("expected JSON object")
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.UseNumber()
 	var obj map[string]any
 	if err := dec.Decode(&obj); err != nil {
@@ -72,9 +76,11 @@ func DecodeJSONObject(raw []byte) (map[string]any, error) {
 	if dec.More() {
 		return nil, fmt.Errorf("trailing tokens")
 	}
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
-		return nil, fmt.Errorf("trailing tokens")
+	if int(dec.InputOffset()) != len(trimmed) {
+		var extra any
+		if err := dec.Decode(&extra); err != io.EOF {
+			return nil, fmt.Errorf("trailing tokens")
+		}
 	}
 	if obj == nil {
 		return nil, fmt.Errorf("expected JSON object")

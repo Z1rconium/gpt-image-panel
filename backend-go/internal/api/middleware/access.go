@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"io"
 	"log/slog"
 	"net/http"
 	"regexp"
@@ -109,6 +110,16 @@ func (rw *headerHookResponseWriter) Flush() {
 	}
 }
 
+func (rw *headerHookResponseWriter) ReadFrom(src io.Reader) (int64, error) {
+	if !rw.wroteHeader {
+		rw.applyHooks(http.StatusOK)
+	}
+	if rf, ok := rw.w.(io.ReaderFrom); ok {
+		return rf.ReadFrom(src)
+	}
+	return io.Copy(rw.w, src)
+}
+
 // AccessControlOption configures optional behavior of AccessControl middleware.
 type AccessControlOption func(*accessControlConfig)
 
@@ -197,7 +208,7 @@ func AccessControl(cfgStore *config.Store, logger *slog.Logger, opts ...AccessCo
 				return
 			}
 
-			if cfg.AccessKey != "" && !IsAuthExempt(r.URL.Path) {
+			if cfg.AccessKey != "" && !IsAuthExempt(r.URL.Path) && verifiedAccessConfigFromContext(r.Context()) != cfg {
 				token := ""
 				if c, err := r.Cookie(cfg.AccessKeyCookieName); err == nil {
 					token = c.Value
@@ -214,10 +225,7 @@ func AccessControl(cfgStore *config.Store, logger *slog.Logger, opts ...AccessCo
 				}
 			}
 
-			ctx := WithCorrelationID(r.Context(), corrID)
-			ctx = WithClientIP(ctx, clientIP)
-			ctx = WithTrustedProxy(ctx, trustedProxy)
-			r = r.WithContext(ctx)
+			r = r.WithContext(WithRequestMeta(r.Context(), corrID, clientIP, trustedProxy))
 
 			hooked := &headerHookResponseWriter{
 				w:             w,

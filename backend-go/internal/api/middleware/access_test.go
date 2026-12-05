@@ -1,7 +1,9 @@
 package middleware
 
 import (
+	"bytes"
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -204,5 +206,52 @@ func TestAddScriptNonceBytesMatchesStringVersion(t *testing.T) {
 		if got != want {
 			t.Fatalf("byte/string nonce mismatch:\n want %q\n  got %q", want, got)
 		}
+	}
+}
+
+type spyReaderFromWriter struct {
+	header        http.Header
+	status        int
+	buf           bytes.Buffer
+	readFromCalls int
+}
+
+func newSpyReaderFromWriter() *spyReaderFromWriter {
+	return &spyReaderFromWriter{header: make(http.Header)}
+}
+
+func (s *spyReaderFromWriter) Header() http.Header         { return s.header }
+func (s *spyReaderFromWriter) WriteHeader(status int)      { s.status = status }
+func (s *spyReaderFromWriter) Write(p []byte) (int, error) { return s.buf.Write(p) }
+func (s *spyReaderFromWriter) ReadFrom(r io.Reader) (int64, error) {
+	s.readFromCalls++
+	return s.buf.ReadFrom(r)
+}
+
+func TestAccessControlForwardsReaderFrom(t *testing.T) {
+	t.Parallel()
+
+	cfg := baseTestConfig()
+	payload := []byte("image-bytes-payload")
+	h := AccessControl(config.NewStore(cfg), nil)(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "image/png")
+		w.Header().Set("Cache-Control", "public, max-age=86400")
+		if _, err := io.Copy(w, struct{ io.Reader }{bytes.NewReader(payload)}); err != nil {
+			t.Fatalf("io.Copy: %v", err)
+		}
+	}))
+
+	spy := newSpyReaderFromWriter()
+	req := httptest.NewRequest(http.MethodGet, "/api/image/test.png", nil)
+	h.ServeHTTP(spy, req)
+
+	if spy.readFromCalls != 1 {
+		t.Fatalf("readFromCalls=%d want 1", spy.readFromCalls)
+	}
+	if !bytes.Equal(spy.buf.Bytes(), payload) {
+		t.Fatalf("body=%q want %q", spy.buf.Bytes(), payload)
+	}
+	if spy.Header().Get("X-Correlation-ID") == "" {
+		t.Fatal("expected X-Correlation-ID header")
 	}
 }

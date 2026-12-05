@@ -65,10 +65,12 @@ func validateJSONBody(w http.ResponseWriter, r *http.Request, cfgStore *config.S
 		return raw, true
 	}
 	if ct := r.Header.Get("Content-Type"); ct != "" {
-		mediaType, _, _ := mime.ParseMediaType(ct)
-		if mediaType != "application/json" && !(strings.HasPrefix(mediaType, "application/") && strings.HasSuffix(mediaType, "+json")) {
-			writeRouteError(w, r, cfgStore, http.StatusUnprocessableEntity, "validation_error", "Input should be a valid dictionary or object to extract fields from", nil)
-			return nil, false
+		if ct != "application/json" && !strings.EqualFold(ct, "application/json; charset=utf-8") {
+			mediaType, _, _ := mime.ParseMediaType(ct)
+			if mediaType != "application/json" && !(strings.HasPrefix(mediaType, "application/") && strings.HasSuffix(mediaType, "+json")) {
+				writeRouteError(w, r, cfgStore, http.StatusUnprocessableEntity, "validation_error", "Input should be a valid dictionary or object to extract fields from", nil)
+				return nil, false
+			}
 		}
 	}
 	if !utf8.Valid(raw) {

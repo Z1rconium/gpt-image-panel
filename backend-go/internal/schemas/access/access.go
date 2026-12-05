@@ -16,6 +16,11 @@ type AccessStatusResponse struct {
 	TurnstileSiteKey *string `json:"turnstile_site_key"`
 }
 
+var accessAllowedFields = map[string]struct{}{
+	"access_key":      {},
+	"turnstile_token": {},
+}
+
 // DecodeAccessRequest strictly validates an AccessRequest JSON payload.
 func DecodeAccessRequest(raw []byte) (AccessRequest, *validate.ValidationErrors) {
 	errs := validate.NewJSONErrors(raw)
@@ -42,11 +47,7 @@ func DecodeAccessRequest(raw []byte) (AccessRequest, *validate.ValidationErrors)
 		}
 	}
 
-	allowed := map[string]struct{}{
-		"access_key":      {},
-		"turnstile_token": {},
-	}
-	validate.CheckAllowedFields(obj, allowed, nil, errs)
+	validate.CheckAllowedFields(obj, accessAllowedFields, nil, errs)
 	if errs.HasErrors() {
 		return AccessRequest{}, errs
 	}

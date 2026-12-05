@@ -117,3 +117,72 @@ func TestTextOnlyGZipBypassesSSEAndBinaryAndPaths(t *testing.T) {
 		}
 	}
 }
+
+func TestTextOnlyGZipReaderFromPassthroughAndCompressed(t *testing.T) {
+	t.Parallel()
+
+	mw := TextOnlyGZip(32)
+	payload := bytes.Repeat([]byte("binary-or-text-segment-"), 20)
+
+	for _, tc := range []struct {
+		name        string
+		status      int
+		contentType string
+		encoding    string
+	}{
+		{"zip_200", http.StatusOK, "application/zip", ""},
+		{"partial_206", http.StatusPartialContent, "text/plain", ""},
+		{"preencoded_br", http.StatusOK, "text/plain", "br"},
+	} {
+		h := mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", tc.contentType)
+			if tc.encoding != "" {
+				w.Header().Set("Content-Encoding", tc.encoding)
+			}
+			w.WriteHeader(tc.status)
+			if _, err := io.Copy(w, struct{ io.Reader }{bytes.NewReader(payload)}); err != nil {
+				t.Fatalf("%s: io.Copy: %v", tc.name, err)
+			}
+		}))
+
+		spy := newSpyReaderFromWriter()
+		req := httptest.NewRequest(http.MethodGet, "/response", nil)
+		req.Header.Set("Accept-Encoding", "gzip")
+		h.ServeHTTP(spy, req)
+
+		if spy.readFromCalls != 1 {
+			t.Fatalf("%s: readFromCalls=%d want 1", tc.name, spy.readFromCalls)
+		}
+		if !bytes.Equal(spy.buf.Bytes(), payload) {
+			t.Fatalf("%s: payload mismatch", tc.name)
+		}
+	}
+
+	// Compressible text stream using io.Copy must compress properly without infinite ReadFrom recursion.
+	h := mw(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		if _, err := io.Copy(w, struct{ io.Reader }{bytes.NewReader(payload)}); err != nil {
+			t.Fatalf("text io.Copy: %v", err)
+		}
+	}))
+	spy := newSpyReaderFromWriter()
+	req := httptest.NewRequest(http.MethodGet, "/response", nil)
+	req.Header.Set("Accept-Encoding", "gzip")
+	h.ServeHTTP(spy, req)
+
+	if spy.readFromCalls != 0 {
+		t.Fatalf("compressed response called ReadFrom %d times, want 0", spy.readFromCalls)
+	}
+	if spy.Header().Get("Content-Encoding") != "gzip" {
+		t.Fatalf("expected gzip Content-Encoding, got %q", spy.Header().Get("Content-Encoding"))
+	}
+	zr, err := gzip.NewReader(bytes.NewReader(spy.buf.Bytes()))
+	if err != nil {
+		t.Fatalf("gzip.NewReader: %v", err)
+	}
+	decoded, err := io.ReadAll(zr)
+	_ = zr.Close()
+	if err != nil || !bytes.Equal(decoded, payload) {
+		t.Fatalf("compressed payload mismatch: err=%v", err)
+	}
+}

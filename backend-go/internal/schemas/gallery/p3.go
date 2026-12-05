@@ -305,6 +305,18 @@ func DecodeGalleryFavoriteRequest(raw []byte) (GalleryFavoriteRequest, *validate
 	return req, nil
 }
 
+var selectionFilterAllowedFields = map[string]struct{}{
+	"prompt":        {},
+	"model":         {},
+	"preset":        {},
+	"size":          {},
+	"date_from":     {},
+	"date_to":       {},
+	"favorite":      {},
+	"mask_only":     {},
+	"collection_id": {},
+}
+
 func decodeSelectionFilterObject(obj map[string]any, prefix []string, errs *validate.ValidationErrors) GallerySelectionFilterRequest {
 	var f GallerySelectionFilterRequest
 	optStr := func(key string, maxLen int, target **string) {
@@ -338,18 +350,7 @@ func decodeSelectionFilterObject(obj map[string]any, prefix []string, errs *vali
 			f.MaskOnly = &b
 		}
 	}
-	allowed := map[string]struct{}{
-		"prompt":        {},
-		"model":         {},
-		"preset":        {},
-		"size":          {},
-		"date_from":     {},
-		"date_to":       {},
-		"favorite":      {},
-		"mask_only":     {},
-		"collection_id": {},
-	}
-	validate.CheckAllowedFields(obj, allowed, prefix, errs)
+	validate.CheckAllowedFields(obj, selectionFilterAllowedFields, prefix, errs)
 	return f
 }
 

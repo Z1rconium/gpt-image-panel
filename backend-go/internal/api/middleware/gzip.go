@@ -2,6 +2,7 @@ package middleware
 
 import (
 	"bytes"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -103,12 +104,29 @@ var gzipBufferPool = sync.Pool{
 	New: func() any { return new(bytes.Buffer) },
 }
 
+type writerOnly struct {
+	io.Writer
+}
+
 func (g *gzipResponseWriter) Header() http.Header {
 	return g.w.Header()
 }
 
 func (g *gzipResponseWriter) Unwrap() http.ResponseWriter {
 	return g.w
+}
+
+func (g *gzipResponseWriter) ReadFrom(src io.Reader) (int64, error) {
+	if !g.wroteHeader {
+		g.WriteHeader(http.StatusOK)
+	}
+	if g.mode == gzipModePassthrough {
+		if rf, ok := g.w.(io.ReaderFrom); ok {
+			return rf.ReadFrom(src)
+		}
+		return io.Copy(writerOnly{g.w}, src)
+	}
+	return io.Copy(writerOnly{g}, src)
 }
 
 func (g *gzipResponseWriter) shouldBypassHeaders(statusCode int) bool {
