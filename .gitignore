@@ -74,3 +74,8 @@ backend-go/internal/api/frontendembed/dist/*
 
 # Trellis merge driver config (local tooling)
 /.gitattributes
+
+# Benchmark output and the per-ref worktrees bench/run-bench.sh creates
+/bench/.out/
+/bench/.worktrees/
+/bench/loadgen/loadgen
