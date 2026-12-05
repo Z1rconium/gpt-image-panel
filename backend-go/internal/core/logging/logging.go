@@ -62,10 +62,6 @@ func NewHourlyRotatingWriter(dir, baseName string, retentionHours int) *HourlyRo
 	return w
 }
 
-func (w *HourlyRotatingWriter) hourKey(t time.Time) string {
-	return t.Local().Format("2006-01-02_15")
-}
-
 func (w *HourlyRotatingWriter) pruneExpired() {
 	cutoff := w.nowFn().Add(-time.Duration(w.retentionHours) * time.Hour)
 	matches, err := filepath.Glob(filepath.Join(w.dir, "*.log*"))

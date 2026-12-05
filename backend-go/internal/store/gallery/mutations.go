@@ -969,23 +969,6 @@ func writeTempImageFile(cfg *config.Config, imgBytes []byte, filename string) (t
 	return tmpName, target, nil
 }
 
-func saveImportTempImage(cfg *config.Config, imgBytes []byte, filename string) (tmpPath, outFmt string, w, h int, err error) {
-	maxSVGBytes := max(1, cfg.MaxFileSizeMB) * 1024 * 1024
-	maxPixels := int64(cfg.MaxImagePixels)
-	if maxPixels <= 0 {
-		maxPixels = 100_000_000
-	}
-	outFmt, w, h, err = imaging.ImageDimensionMetadata(imgBytes, filename, maxSVGBytes, maxPixels)
-	if err != nil {
-		return "", "", 0, 0, err
-	}
-	tmpName, _, err := writeTempImageFile(cfg, imgBytes, filename)
-	if err != nil {
-		return "", "", 0, 0, err
-	}
-	return tmpName, outFmt, w, h, nil
-}
-
 // ImportGalleryEntries writes validated archive records to disk and SQLite in batches of 50,
 // updating imageIDMap with old->new gallery entry IDs for collection restoration.
 func (s *Store) ImportGalleryEntries(ctx context.Context, records []ImportRecord, imageIDMap map[string]string) (int, error) {
