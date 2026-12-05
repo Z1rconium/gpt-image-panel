@@ -111,30 +111,82 @@ func redactURLMatch(raw string) string {
 	return MaskURL(raw, "[REDACTED]", "[REDACTED_URL]", false, false) + trailing
 }
 
+func asciiFoldEqualAt(s string, offset int, lowerNeedle string) bool {
+	for i := 0; i < len(lowerNeedle); i++ {
+		c := s[offset+i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c != lowerNeedle[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func containsASCIIFold(s, lowerNeedle string) bool {
+	n := len(lowerNeedle)
+	if n == 0 {
+		return true
+	}
+	if len(s) < n {
+		return false
+	}
+	first := lowerNeedle[0]
+	limit := len(s) - n
+	for i := 0; i <= limit; i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
+		}
+		if c == first && asciiFoldEqualAt(s, i, lowerNeedle) {
+			return true
+		}
+	}
+	return false
+}
+
 // RedactSensitiveText scrubs explicit secret values, URL credentials/queries, auth headers, and credential pairs.
 func RedactSensitiveText(value string, secretValues ...string) string {
 	text := value
-	if len(secretValues) > 0 {
+	switch len(secretValues) {
+	case 0:
+	case 1:
+		if s := secretValues[0]; s != "" {
+			text = strings.ReplaceAll(text, s, "[REDACTED]")
+		}
+	default:
 		filtered := make([]string, 0, len(secretValues))
 		for _, s := range secretValues {
 			if s != "" {
 				filtered = append(filtered, s)
 			}
 		}
-		sort.SliceStable(filtered, func(i, j int) bool {
-			return len(filtered[i]) > len(filtered[j])
-		})
+		if len(filtered) > 1 {
+			sort.SliceStable(filtered, func(i, j int) bool {
+				return len(filtered[i]) > len(filtered[j])
+			})
+		}
 		for _, s := range filtered {
 			text = strings.ReplaceAll(text, s, "[REDACTED]")
 		}
 	}
 
-	lowered := strings.ToLower(text)
 	hasHint := false
 	for _, hint := range redactionHints {
-		if strings.Contains(lowered, hint) {
+		if containsASCIIFold(text, hint) {
 			hasHint = true
 			break
+		}
+	}
+	// Preserve Unicode simple case-folding equivalence for long s (U+017F) and Kelvin sign (U+212A).
+	if !hasHint && (strings.Contains(text, "\xc5\xbf") || strings.Contains(text, "\xe2\x84\xaa")) {
+		lowered := strings.ToLower(text)
+		for _, hint := range redactionHints {
+			if strings.Contains(lowered, hint) {
+				hasHint = true
+				break
+			}
 		}
 	}
 	if !hasHint {

@@ -38,6 +38,8 @@ type HourlyRotatingWriter struct {
 	nowFn          func() time.Time
 	file           *os.File
 	currentHour    string
+	hourStartUnix  int64
+	hourEndUnix    int64
 	disabled       bool
 }
 
@@ -85,7 +87,12 @@ func (w *HourlyRotatingWriter) ensureOpenLocked(now time.Time) error {
 	if w.disabled {
 		return nil
 	}
-	hour := w.hourKey(now)
+	unixNow := now.Unix()
+	if w.file != nil && unixNow >= w.hourStartUnix && unixNow < w.hourEndUnix {
+		return nil
+	}
+	localNow := now.Local()
+	hour := localNow.Format("2006-01-02_15")
 	if w.file != nil && w.currentHour == hour {
 		return nil
 	}
@@ -93,6 +100,7 @@ func (w *HourlyRotatingWriter) ensureOpenLocked(now time.Time) error {
 		prevHour := w.currentHour
 		_ = w.file.Close()
 		w.file = nil
+		w.hourStartUnix, w.hourEndUnix = 0, 0
 		if prevHour != "" {
 			rotated := fmt.Sprintf("%s.%s", w.filename, prevHour)
 			_ = os.Rename(w.filename, rotated)
@@ -106,6 +114,14 @@ func (w *HourlyRotatingWriter) ensureOpenLocked(now time.Time) error {
 	}
 	w.file = f
 	w.currentHour = hour
+	start := time.Date(localNow.Year(), localNow.Month(), localNow.Day(), localNow.Hour(), 0, 0, 0, localNow.Location())
+	next := start.Add(time.Hour)
+	if start.Unix()+3600 == next.Unix() && next.Format("2006-01-02_15") != hour {
+		w.hourStartUnix = start.Unix()
+		w.hourEndUnix = next.Unix()
+	} else {
+		w.hourStartUnix, w.hourEndUnix = 0, 0
+	}
 	return nil
 }
 
@@ -129,6 +145,7 @@ func (w *HourlyRotatingWriter) Close() error {
 	if w.file != nil {
 		err := w.file.Close()
 		w.file = nil
+		w.hourStartUnix, w.hourEndUnix = 0, 0
 		return err
 	}
 	return nil

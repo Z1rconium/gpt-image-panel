@@ -84,10 +84,7 @@ func detectCgroupCPUQuota(cgroupRoot string, hostCPUs int) (int, bool) {
 			quota, qErr := strconv.ParseInt(fields[0], 10, 64)
 			period, pErr := strconv.ParseInt(fields[1], 10, 64)
 			if qErr == nil && pErr == nil && quota > 0 && period > 0 {
-				procs := int(quota / period)
-				if procs < 1 {
-					procs = 1
-				}
+				procs := int(1 + (quota-1)/period)
 				if procs > hostCPUs {
 					procs = hostCPUs
 				}
@@ -103,10 +100,7 @@ func detectCgroupCPUQuota(cgroupRoot string, hostCPUs int) (int, bool) {
 		quota, qErr := strconv.ParseInt(qRaw, 10, 64)
 		period, pErr := strconv.ParseInt(pRaw, 10, 64)
 		if qErr == nil && pErr == nil && quota > 0 && period > 0 {
-			procs := int(quota / period)
-			if procs < 1 {
-				procs = 1
-			}
+			procs := int(1 + (quota-1)/period)
 			if procs > hostCPUs {
 				procs = hostCPUs
 			}

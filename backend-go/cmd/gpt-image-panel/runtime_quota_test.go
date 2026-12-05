@@ -98,3 +98,33 @@ func TestApplyContainerRuntimeQuotasV1AndOverrides(t *testing.T) {
 		t.Fatalf("v1 fallback got mem=%d procs=%d want mem=%d procs=1", mem, procs, wantMem)
 	}
 }
+
+func TestReadCgroupCPUQuotaCeiling(t *testing.T) {
+	v2Root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(v2Root, "cpu.max"), []byte("150000 100000\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if procs, ok := detectCgroupCPUQuota(v2Root, 8); !ok || procs != 2 {
+		t.Fatalf("v2 1.5 CPU got procs=%d ok=%v want 2, true", procs, ok)
+	}
+	if err := os.WriteFile(filepath.Join(v2Root, "cpu.max"), []byte("50000 100000\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if procs, ok := detectCgroupCPUQuota(v2Root, 8); !ok || procs != 1 {
+		t.Fatalf("v2 0.5 CPU got procs=%d ok=%v want 1, true", procs, ok)
+	}
+
+	v1Root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(v1Root, "cpu"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(v1Root, "cpu", "cpu.cfs_quota_us"), []byte("150000\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(v1Root, "cpu", "cpu.cfs_period_us"), []byte("100000\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if procs, ok := detectCgroupCPUQuota(v1Root, 8); !ok || procs != 2 {
+		t.Fatalf("v1 1.5 CPU got procs=%d ok=%v want 2, true", procs, ok)
+	}
+}

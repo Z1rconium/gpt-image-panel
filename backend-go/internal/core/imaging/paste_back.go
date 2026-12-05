@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"math"
 	"os"
+	"runtime"
+	"sync"
 )
 
 const (
@@ -160,15 +162,49 @@ func PasteBackBytes(resultBytes, primaryBytes, maskBytes []byte, opts PasteBackO
 	if hasAlpha {
 		bands = 4
 	}
-	outPixels := make([]byte, w*h*bands)
-	for i := 0; i < w*h; i++ {
-		m := uint32(compositeMask[i])
-		inv := 255 - m
-		for c := 0; c < bands; c++ {
-			r := uint32(result.RGBA[i*4+c])
-			p := uint32(primary.RGBA[i*4+c])
-			outPixels[i*bands+c] = byte((r*m + p*inv + 127) / 255)
+	pixels := w * h
+	outPixels := make([]byte, pixels*bands)
+	compositeRange := func(startPx, endPx int) {
+		for i := startPx; i < endPx; i++ {
+			srcIdx := i * 4
+			dstIdx := i * bands
+			m := compositeMask[i]
+			if m == 0 {
+				copy(outPixels[dstIdx:dstIdx+bands], primary.RGBA[srcIdx:srcIdx+bands])
+				continue
+			}
+			if m == 255 {
+				copy(outPixels[dstIdx:dstIdx+bands], result.RGBA[srcIdx:srcIdx+bands])
+				continue
+			}
+			mu := uint32(m)
+			inv := 255 - mu
+			for c := 0; c < bands; c++ {
+				r := uint32(result.RGBA[srcIdx+c])
+				p := uint32(primary.RGBA[srcIdx+c])
+				outPixels[dstIdx+c] = byte((r*mu + p*inv + 127) / 255)
+			}
 		}
+	}
+	if pixels >= 262144 {
+		workers := min(runtime.GOMAXPROCS(0), 8)
+		if workers > 1 {
+			var wg sync.WaitGroup
+			chunk := (pixels + workers - 1) / workers
+			for start := 0; start < pixels; start += chunk {
+				end := min(pixels, start+chunk)
+				wg.Add(1)
+				go func(s, e int) {
+					defer wg.Done()
+					compositeRange(s, e)
+				}(start, end)
+			}
+			wg.Wait()
+		} else {
+			compositeRange(0, pixels)
+		}
+	} else {
+		compositeRange(0, pixels)
 	}
 
 	imgFmt := origFmt
@@ -245,16 +281,23 @@ func maxFilterGray(src []byte, w, h, radius int) []byte {
 
 func resizeBilinearRGBFromRGBA(rgba []byte, sw, sh, dw, dh int) []byte {
 	dst := make([]byte, dw*dh*3)
+	x0s := make([]int, dw)
+	x1s := make([]int, dw)
+	wxs := make([]float64, dw)
+	for x := 0; x < dw; x++ {
+		fx := math.Max(0, (float64(x)+0.5)*float64(sw)/float64(dw)-0.5)
+		x0 := int(math.Floor(fx))
+		x0s[x] = x0
+		x1s[x] = min(sw-1, x0+1)
+		wxs[x] = fx - float64(x0)
+	}
 	for y := 0; y < dh; y++ {
 		fy := math.Max(0, (float64(y)+0.5)*float64(sh)/float64(dh)-0.5)
 		y0 := int(math.Floor(fy))
 		y1 := min(sh-1, y0+1)
 		wy := fy - float64(y0)
 		for x := 0; x < dw; x++ {
-			fx := math.Max(0, (float64(x)+0.5)*float64(sw)/float64(dw)-0.5)
-			x0 := int(math.Floor(fx))
-			x1 := min(sw-1, x0+1)
-			wx := fx - float64(x0)
+			x0, x1, wx := x0s[x], x1s[x], wxs[x]
 			i00, i10, i01, i11 := (y0*sw+x0)*4, (y0*sw+x1)*4, (y1*sw+x0)*4, (y1*sw+x1)*4
 			outIdx := (y*dw + x) * 3
 			for c := 0; c < 3; c++ {

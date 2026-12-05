@@ -227,6 +227,15 @@ func resolvedDirOr(resolved, raw string) string {
 	return root
 }
 
+// ResolvedMediaDirs returns the canonical images and thumbnails roots from cfg
+// without re-running filepath.EvalSymlinks on every request.
+func ResolvedMediaDirs(cfg *config.Config) (imagesDir, thumbsDir string) {
+	if cfg == nil {
+		return "", ""
+	}
+	return resolvedDirOr(cfg.ResolvedImagesDir, cfg.ImagesDir), resolvedDirOr(cfg.ResolvedThumbnailsDir, cfg.ThumbnailsDir)
+}
+
 // SafeImagePathForConfig is SafeImagePath using the snapshot's resolved images dir.
 func SafeImagePathForConfig(cfg *config.Config, filename string) (string, bool) {
 	root := resolvedDirOr(cfg.ResolvedImagesDir, cfg.ImagesDir)
@@ -235,6 +244,19 @@ func SafeImagePathForConfig(cfg *config.Config, filename string) (string, bool) 
 	}
 	p, ok, _ := SafePathInResolvedDir(root, filename, ImageFileExtensions)
 	return p, ok
+}
+
+// SafeImageFileForConfig validates filename against the resolved images dir and
+// reports whether the resolved target is a regular file in a single stat pass.
+func SafeImageFileForConfig(cfg *config.Config, filename string) (string, bool, bool) {
+	if cfg == nil {
+		return "", false, false
+	}
+	root := resolvedDirOr(cfg.ResolvedImagesDir, cfg.ImagesDir)
+	if root == "" {
+		return "", false, false
+	}
+	return SafePathInResolvedDir(root, filename, ImageFileExtensions)
 }
 
 // SafeThumbnailPathForConfig is SafeThumbnailPath using the snapshot's resolved
@@ -327,10 +349,16 @@ func MediaURLsForValidatedFilename(cfg *config.Config, filename string, now time
 	if u, ok := imageURLForSafeFilename(cfg, filename, now); ok {
 		imgURLPtr = &u
 	}
-	if thumbName, ok := ThumbnailFilenameForImage(filename); ok {
-		if u, ok := thumbnailURLForSafeFilename(cfg, filename, thumbName, now); ok {
-			thumbURLPtr = &u
+	if cfg.PublicThumbnailBaseURL != "" {
+		if thumbName, ok := ThumbnailFilenameForImage(filename); ok {
+			if u, ok := thumbnailURLForSafeFilename(cfg, filename, thumbName, now); ok {
+				thumbURLPtr = &u
+			}
 		}
+	} else {
+		// Relative /api/thumb/{filename} URLs do not embed the thumbnail hash; filename is already validated.
+		u := "/api/thumb/" + cdn.QuotePathSegment(filename)
+		thumbURLPtr = &u
 	}
 	return imgURLPtr, thumbURLPtr
 }

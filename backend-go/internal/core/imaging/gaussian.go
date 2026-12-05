@@ -18,6 +18,7 @@ static void blur_gray(const uint8_t *src, uint8_t *dst, float *horizontal, float
 		}
 		row_groups[y] = y;
 		float *out = horizontal + (size_t)y * width;
+		memset(out, 0, (size_t)width * sizeof(*out));
 		for (int k = -radius; k <= radius; k++) {
 			float weight = kernel[k + radius];
 			int first = k < 0 ? -k : 0;
@@ -68,8 +69,23 @@ import "C"
 
 import (
 	"math"
+	"sync"
 	"unsafe"
 )
+
+const maxPooledGaussianHorizElems = 4 * 1024 * 1024
+
+var gaussianHorizPool sync.Pool
+
+func acquireGaussianHorizBuf(n int) ([]float32, bool) {
+	if n > maxPooledGaussianHorizElems {
+		return make([]float32, n), false
+	}
+	if pooled, ok := gaussianHorizPool.Get().(*[]float32); ok && pooled != nil && cap(*pooled) >= n {
+		return (*pooled)[:n], true
+	}
+	return make([]float32, n), true
+}
 
 func gaussianBlurGray(src []byte, w, h int, radius float64) []byte {
 	dst := make([]byte, len(src))
@@ -92,7 +108,12 @@ func gaussianBlurGray(src []byte, w, h int, radius float64) []byte {
 
 	// Accumulate each coefficient across contiguous rows so the compiler can
 	// vectorize both passes. Keep the coefficient order and clamp at both edges.
-	horizontal := make([]float32, len(src))
+	horizontal, shouldPool := acquireGaussianHorizBuf(len(src))
+	if shouldPool {
+		defer func(buf []float32) {
+			gaussianHorizPool.Put(&buf)
+		}(horizontal)
+	}
 	row := make([]float32, w)
 	rowGroups := make([]C.int, h)
 	C.blur_gray(

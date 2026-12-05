@@ -31,31 +31,31 @@ func RemoveChromaBackground(imageBytes []byte, mode string, maxPixels int64) ([]
 		return min(r, b) >= minDom && g <= maxOther && min(r, b)-g >= minDelta
 	}
 
-	edgeSeen := make(map[int]bool, 2*(w+h))
-	var edgePts [][2]int
-	addEdge := func(x, y int) {
-		idx := y*w + x
-		if !edgeSeen[idx] {
-			edgeSeen[idx] = true
-			edgePts = append(edgePts, [2]int{x, y})
+	totalEdge := 0
+	var seeds [][2]int
+	checkBorder := func(x, y int) {
+		totalEdge++
+		if matches(x, y, true) {
+			seeds = append(seeds, [2]int{x, y})
 		}
 	}
 	for x := 0; x < w; x++ {
-		addEdge(x, 0)
-		addEdge(x, h-1)
+		checkBorder(x, 0)
 	}
-	for y := 0; y < h; y++ {
-		addEdge(0, y)
-		addEdge(w-1, y)
-	}
-
-	var seeds [][2]int
-	for _, pt := range edgePts {
-		if matches(pt[0], pt[1], true) {
-			seeds = append(seeds, pt)
+	if h > 1 {
+		for x := 0; x < w; x++ {
+			checkBorder(x, h-1)
 		}
 	}
-	if len(seeds) < max(1, int(float64(len(edgePts))*0.05)) {
+	if h > 2 && w > 0 {
+		for y := 1; y < h-1; y++ {
+			checkBorder(0, y)
+			if w > 1 {
+				checkBorder(w-1, y)
+			}
+		}
+	}
+	if len(seeds) < max(1, int(float64(totalEdge)*0.05)) {
 		return imageBytes, "not_detected", nil
 	}
 
@@ -112,16 +112,15 @@ func RemoveChromaBackground(imageBytes []byte, mode string, maxPixels int64) ([]
 		}
 	}
 	blurredAlpha := gaussianBlurGray(rawMask, w, h, 0.8)
-	outRGBA := make([]byte, len(rgba))
-	copy(outRGBA, rgba)
+	// DecodeRGBA returns an unshared pixel slice, so modulate alpha in place.
 	for i := 0; i < w*h; i++ {
-		origA := uint32(outRGBA[i*4+3])
+		origA := uint32(rgba[i*4+3])
 		maskA := uint32(blurredAlpha[i])
 		// Pillow ImageChops.multiply scaling: (a * b) / 255 rounded
-		outRGBA[i*4+3] = byte((origA*maskA + 127) / 255)
+		rgba[i*4+3] = byte((origA*maskA + 127) / 255)
 	}
 
-	outPNG, err := EncodeRaster(outRGBA, w, h, 4, "png", 6, false, nil)
+	outPNG, err := EncodeRaster(rgba, w, h, 4, "png", 6, false, nil)
 	if err != nil {
 		return nil, "", err
 	}
