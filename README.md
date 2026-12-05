@@ -104,13 +104,14 @@ docker run -d --name gpt-image-panel \
   gpt-image-panel
 ```
 
-The multi-stage image compiles the frontend bundle and a CGO-enabled Go binary with libvips and SQLite FTS5. Release images are built and pushed from a workstation, not from CI: `deploy/docker-release.sh --push --promote-latest` builds `linux/amd64` and `linux/arm64` on the persistent builder from `deploy/buildx-builder.sh` and pushes `${IMAGE}:${TAG}` (`TAG` from `VERSION`) plus `:latest`; `--local` loads a single-arch image into the local daemon instead. If Docker Hub is slow, override the base images:
+The multi-stage image compiles the frontend bundle and a CGO-enabled Go binary with libvips and SQLite FTS5. The runtime is Alpine (musl) with only the loaders this service can reach: `vips-heif` (HEIC/HEIF/AVIF), `vips-magick` plus ImageMagick's coder modules (BMP/ICO) and librsvg (SVG). Release images are built and pushed from a workstation, not from CI: `deploy/docker-release.sh --push --promote-latest` builds `linux/amd64` and `linux/arm64` on the persistent builder from `deploy/buildx-builder.sh` and pushes `${IMAGE}:${TAG}` (`TAG` from `VERSION`) plus `:latest`; `--local` loads a single-arch image into the local daemon instead. Because musl has no Debian-style cross toolchain, the Go stage compiles on the target platform, so an arm64 release from an amd64 host is emulated: attach a native arm64 node (`REMOTE_ENDPOINT=ssh://… deploy/buildx-builder.sh`) for native speed. If Docker Hub or the Alpine CDN is slow, override the base images and mirror:
 
 ```bash
 docker build \
-  --build-arg GO_BASE_IMAGE=docker.m.daocloud.io/library/golang:1.24-bookworm \
-  --build-arg RUNTIME_BASE_IMAGE=docker.m.daocloud.io/library/debian:bookworm-slim \
+  --build-arg GO_BASE_IMAGE=docker.m.daocloud.io/library/golang:1.24-alpine \
+  --build-arg RUNTIME_BASE_IMAGE=docker.m.daocloud.io/library/alpine:3.23 \
   --build-arg NODE_BASE_IMAGE=docker.m.daocloud.io/library/node:24-alpine \
+  --build-arg APK_MIRROR=mirrors.tuna.tsinghua.edu.cn \
   -t gpt-image-panel .
 ```
 

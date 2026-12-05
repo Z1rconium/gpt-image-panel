@@ -9,7 +9,7 @@ TAG="${TAG:-$(tr -d '\r\n' < VERSION)}"
 VCS_REF="${VCS_REF:-$(git rev-parse HEAD)}"
 BUILDER="${BUILDER:-gpt-image-linux-builder}"
 PLATFORMS="${PLATFORMS:-}"
-APT_MIRROR="${APT_MIRROR:-}"
+APK_MIRROR="${APK_MIRROR:-${APT_MIRROR:-}}"
 GOPROXY="${GOPROXY:-}"
 GO_PGO="${GO_PGO:-auto}"
 EMBED_FRONTEND="${EMBED_FRONTEND:-true}"
@@ -36,7 +36,7 @@ Options:
   --tag <tag>           Image tag (default: VERSION file)
   --builder <name>      Buildx builder name (default: gpt-image-linux-builder)
   --platforms <csv>     Override bake target platforms (e.g. linux/amd64)
-  --apt-mirror <host>   Debian APT mirror host (e.g. mirrors.tuna.tsinghua.edu.cn)
+  --apk-mirror <host>   Alpine APK mirror host (e.g. mirrors.tuna.tsinghua.edu.cn)
   --go-proxy <url>      Go module proxy URL (e.g. https://goproxy.cn,direct)
   --pgo <auto|off>      Go PGO mode (default: auto)
   --embed-frontend <bool>
@@ -64,7 +64,7 @@ while [[ $# -gt 0 ]]; do
     --tag) TAG="$2"; shift 2 ;;
     --builder) BUILDER="$2"; shift 2 ;;
     --platforms) PLATFORMS="$2"; shift 2 ;;
-    --apt-mirror) APT_MIRROR="$2"; shift 2 ;;
+    --apk-mirror|--apt-mirror) APK_MIRROR="$2"; shift 2 ;;
     --go-proxy) GOPROXY="$2"; shift 2 ;;
     --pgo) GO_PGO="$2"; shift 2 ;;
     --embed-frontend) EMBED_FRONTEND="$2"; shift 2 ;;
@@ -157,7 +157,7 @@ run_bake() {
     "GO_PGO=$GO_PGO"
     "EMBED_FRONTEND=$EMBED_FRONTEND"
     "LOCAL_COMPRESSION=$LOCAL_COMPRESSION"
-    "APT_MIRROR=$APT_MIRROR"
+    "APK_MIRROR=$APK_MIRROR"
     "GOPROXY=$GOPROXY"
     "IMAGE=$IMAGE"
   )
@@ -315,7 +315,7 @@ if [[ "$DRY_RUN" == "true" ]]; then
   TARGET=$BAKE_TARGET
   IMAGE_REF=$IMAGE_REF
   PLATFORMS=${PLATFORMS:-<target default>}
-  APT_MIRROR=${APT_MIRROR:-<default>}
+  APK_MIRROR=${APK_MIRROR:-<default>}
   GOPROXY=${GOPROXY:-<default>}
   GO_PGO=$GO_PGO
   EMBED_FRONTEND=$EMBED_FRONTEND

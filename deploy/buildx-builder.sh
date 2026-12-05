@@ -8,8 +8,10 @@
 # The local node is created with deploy/buildkitd.toml (raised cache-mount GC
 # limits). When REMOTE_ENDPOINT is set, each node is pinned to its native
 # platform so `docker buildx bake release` builds both platforms natively;
-# when omitted, the local node keeps full host+QEMU multi-platform support so a
-# single machine can build both `linux/amd64` and `linux/arm64`.
+# when omitted, the local node keeps full host+QEMU multi-platform support. The
+# Alpine (musl) runtime has no cross C toolchain, so the Go stage compiles on
+# the target platform: publishing arm64 from an amd64-only builder emulates the
+# whole CGO build, which is several times slower than a native arm64 node.
 set -eu
 
 BUILDER=${BUILDER:-gpt-image-linux-builder}

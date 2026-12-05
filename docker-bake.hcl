@@ -45,7 +45,7 @@ variable "EMBED_FRONTEND" {
   default = "true"
 }
 
-variable "APT_MIRROR" {
+variable "APK_MIRROR" {
   default = ""
 }
 
@@ -65,7 +65,7 @@ target "_common" {
     VCS_REF        = VCS_REF
     GO_PGO         = GO_PGO
     EMBED_FRONTEND = EMBED_FRONTEND
-    APT_MIRROR     = APT_MIRROR
+    APK_MIRROR     = APK_MIRROR
     GOPROXY        = GOPROXY
   }
   # Attestation manifests would show up as unknown/unknown platforms on GHCR.
