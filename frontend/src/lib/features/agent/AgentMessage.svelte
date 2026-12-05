@@ -100,7 +100,7 @@
       <p class="sr-only">{$t.agent.agent}</p>
       {#each groups as group (group.key)}
         {#if group.kind === 'text'}
-          <AgentMarkdown text={withAgentCitations(group.block.text, group.block.id, sources)} />
+          <AgentMarkdown text={withAgentCitations(group.block.text, group.block.id, sources)} streaming={message.status === 'streaming'} />
         {:else if group.kind === 'batch'}
           {#if group.block.status === 'ready' && group.block.items.length}
             <details class="rounded-md border border-stone-200 px-3 py-2 text-xs text-stone-600 dark:border-zinc-800 dark:text-zinc-400">

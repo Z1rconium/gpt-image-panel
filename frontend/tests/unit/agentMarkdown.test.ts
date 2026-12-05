@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { renderAgentMarkdown, safeAgentUrl, withAgentCitations } from '$lib/utils/agentMarkdown';
+import { renderAgentMarkdown, safeAgentUrl, splitStreamingMarkdown, withAgentCitations } from '$lib/utils/agentMarkdown';
 
 describe('Agent Markdown', () => {
   it('renders lists, tables, code and links, including an unfinished fence', () => {
@@ -38,5 +38,30 @@ describe('Agent Markdown', () => {
     expect(html.match(/<li>/g)).toHaveLength(2000);
     expect(html).toContain('unfinished');
     expect(html).not.toContain('<script>');
+  });
+
+  it('splits streaming markdown at safe top-level boundaries while keeping fences and loose lists intact', () => {
+    const first = 'First paragraph '.repeat(12).trim();
+    const second = 'Second paragraph '.repeat(12).trim();
+    const multiPara = `${first}\n\n${second}`;
+    const paraSplit = splitStreamingMarkdown(multiPara);
+    expect(paraSplit.settled).toEqual([`${first}\n\n`]);
+    expect(paraSplit.tail).toBe(second);
+
+    const openFence = `${'Intro paragraph '.repeat(10).trim()}\n\n\`\`\`ts\nconst a = 1;\n\n${'const b = 2;\n'.repeat(20)}`;
+    const openFenceSplit = splitStreamingMarkdown(openFence);
+    expect(openFenceSplit.settled).toHaveLength(1);
+    expect(openFenceSplit.tail.startsWith('```ts\n')).toBe(true);
+
+    const closedFence = `${'```ts\nconst a = 1;\n\nconst b = 2;\n```\n\n'}${'After fence paragraph '.repeat(10).trim()}`;
+    const closedFenceSplit = splitStreamingMarkdown(closedFence);
+    expect(closedFenceSplit.settled).toEqual(['```ts\nconst a = 1;\n\nconst b = 2;\n```\n\n']);
+
+    const looseList = `- item one ${'word '.repeat(25)}\n\n- item two ${'word '.repeat(25)}\n\nAfter list ${'tail '.repeat(30).trim()}`;
+    const listSplit = splitStreamingMarkdown(looseList);
+    expect(listSplit.settled).toHaveLength(1);
+    expect(listSplit.settled[0]).toContain('- item one');
+    expect(listSplit.settled[0]).toContain('- item two');
+    expect(listSplit.tail.startsWith('After list')).toBe(true);
   });
 });
