@@ -134,8 +134,8 @@ target "local" {
 
 // Single-platform cross-compiled arm64 image loaded locally for QEMU verification:
 //   docker buildx bake --load local-arm64
-// The CGO compile itself runs natively (Zig cross toolchain); only the cheap
-// runtime-stage steps and the smoke test still execute under QEMU.
+// The whole build runs natively on the build platform (Zig cross toolchain +
+// native sysroot assembly); only the post-build smoke test runs under QEMU.
 target "local-arm64" {
   inherits  = ["_local"]
   platforms = ["linux/arm64"]

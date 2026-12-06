@@ -116,9 +116,8 @@ TMP_DOCKER_CONFIG=""
 SMOKE_CID=""
 
 # `--local` follows the host architecture so the post-build smoke test runs
-# natively. Cross builds now compile natively too (the Dockerfile cross CGO
-# stage uses the Zig toolchain), so --local-arm64 stays opt-in for QEMU
-# verification rather than being a slow path.
+# natively. Cross builds are just as fast (every stage executes on the build
+# platform), so --local-arm64 stays opt-in for QEMU verification only.
 host_arch() {
   local arch
   arch="$(run_docker info --format '{{.Architecture}}' 2>/dev/null || true)"

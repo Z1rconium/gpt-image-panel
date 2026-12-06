@@ -76,9 +76,16 @@ RUN --mount=type=cache,id=apk-cache-builder-${TARGETARCH},target=/var/cache/apk 
     else \
       apk add --no-cache pkgconf tar xz && \
       case "${TARGETARCH}" in \
-        arm64) apk_arch=aarch64; zig_target=aarch64-linux-musl; zig_arch=aarch64 ;; \
-        amd64) apk_arch=x86_64; zig_target=x86_64-linux-musl; zig_arch=x86_64 ;; \
+        arm64) apk_arch=aarch64; zig_target=aarch64-linux-musl ;; \
+        amd64) apk_arch=x86_64; zig_target=x86_64-linux-musl ;; \
         *) echo "unsupported cross-compile target: ${TARGETARCH}" >&2; exit 1 ;; \
+      esac && \
+      # Zig runs on the BUILD platform, so its tarball arch comes from
+      # BUILDARCH; only the -target triple above points at the TARGETARCH.
+      case "${BUILDARCH}" in \
+        amd64) zig_arch=x86_64 ;; \
+        arm64) zig_arch=aarch64 ;; \
+        *) echo "unsupported build platform: ${BUILDARCH}" >&2; exit 1 ;; \
       esac && \
       mkdir -p /sysroot/etc/apk && \
       cp /etc/apk/repositories /sysroot/etc/apk/repositories && \
@@ -101,13 +108,25 @@ COPY backend-go/ ./
 COPY --from=frontend-builder /frontend/build ./internal/api/frontendembed/dist
 RUN --mount=type=cache,id=go-mod,target=/go/pkg/mod \
     --mount=type=cache,id=go-build-${TARGETARCH},target=/root/.cache/go-build \
+    --mount=type=cache,id=zig-cache,target=/root/.cache/zig \
     if [ -f /env-cross.sh ]; then . /env-cross.sh; fi && \
     if [ -n "${GOPROXY}" ]; then export GOPROXY="${GOPROXY}"; fi && \
     TAGS="sqlite_fts5" && \
     if [ "${EMBED_FRONTEND}" = "true" ]; then TAGS="${TAGS} embed_frontend"; fi && \
     CGO_ENABLED=1 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" go build -tags "${TAGS}" -pgo="${GO_PGO}" -trimpath -ldflags="-s -w" -o /out/gpt-image-panel ./cmd/gpt-image-panel
 
-FROM ${RUNTIME_BASE_IMAGE} AS runtime
+# Runtime rootfs, assembled on the BUILD platform too: apk (a native process)
+# installs the TARGETARCH packages into a sysroot via `apk add --arch`, and
+# the caches that used to come out of in-container triggers are produced by
+# native tools instead. fc-cache --sysroot warms the fontconfig caches (the
+# le64 cache format is shared by every 64-bit little-endian arch; the
+# target-arch fc-cache reports them as "existing cache is valid"), and the
+# host-arch gdk-pixbuf-query-loaders writes a loader inventory that is pure
+# arch-independent metadata with identical module paths — restoring the
+# amd64/arm64 parity that QEMU-era arm64 builds silently lost (their trigger
+# produced an empty loaders.cache). The app user and directories are plain
+# file operations, so no step below executes on the target architecture.
+FROM --platform=$BUILDPLATFORM ${RUNTIME_BASE_IMAGE} AS runtime-rootfs
 ARG TARGETARCH
 ARG APK_MIRROR=""
 RUN if [ -n "${APK_MIRROR}" ]; then \
@@ -118,18 +137,42 @@ RUN if [ -n "${APK_MIRROR}" ]; then \
 # live in ImageMagick's coder modules, which is why the `imagemagick` package is
 # installed alongside it. That package also drags in desktop data this headless
 # service never reads, and it lands in this same layer, so removing it here
-# shrinks the image. fc-cache keeps SVG/markup text rendering off the slow path.
-RUN --mount=type=cache,id=apk-cache-runtime-${TARGETARCH},sharing=locked,target=/var/cache/apk \
-    apk add ca-certificates font-dejavu imagemagick librsvg tzdata vips vips-heif vips-magick && \
-    fc-cache -f && \
-    rm -rf /usr/share/mime /usr/share/doc /usr/share/man
+# shrinks the image. The cache id matches the previous in-place runtime apk add,
+# so warm per-arch package caches carry over. The host-arch fontconfig/gdk-pixbuf
+# come from the same pinned Alpine branch as the TARGETARCH sysroot, keeping the
+# cache formats in lockstep.
+RUN --mount=type=cache,id=apk-cache-runtime-${TARGETARCH},sharing=locked,target=/sysroot/var/cache/apk \
+    case "${TARGETARCH}" in \
+      arm64) apk_arch=aarch64 ;; \
+      amd64) apk_arch=x86_64 ;; \
+      *) echo "unsupported target: ${TARGETARCH}" >&2; exit 1 ;; \
+    esac && \
+    apk add --no-cache fontconfig gdk-pixbuf librsvg && \
+    mkdir -p /sysroot/etc/apk && \
+    cp /etc/apk/repositories /sysroot/etc/apk/repositories && \
+    apk add --arch "${apk_arch}" --root /sysroot --initdb --no-progress \
+      --keys-dir /usr/share/apk/keys \
+      ca-certificates font-dejavu imagemagick librsvg tzdata vips vips-heif vips-magick && \
+    fc-cache --sysroot /sysroot -f && \
+    gdk-pixbuf-query-loaders --update-cache && \
+    cp /usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache /sysroot/usr/lib/gdk-pixbuf-2.0/2.10.0/loaders.cache && \
+    rm -rf /sysroot/usr/share/mime /sysroot/usr/share/doc /sysroot/usr/share/man && \
+    printf 'appgroup:x:1001:appuser\n' >> /sysroot/etc/group && \
+    printf 'appuser:x:1001:1001::/home/appuser:/sbin/nologin\n' >> /sysroot/etc/passwd && \
+    mkdir -p /sysroot/home/appuser /sysroot/app/images /sysroot/app/data && \
+    chown 1001:1001 /sysroot/home/appuser /sysroot/app/images /sysroot/app/data && \
+    chmod 2755 /sysroot/home/appuser
 
-RUN addgroup -g 1001 appgroup && \
-    adduser -u 1001 -G appgroup -s /sbin/nologin -D -h /home/appuser appuser
+# No RUN steps from here on: FROM + COPY + metadata are all arch-independent
+# BuildKit operations, so nothing in the build executes on the target platform
+# anymore (the smoke test still does, of course). The overlay lands on the
+# pinned base image; its files come from the same Alpine branch the base was
+# built from, so the pinned digest keeps anchoring the rootfs skeleton while
+# the overlay refreshes it.
+FROM ${RUNTIME_BASE_IMAGE} AS runtime
+COPY --from=runtime-rootfs /sysroot/ /
 
 WORKDIR /app
-RUN mkdir images data && \
-    chown -R appuser:appgroup images data
 COPY --from=go-builder --chown=appuser:appgroup /out/gpt-image-panel /usr/local/bin/gpt-image-panel
 COPY --from=python-shim --chown=appuser:appgroup /out/python /usr/local/bin/python
 COPY --from=frontend-builder --chown=appuser:appgroup /frontend/build ./frontend/build/

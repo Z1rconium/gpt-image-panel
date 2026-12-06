@@ -6,12 +6,12 @@
 #   REMOTE_ENDPOINT=ssh://user@arm64-host deploy/buildx-builder.sh   # + native node
 #
 # The local node is created with deploy/buildkitd.toml (raised cache-mount GC
-# limits). The local node alone builds both platforms quickly: the Dockerfile's
-# Go stage compiles on the build platform and cross-compiles the non-native
-# TARGETARCH through the Zig toolchain, so only the cheap runtime-stage steps
-# still run under QEMU. A native REMOTE_ENDPOINT node is therefore optional
-# (it removes those last emulated steps); when set, each node is pinned to its
-# native platform so `docker buildx bake release` runs everything natively.
+# limits). The local node alone builds both platforms natively: the Dockerfile
+# compiles and assembles every stage on the build platform (a differing
+# TARGETARCH cross-compiles through the Zig toolchain against an apk --arch
+# sysroot), so no build step runs under QEMU anymore. A native REMOTE_ENDPOINT
+# node is therefore optional; when set, each node is pinned to its native
+# platform so `docker buildx bake release` builds everything on native nodes.
 set -eu
 
 BUILDER=${BUILDER:-gpt-image-linux-builder}

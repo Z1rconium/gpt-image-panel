@@ -104,7 +104,7 @@ docker run -d --name gpt-image-panel \
   gpt-image-panel
 ```
 
-多階段映像會編譯前端建置產物與啟用 CGO（libvips 與 SQLite FTS5）的 Go 執行檔。執行階段基於 Alpine（musl），只帶服務實際會用到的載入器：`vips-heif`（HEIC/HEIF/AVIF）、`vips-magick` 加 ImageMagick 的編解碼模組（BMP/ICO）以及 librsvg（SVG）。Go 階段始終在建置機上編譯：目標架構與本機不同時，改用 Zig 交叉工具鏈（`zig cc -target <arch>-linux-musl`），並用 `apk --arch` 安裝目標架構的 libvips 標頭與函式庫進行交叉編譯，因此在 amd64 主機上建置 arm64（或反過來在 arm64 上建置 amd64）不再讓 CGO 編譯走 QEMU 模擬，只剩輕量的執行階段步驟仍在模擬下執行；`--local` 會依本機架構建置，原生節點（`REMOTE_ENDPOINT=ssh://… deploy/buildx-builder.sh`）已不再是提速的必需項。若 Docker Hub 或 Alpine CDN 存取緩慢，可替換基礎映像與鏡像來源：
+多階段映像會編譯前端建置產物與啟用 CGO（libvips 與 SQLite FTS5）的 Go 執行檔。執行階段基於 Alpine（musl），只帶服務實際會用到的載入器：`vips-heif`（HEIC/HEIF/AVIF）、`vips-magick` 加 ImageMagick 的編解碼模組（BMP/ICO）以及 librsvg（SVG）。所有階段都在建置機上執行：目標架構與本機不同時，Go 階段改用 Zig 交叉工具鏈（`zig cc -target <arch>-linux-musl`），配合 `apk --arch` 安裝的目標架構 libvips 標頭與函式庫做交叉編譯；執行階段根檔案系統同樣由原生 `apk --arch` 加 `fc-cache --sysroot` 組裝（最終階段只剩 FROM + COPY），因此在 amd64 主機上建置 arm64（或反過來在 arm64 上建置 amd64）全程沒有任何建置步驟走 QEMU 模擬。`--local` 會依本機架構建置；原生節點（`REMOTE_ENDPOINT=ssh://… deploy/buildx-builder.sh`）已不再是提速的必需項。若 Docker Hub 或 Alpine CDN 存取緩慢，可替換基礎映像與鏡像來源：
 
 ```bash
 docker build \
