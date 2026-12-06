@@ -104,7 +104,7 @@ docker run -d --name gpt-image-panel \
   gpt-image-panel
 ```
 
-The multi-stage image compiles the frontend bundle and a CGO-enabled Go binary with libvips and SQLite FTS5. The runtime is Alpine (musl) with only the loaders this service can reach: `vips-heif` (HEIC/HEIF/AVIF), `vips-magick` plus ImageMagick's coder modules (BMP/ICO) and librsvg (SVG). Release images are built and pushed from a workstation, not from CI: `deploy/docker-release.sh --push --promote-latest` builds `linux/amd64` and `linux/arm64` on the persistent builder from `deploy/buildx-builder.sh` and pushes `${IMAGE}:${TAG}` (`TAG` from `VERSION`) plus `:latest`; `--local` loads a single-arch image for the host architecture into the local daemon instead (`--platforms` overrides it; `--local-arm64` stays explicit). Because musl has no Debian-style cross toolchain, the Go stage compiles on the target platform, so an arm64 release from an amd64 host is emulated: attach a native arm64 node (`REMOTE_ENDPOINT=ssh://… deploy/buildx-builder.sh`) for native speed. If Docker Hub or the Alpine CDN is slow, override the base images and mirror:
+The multi-stage image compiles the frontend bundle and a CGO-enabled Go binary with libvips and SQLite FTS5. The runtime is Alpine (musl) with only the loaders this service can reach: `vips-heif` (HEIC/HEIF/AVIF), `vips-magick` plus ImageMagick's coder modules (BMP/ICO) and librsvg (SVG). Release images are built and pushed from a workstation, not from CI: `deploy/docker-release.sh --push --promote-latest` builds `linux/amd64` and `linux/arm64` on the persistent builder from `deploy/buildx-builder.sh` and pushes `${IMAGE}:${TAG}` (`TAG` from `VERSION`) plus `:latest`; `--local` loads a single-arch image for the host architecture into the local daemon instead (`--platforms` overrides it; `--local-arm64` stays explicit). The Go stage always compiles on the build machine: when the target architecture differs, it cross-compiles through the Zig C toolchain (`zig cc -target <arch>-linux-musl`) against target-arch libvips headers/libs installed into an `apk --arch` sysroot, so an arm64 build from an amd64 host (or the other way around) no longer runs the CGO compile under QEMU — only the small runtime-stage steps still execute emulated. A native arm64 node (`REMOTE_ENDPOINT=ssh://… deploy/buildx-builder.sh`) is therefore optional, not a requirement for speed. If Docker Hub or the Alpine CDN is slow, override the base images and mirror:
 
 ```bash
 docker build \
@@ -112,6 +112,7 @@ docker build \
   --build-arg RUNTIME_BASE_IMAGE=docker.m.daocloud.io/library/alpine:3.23 \
   --build-arg NODE_BASE_IMAGE=docker.m.daocloud.io/library/node:24-alpine \
   --build-arg APK_MIRROR=mirrors.tuna.tsinghua.edu.cn \
+  --build-arg ZIG_MIRROR=https://pkg.machengine.org/zig \
   -t gpt-image-panel .
 ```
 

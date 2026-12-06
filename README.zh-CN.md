@@ -104,7 +104,7 @@ docker run -d --name gpt-image-panel \
   gpt-image-panel
 ```
 
-多阶段镜像会编译前端构建产物与启用 CGO（libvips 与 SQLite FTS5）的 Go 二进制。运行时基于 Alpine（musl），只带服务实际会用到的加载器：`vips-heif`（HEIC/HEIF/AVIF）、`vips-magick` 加 ImageMagick 的编解码模块（BMP/ICO）以及 librsvg（SVG）。由于 musl 没有 Debian 那样的交叉工具链，Go 阶段在目标平台上编译，因此在 amd64 主机上构建 arm64（或反过来在 arm64 上构建 amd64）都会走模拟，CGO 编译慢约 7–10 倍；`--local` 会按本机架构构建，跨架构发布请挂对应架构的原生节点（`REMOTE_ENDPOINT=ssh://… deploy/buildx-builder.sh`）。若 Docker Hub 或 Alpine CDN 访问缓慢，可替换基础镜像与镜像源：
+多阶段镜像会编译前端构建产物与启用 CGO（libvips 与 SQLite FTS5）的 Go 二进制。运行时基于 Alpine（musl），只带服务实际会用到的加载器：`vips-heif`（HEIC/HEIF/AVIF）、`vips-magick` 加 ImageMagick 的编解码模块（BMP/ICO）以及 librsvg（SVG）。Go 阶段始终在构建机上编译：目标架构与本机不同时，改用 Zig 交叉工具链（`zig cc -target <arch>-linux-musl`），并用 `apk --arch` 安装目标架构的 libvips 头文件与库进行交叉编译，因此在 amd64 主机上构建 arm64（或反过来在 arm64 上构建 amd64）不再让 CGO 编译走 QEMU 模拟，只剩轻量的运行时阶段步骤仍在模拟下执行；`--local` 会按本机架构构建，原生节点（`REMOTE_ENDPOINT=ssh://… deploy/buildx-builder.sh`）已不再是提速的必需项。若 Docker Hub 或 Alpine CDN 访问缓慢，可替换基础镜像与镜像源：
 
 ```bash
 docker build \
@@ -112,6 +112,7 @@ docker build \
   --build-arg RUNTIME_BASE_IMAGE=docker.m.daocloud.io/library/alpine:3.23 \
   --build-arg NODE_BASE_IMAGE=docker.m.daocloud.io/library/node:24-alpine \
   --build-arg APK_MIRROR=mirrors.tuna.tsinghua.edu.cn \
+  --build-arg ZIG_MIRROR=https://pkg.machengine.org/zig \
   -t gpt-image-panel .
 ```
 

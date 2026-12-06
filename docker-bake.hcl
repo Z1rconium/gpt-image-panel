@@ -2,8 +2,11 @@
 //
 // Releases are built on a workstation, not in CI: the multi-platform release
 // target runs on the persistent gpt-image-linux-builder created by
-// deploy/buildx-builder.sh (arm64 is emulated locally when no native remote node
-// is attached). deploy/docker-release.sh wraps this file:
+// deploy/buildx-builder.sh. Both platforms compile natively on the local node:
+// the non-native TARGETARCH cross-compiles via Zig + an apk --arch sysroot
+// instead of running the CGO build under QEMU (a native remote node via
+// REMOTE_ENDPOINT is no longer needed for speed). deploy/docker-release.sh
+// wraps this file:
 //
 //   deploy/docker-release.sh --local          # amd64 image into the local daemon
 //   deploy/docker-release.sh --push --promote-latest
@@ -53,6 +56,18 @@ variable "GOPROXY" {
   default = ""
 }
 
+// Zig C cross toolchain for non-native TARGETARCH CGO builds in the Dockerfile
+// (the go-builder stage compiles on the build platform). ZIG_MIRROR optionally
+// points at a flat-layout mirror such as https://pkg.machengine.org/zig; the
+// default downloads from https://ziglang.org/download/<version>/.
+variable "ZIG_VERSION" {
+  default = "0.14.1"
+}
+
+variable "ZIG_MIRROR" {
+  default = ""
+}
+
 variable "LOCAL_COMPRESSION" {
   default = "gzip"
 }
@@ -67,6 +82,8 @@ target "_common" {
     EMBED_FRONTEND = EMBED_FRONTEND
     APK_MIRROR     = APK_MIRROR
     GOPROXY        = GOPROXY
+    ZIG_VERSION    = ZIG_VERSION
+    ZIG_MIRROR     = ZIG_MIRROR
   }
   # Attestation manifests would show up as unknown/unknown platforms on GHCR.
   attest = [
@@ -100,8 +117,8 @@ target "release" {
 
 // Single-platform image loaded into the local daemon for smoke testing.
 // deploy/docker-release.sh --local overrides `platforms` with the host
-// architecture, because the Go stage links musl libs for the target platform
-// and the other architecture would run the whole CGO compile under QEMU:
+// architecture so the post-build smoke test runs natively; the other
+// architecture cross-compiles just as fast, so it stays opt-in:
 //   docker buildx bake --load local                              (amd64 default)
 //   docker buildx bake --load --set local.platform=linux/arm64 local
 target "_local" {
@@ -117,6 +134,8 @@ target "local" {
 
 // Single-platform cross-compiled arm64 image loaded locally for QEMU verification:
 //   docker buildx bake --load local-arm64
+// The CGO compile itself runs natively (Zig cross toolchain); only the cheap
+// runtime-stage steps and the smoke test still execute under QEMU.
 target "local-arm64" {
   inherits  = ["_local"]
   platforms = ["linux/arm64"]

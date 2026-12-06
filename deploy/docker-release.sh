@@ -11,6 +11,8 @@ BUILDER="${BUILDER:-gpt-image-linux-builder}"
 PLATFORMS="${PLATFORMS:-}"
 APK_MIRROR="${APK_MIRROR:-${APT_MIRROR:-}}"
 GOPROXY="${GOPROXY:-}"
+ZIG_VERSION="${ZIG_VERSION:-0.14.1}"
+ZIG_MIRROR="${ZIG_MIRROR:-}"
 GO_PGO="${GO_PGO:-auto}"
 EMBED_FRONTEND="${EMBED_FRONTEND:-true}"
 LOCAL_COMPRESSION="${LOCAL_COMPRESSION:-gzip}"
@@ -38,6 +40,8 @@ Options:
   --platforms <csv>     Override bake target platforms (e.g. linux/amd64)
   --apk-mirror <host>   Alpine APK mirror host (e.g. mirrors.tuna.tsinghua.edu.cn)
   --go-proxy <url>      Go module proxy URL (e.g. https://goproxy.cn,direct)
+  --zig-mirror <url>    Zig tarball mirror for cross CGO builds (flat layout,
+                        e.g. https://pkg.machengine.org/zig; default ziglang.org)
   --pgo <auto|off>      Go PGO mode (default: auto)
   --embed-frontend <bool>
                         Embed precompressed frontend assets into Go binary (default: true)
@@ -52,6 +56,7 @@ Options:
 Environment:
   LOCAL_COMPRESSION=zstd
                         Load a smaller local image using the containerd image store
+  ZIG_VERSION=<ver>    Zig version for cross CGO builds (default: 0.14.1)
 EOF
 }
 
@@ -66,6 +71,7 @@ while [[ $# -gt 0 ]]; do
     --platforms) PLATFORMS="$2"; shift 2 ;;
     --apk-mirror|--apt-mirror) APK_MIRROR="$2"; shift 2 ;;
     --go-proxy) GOPROXY="$2"; shift 2 ;;
+    --zig-mirror) ZIG_MIRROR="$2"; shift 2 ;;
     --pgo) GO_PGO="$2"; shift 2 ;;
     --embed-frontend) EMBED_FRONTEND="$2"; shift 2 ;;
     --no-cache-export) EXPORT_CACHE="false"; shift ;;
@@ -109,10 +115,10 @@ ACTIVE_DOCKER_CONFIG="${DOCKER_CONFIG:-}"
 TMP_DOCKER_CONFIG=""
 SMOKE_CID=""
 
-# `--local` follows the host architecture: the Go stage links against musl libs
-# for the target platform, so building the other architecture means emulating
-# the whole CGO compile (~7-10x slower). Cross builds stay available through
-# --platforms and the explicit --local-arm64 mode.
+# `--local` follows the host architecture so the post-build smoke test runs
+# natively. Cross builds now compile natively too (the Dockerfile cross CGO
+# stage uses the Zig toolchain), so --local-arm64 stays opt-in for QEMU
+# verification rather than being a slow path.
 host_arch() {
   local arch
   arch="$(run_docker info --format '{{.Architecture}}' 2>/dev/null || true)"
@@ -173,6 +179,8 @@ run_bake() {
     "LOCAL_COMPRESSION=$LOCAL_COMPRESSION"
     "APK_MIRROR=$APK_MIRROR"
     "GOPROXY=$GOPROXY"
+    "ZIG_VERSION=$ZIG_VERSION"
+    "ZIG_MIRROR=$ZIG_MIRROR"
     "IMAGE=$IMAGE"
   )
   if [[ -n "$ACTIVE_DOCKER_CONFIG" ]]; then
@@ -338,6 +346,8 @@ if [[ "$DRY_RUN" == "true" ]]; then
   PLATFORMS=${PLATFORMS:-<target default>}
   APK_MIRROR=${APK_MIRROR:-<default>}
   GOPROXY=${GOPROXY:-<default>}
+  ZIG_VERSION=$ZIG_VERSION
+  ZIG_MIRROR=${ZIG_MIRROR:-<default>}
   GO_PGO=$GO_PGO
   EMBED_FRONTEND=$EMBED_FRONTEND
   LOCAL_COMPRESSION=$LOCAL_COMPRESSION
