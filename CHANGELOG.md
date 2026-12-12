@@ -1,5 +1,13 @@
 # Changelog
 
+## v3.0.4
+
+- Push gallery deep-page anchor skips into SQLite (`LIMIT ? OFFSET ?` within the anchored keyset range instead of materializing up to 10,100 skipped rows in Go), cutting 50k-row 100-page jumps (`page_size=100`) from `239–263 ms` / `41.1 MB` / `649k allocs` to `3.5–13.2 ms` / `275–285 KB` / `~5.3k allocs`.
+- Traverse chroma background removal with double-buffered layered `[]int32` frontiers and reuse `visited` in place as the `0/255` alpha mask for `gaussianBlurGray`, cutting 2048² full-green Go heap allocations `73%` vs `v3.0.3` (`132.8 MB` → `35.4 MB`; `-91.9%` vs `v3.0.1`'s `450.7 MB`) and `conc=4` peak RSS `1.25 GB` → `334 MB`, while deferring paste-back feather mask generation until after the keep-region drift guard passes (`skipped:keep_region_changed` allocations `71.2 MB` → `56.9 MB`).
+- Consolidate all 38 `gallery_entries` scan targets into a per-query `galleryRowScanner` (deduplicating export row scanning, adding explicit `LIMIT` slice capacity hints, and reversing `prev` cursor pages in place with `slices.Reverse`), dropping `BenchmarkPGOWorkload` allocations `33%` (`4,578` → `3,080` allocs/op, `1.17 MB` → `0.74–0.80 MB`).
+- Replace `io.ReadAll`'s 1.25× growth on unknown-length upstream bodies with bounded 2× doubling (`4 MiB` unknown-length reads: `20.0 ms` / `21.1 MB` / `39 allocs` → `6.0–6.8 ms` / `12.6 MB` / `18 allocs`), pool fixed 64 KiB SSE `bufio.Reader` instances (`64 B` frame: `32–42 µs` / `66.3 KB` → `4.8–5.0 µs` / `763 B`), and check `maxFrameBytes` before 2× frame growth (`4 MiB` SSE frame: `24.4 MB` → `16.7 MB`).
+- Pre-compile internal Go/CGO packages (`CGO_CFLAGS="-O2"`, `/tmp` tmpfs, cached Zig tarball + `zig-cache`) in parallel with `frontend-builder` (`UV_THREADPOOL_SIZE`), add `--local-all` (`npm run docker:build:all`) concurrent `linux/amd64` + `linux/arm64` builds, and default `LOCAL_COMPRESSION=auto` (`zstd` on containerd image stores).
+
 ## v3.0.3
 
 - Land the P1–P3 performance batches from the full-codebase review: `LoadSettings` is cached per config snapshot with singleflight (`57.7 µs` → `0.62 µs`, 93×), `ClaimImageJobUnits` claims the whole free-slot budget in one write transaction and burst claims skip the COUNT+CTE precheck (per-unit progress writes `conc=8`: `962 µs`/`1705 allocs` → `554 µs`/`425 allocs`), vision previews use an event-driven weight semaphore, and gateway overhead drops `16.2%` (`5.59 µs` → `4.69 µs`) now that proxy prefixes, allowed hosts, origin and redaction secrets are derived once per config snapshot.
