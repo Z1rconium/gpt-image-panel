@@ -15,7 +15,7 @@ ZIG_VERSION="${ZIG_VERSION:-0.14.1}"
 ZIG_MIRROR="${ZIG_MIRROR:-}"
 GO_PGO="${GO_PGO:-auto}"
 EMBED_FRONTEND="${EMBED_FRONTEND:-true}"
-LOCAL_COMPRESSION="${LOCAL_COMPRESSION:-gzip}"
+LOCAL_COMPRESSION="${LOCAL_COMPRESSION:-auto}"
 EXPORT_CACHE="${EXPORT_CACHE:-true}"
 IMAGE="${IMAGE:-ghcr.io/z1rconium/gpt-image-linux}"
 PREFLIGHT=false
@@ -31,6 +31,7 @@ Usage: deploy/docker-release.sh [MODE] [OPTIONS]
 Modes (mutually exclusive, last wins; default: --local):
   --local               Build an image for the host platform into the local daemon (--load)
   --local-arm64         Cross-compile linux/arm64 image into local Docker daemon (--load)
+  --local-all           Build and load both linux/amd64 and linux/arm64 concurrently
   --push                Build multi-arch image and push to GHCR via release target
   --setup-only          Initialize/refresh persistent buildx builder and exit
 
@@ -54,8 +55,9 @@ Options:
   -h, --help            Show this help message
 
 Environment:
-  LOCAL_COMPRESSION=zstd
-                        Load a smaller local image using the containerd image store
+  LOCAL_COMPRESSION=auto|gzip|zstd
+                        Local image compression (default: auto; uses zstd with containerd
+                        image store, otherwise gzip)
   ZIG_VERSION=<ver>    Zig version for cross CGO builds (default: 0.14.1)
 EOF
 }
@@ -64,6 +66,7 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --local) MODE="local"; shift ;;
     --local-arm64) MODE="local-arm64"; shift ;;
+    --local-all) MODE="local-all"; shift ;;
     --push) MODE="push"; shift ;;
     --setup-only) MODE="setup-only"; shift ;;
     --tag) TAG="$2"; shift 2 ;;
@@ -94,11 +97,6 @@ if [[ "$PROMOTE_LATEST" == "true" ]]; then
     echo "Error: refusing --promote-latest for pre-release tag '$TAG' (contains '-')." >&2
     exit 2
   fi
-fi
-
-if [[ "$MODE" == local* && "$LOCAL_COMPRESSION" != "gzip" && "$LOCAL_COMPRESSION" != "zstd" ]]; then
-  echo "Error: LOCAL_COMPRESSION must be gzip or zstd." >&2
-  exit 2
 fi
 
 USE_SUDO=false
@@ -167,6 +165,18 @@ run_docker() {
     fi
   fi
 }
+
+if [[ "$LOCAL_COMPRESSION" == "auto" ]]; then
+  if run_docker info --format '{{.DriverStatus}}' 2>/dev/null | grep -q 'io.containerd.snapshotter.v1'; then
+    LOCAL_COMPRESSION="zstd"
+  else
+    LOCAL_COMPRESSION="gzip"
+  fi
+fi
+if [[ "$MODE" == local* && "$LOCAL_COMPRESSION" != "gzip" && "$LOCAL_COMPRESSION" != "zstd" ]]; then
+  echo "Error: LOCAL_COMPRESSION must be auto, gzip, or zstd." >&2
+  exit 2
+fi
 
 run_bake() {
   local env_vars=(
@@ -321,6 +331,16 @@ case "$MODE" in
     EXTRA_BAKE_ARGS=(--load)
     SMOKE_PLATFORM="${PLATFORMS:-linux/arm64}"
     ;;
+  local-all)
+    if [[ -n "$PLATFORMS" ]]; then
+      echo "Error: --platforms cannot be combined with --local-all." >&2
+      exit 2
+    fi
+    BAKE_TARGET="local-all"
+    IMAGE_REF="gpt-image-panel:${TAG}, gpt-image-panel:${TAG}-arm64"
+    EXTRA_BAKE_ARGS=(--load)
+    SMOKE_PLATFORM=""
+    ;;
   push)
     BAKE_TARGET="release"
     IMAGE_REF="${IMAGE}:${TAG}"
@@ -399,5 +419,10 @@ if [[ "$MODE" == "push" ]]; then
 fi
 
 if [[ "$SMOKE_TEST" == "true" ]]; then
-  smoke_test_image "$IMAGE_REF" "$SMOKE_PLATFORM"
+  if [[ "$MODE" == "local-all" ]]; then
+    smoke_test_image "gpt-image-panel:${TAG}" "linux/amd64"
+    smoke_test_image "gpt-image-panel:${TAG}-arm64" "linux/arm64"
+  else
+    smoke_test_image "$IMAGE_REF" "$SMOKE_PLATFORM"
+  fi
 fi

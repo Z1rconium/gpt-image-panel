@@ -141,3 +141,10 @@ target "local-arm64" {
   platforms = ["linux/arm64"]
   tags      = ["gpt-image-panel:${TAG}-arm64"]
 }
+
+// Build and load both linux/amd64 and linux/arm64 concurrently in one BuildKit
+// solve so shared BUILDPLATFORM stages run once and both CGO builds saturate
+// multi-core workstations in parallel.
+group "local-all" {
+  targets = ["local", "local-arm64"]
+}

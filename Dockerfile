@@ -15,12 +15,12 @@ FROM --platform=$BUILDPLATFORM ${NODE_BASE_IMAGE} AS frontend-builder
 WORKDIR /frontend
 COPY frontend/package*.json ./
 RUN --mount=type=cache,target=/root/.npm \
-    npm ci --no-audit --no-fund --prefer-offline
+    UV_THREADPOOL_SIZE="$(node -p 'require("node:os").availableParallelism()')" npm ci --no-audit --no-fund --prefer-offline
 COPY frontend/vite.config.ts frontend/tsconfig.json ./
 COPY frontend/static/ ./static/
 COPY frontend/src/ ./src/
 RUN --mount=type=cache,target=/frontend/node_modules/.vite \
-    ./node_modules/.bin/svelte-kit sync && npm run build
+    UV_THREADPOOL_SIZE="$(node -p 'require("node:os").availableParallelism()')" sh -c './node_modules/.bin/svelte-kit sync && npm run build'
 COPY frontend/scripts/precompress.mjs ./scripts/precompress.mjs
 RUN UV_THREADPOOL_SIZE="$(node -p 'require("node:os").availableParallelism()')" npm run precompress
 
@@ -37,6 +37,7 @@ ARG TARGETOS
 ARG TARGETARCH
 COPY backend-go/cmd/python-healthcheck-shim/ ./cmd/python-healthcheck-shim/
 RUN --mount=type=cache,id=go-build-${TARGETARCH},target=/root/.cache/go-build \
+    --mount=type=tmpfs,target=/tmp \
     CGO_ENABLED=0 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" go build -trimpath -ldflags="-s -w" -o /out/python ./cmd/python-healthcheck-shim
 
 # The CGO build has to link against TARGETARCH musl, and Alpine ships no cross C
@@ -71,6 +72,7 @@ RUN if [ -n "${APK_MIRROR}" ]; then \
 # --root (the default /etc/apk/keys is only consulted without --root).
 RUN --mount=type=cache,id=apk-cache-builder-${TARGETARCH},target=/var/cache/apk \
     --mount=type=cache,id=apk-sysroot-${TARGETARCH},target=/sysroot/var/cache/apk \
+    --mount=type=cache,id=zig-dl-${BUILDARCH},sharing=locked,target=/var/cache/zig-dl \
     if [ "${TARGETARCH}" = "${BUILDARCH}" ]; then \
       apk add build-base vips-dev libpng-dev libjpeg-turbo-dev libwebp-dev pkgconf; \
     else \
@@ -97,23 +99,50 @@ RUN --mount=type=cache,id=apk-cache-builder-${TARGETARCH},target=/var/cache/apk 
       else \
         zig_tar="https://ziglang.org/download/${ZIG_VERSION}/zig-${zig_arch}-linux-${ZIG_VERSION}.tar.xz"; \
       fi && \
-      wget -q -O /tmp/zig.tar.xz "${zig_tar}" && \
+      zig_cache="/var/cache/zig-dl/zig-${zig_arch}-linux-${ZIG_VERSION}.tar.xz" && \
+      if [ ! -s "${zig_cache}" ]; then \
+        wget -q -O "${zig_cache}.tmp" "${zig_tar}" && mv "${zig_cache}.tmp" "${zig_cache}"; \
+      fi && \
       mkdir -p /opt/zig && \
-      tar -xJf /tmp/zig.tar.xz -C /opt/zig --strip-components=1 && \
+      tar -xJf "${zig_cache}" -C /opt/zig --strip-components=1 && \
       printf 'export PATH=/opt/zig:$PATH\nexport CC="zig cc -target %s"\nexport PKG_CONFIG_PATH=/sysroot/usr/lib/pkgconfig:/sysroot/usr/share/pkgconfig\nexport PKG_CONFIG_SYSROOT_DIR=/sysroot\n' "${zig_target}" > /env-cross.sh; \
     fi
 
 COPY --from=go-modules /src/backend-go/go.mod /src/backend-go/go.sum ./
 COPY backend-go/ ./
-COPY --from=frontend-builder /frontend/build ./internal/api/frontendembed/dist
+# Pre-compile all internal packages and CGO deps (including sqlite3 amalgamation
+# and libvips) before copying frontend/build so both platforms compile in parallel
+# with frontend-builder. CGO_CFLAGS="-O2" skips DWARF debug info that
+# -ldflags="-s -w" strips anyway (imaging's `#cgo CFLAGS: -O3` still wins).
 RUN --mount=type=cache,id=go-mod,target=/go/pkg/mod \
     --mount=type=cache,id=go-build-${TARGETARCH},target=/root/.cache/go-build \
     --mount=type=cache,id=zig-cache,target=/root/.cache/zig \
+    --mount=type=tmpfs,target=/tmp \
     if [ -f /env-cross.sh ]; then . /env-cross.sh; fi && \
     if [ -n "${GOPROXY}" ]; then export GOPROXY="${GOPROXY}"; fi && \
     TAGS="sqlite_fts5" && \
     if [ "${EMBED_FRONTEND}" = "true" ]; then TAGS="${TAGS} embed_frontend"; fi && \
-    CGO_ENABLED=1 GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" go build -tags "${TAGS}" -pgo="${GO_PGO}" -trimpath -ldflags="-s -w" -o /out/gpt-image-panel ./cmd/gpt-image-panel
+    PGO_ARG="${GO_PGO}" && \
+    if [ "${GO_PGO}" = "auto" ]; then \
+      if [ -f cmd/gpt-image-panel/default.pgo ]; then PGO_ARG="cmd/gpt-image-panel/default.pgo"; else PGO_ARG="off"; fi; \
+    fi && \
+    PKGS="$(go list -tags "${TAGS}" ./internal/... | grep -v '/frontendembed$')" && \
+    CGO_ENABLED=1 CGO_CFLAGS="-O2" GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" \
+      go build -tags "${TAGS}" -pgo="${PGO_ARG}" -trimpath ${PKGS}
+COPY --from=frontend-builder /frontend/build ./internal/api/frontendembed/dist
+RUN --mount=type=cache,id=go-mod,target=/go/pkg/mod \
+    --mount=type=cache,id=go-build-${TARGETARCH},target=/root/.cache/go-build \
+    --mount=type=cache,id=zig-cache,target=/root/.cache/zig \
+    --mount=type=tmpfs,target=/tmp \
+    if [ -f /env-cross.sh ]; then . /env-cross.sh; fi && \
+    if [ -n "${GOPROXY}" ]; then export GOPROXY="${GOPROXY}"; fi && \
+    TAGS="sqlite_fts5" && \
+    if [ "${EMBED_FRONTEND}" = "true" ]; then TAGS="${TAGS} embed_frontend"; fi && \
+    PGO_ARG="${GO_PGO}" && \
+    if [ "${GO_PGO}" = "auto" ]; then \
+      if [ -f cmd/gpt-image-panel/default.pgo ]; then PGO_ARG="cmd/gpt-image-panel/default.pgo"; else PGO_ARG="off"; fi; \
+    fi && \
+    CGO_ENABLED=1 CGO_CFLAGS="-O2" GOOS="${TARGETOS}" GOARCH="${TARGETARCH}" go build -tags "${TAGS}" -pgo="${PGO_ARG}" -trimpath -ldflags="-s -w" -o /out/gpt-image-panel ./cmd/gpt-image-panel
 
 # Runtime rootfs, assembled on the BUILD platform too: apk (a native process)
 # installs the TARGETARCH packages into a sysroot via `apk add --arch`, and
@@ -127,11 +156,12 @@ RUN --mount=type=cache,id=go-mod,target=/go/pkg/mod \
 # produced an empty loaders.cache). The app user and directories are plain
 # file operations, so no step below executes on the target architecture.
 FROM --platform=$BUILDPLATFORM ${RUNTIME_BASE_IMAGE} AS runtime-rootfs
-ARG TARGETARCH
 ARG APK_MIRROR=""
 RUN if [ -n "${APK_MIRROR}" ]; then \
       sed -i -E "s#https?://dl-cdn\.alpinelinux\.org#http://${APK_MIRROR}#g" /etc/apk/repositories; \
-    fi
+    fi && \
+    apk add --no-cache fontconfig gdk-pixbuf librsvg
+ARG TARGETARCH
 
 # vips-magick only gives vips the magickloader; the BMP/ICO decoders themselves
 # live in ImageMagick's coder modules, which is why the `imagemagick` package is
@@ -147,7 +177,6 @@ RUN --mount=type=cache,id=apk-cache-runtime-${TARGETARCH},sharing=locked,target=
       amd64) apk_arch=x86_64 ;; \
       *) echo "unsupported target: ${TARGETARCH}" >&2; exit 1 ;; \
     esac && \
-    apk add --no-cache fontconfig gdk-pixbuf librsvg && \
     mkdir -p /sysroot/etc/apk && \
     cp /etc/apk/repositories /sysroot/etc/apk/repositories && \
     apk add --arch "${apk_arch}" --root /sysroot --initdb --no-progress \
