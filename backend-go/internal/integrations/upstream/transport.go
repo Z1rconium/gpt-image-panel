@@ -8,9 +8,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/config"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/apipaths"
@@ -33,19 +35,50 @@ const maxReadAllPrealloc = 16 * 1024 * 1024
 // (worst case two full payload copies plus a 2x-sized final buffer).
 func readAllSized(r io.Reader, contentLength int64, maxBytes int64) ([]byte, error) {
 	limited := io.LimitReader(r, maxBytes+1)
-	if contentLength <= 0 || contentLength > maxBytes {
-		return io.ReadAll(limited)
+	if contentLength > 0 && contentLength <= maxBytes {
+		var buf bytes.Buffer
+		// Reserve bytes.MinRead headroom so bytes.Buffer.ReadFrom does not double-grow
+		// the buffer on the trailing EOF read, while capping upfront allocation for
+		// untrusted Content-Length headers.
+		prealloc := min(contentLength, maxReadAllPrealloc) + bytes.MinRead
+		buf.Grow(int(prealloc))
+		if _, err := buf.ReadFrom(limited); err != nil {
+			return nil, err
+		}
+		return buf.Bytes(), nil
 	}
-	var buf bytes.Buffer
-	// Reserve bytes.MinRead headroom so bytes.Buffer.ReadFrom does not double-grow
-	// the buffer on the trailing EOF read, while capping upfront allocation for
-	// untrusted Content-Length headers.
-	prealloc := min(contentLength, maxReadAllPrealloc) + bytes.MinRead
-	buf.Grow(int(prealloc))
-	if _, err := buf.ReadFrom(limited); err != nil {
-		return nil, err
+	capLimit := math.MaxInt
+	if maxBytes >= 0 && maxBytes < int64(math.MaxInt-2) {
+		capLimit = int(maxBytes) + 2
 	}
-	return buf.Bytes(), nil
+	buf := make([]byte, 0, min(bytes.MinRead, capLimit))
+	for {
+		if len(buf) == cap(buf) {
+			nextCap := cap(buf) * 2
+			if cap(buf) == bytes.MinRead {
+				// Straddle power-of-two sizes (1 KiB..4 MiB) so exact 2^k payloads keep
+				// headroom for the trailing (0, io.EOF) Read without one extra doubling.
+				nextCap = 3 * bytes.MinRead
+			}
+			if nextCap > capLimit && len(buf) < capLimit {
+				nextCap = capLimit
+			}
+			if nextCap <= cap(buf) {
+				nextCap = cap(buf) + bytes.MinRead
+			}
+			nb := make([]byte, len(buf), nextCap)
+			copy(nb, buf)
+			buf = nb
+		}
+		n, err := limited.Read(buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+n]
+		if err != nil {
+			if err == io.EOF {
+				return buf, nil
+			}
+			return nil, err
+		}
+	}
 }
 
 // ReadLimitedBytes reads at most maxBytes from r (checking Content-Length first).
@@ -176,6 +209,31 @@ func decodeSSEFrame(frame []byte, label string) (map[string]any, error) {
 	return obj, nil
 }
 
+const sseReadBufferSize = 64 * 1024
+
+var sseReaderPool = sync.Pool{
+	New: func() any {
+		return bufio.NewReaderSize(nil, sseReadBufferSize)
+	},
+}
+
+func appendSSEFrameChunk(frame, line []byte, maxFrameBytes int) []byte {
+	need := len(frame) + len(line)
+	if need <= cap(frame) {
+		return append(frame, line...)
+	}
+	nextCap := max(need, cap(frame)*2)
+	if cap(frame) == sseReadBufferSize && nextCap < 3*sseReadBufferSize {
+		nextCap = 3 * sseReadBufferSize
+	}
+	if nextCap > maxFrameBytes {
+		nextCap = maxFrameBytes
+	}
+	nb := make([]byte, len(frame), nextCap)
+	copy(nb, frame)
+	return append(nb, line...)
+}
+
 // IterBoundedSSEJSONEvents incrementally parses SSE JSON events within maxTotalBytes and maxFrameBytes.
 func IterBoundedSSEJSONEvents(
 	r io.Reader,
@@ -187,7 +245,12 @@ func IterBoundedSSEJSONEvents(
 	if label == "" {
 		label = "Upstream stream"
 	}
-	br := bufio.NewReaderSize(r, 64*1024)
+	br := sseReaderPool.Get().(*bufio.Reader)
+	br.Reset(r)
+	defer func() {
+		br.Reset(nil)
+		sseReaderPool.Put(br)
+	}()
 	var total int64
 	var frame []byte
 
@@ -224,10 +287,10 @@ func IterBoundedSSEJSONEvents(
 					return err
 				}
 			} else {
-				frame = append(frame, line...)
-				if len(frame) > maxFrameBytes {
+				if maxFrameBytes <= 0 || len(line) > maxFrameBytes-len(frame) {
 					return &UpstreamAPIError{Message: fmt.Sprintf("%s frame exceeded max size (%d bytes)", label, maxFrameBytes)}
 				}
+				frame = appendSSEFrameChunk(frame, line, maxFrameBytes)
 			}
 		}
 		if rerr == io.EOF {

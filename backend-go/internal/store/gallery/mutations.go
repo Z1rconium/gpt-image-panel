@@ -678,17 +678,22 @@ func (s *Store) IterGalleryExportRows(ctx context.Context, filters *Filters, fn 
 				return err
 			}
 			defer func() { _ = rows.Close() }()
+			var (
+				scan *galleryRowScanner
+				dest []any
+			)
 			for rows.Next() {
-				// scanGalleryRow consumes all 38 columns; sha256 is column index 32 in galleryColumnsSQL,
-				// wait: scanGalleryRow discards sha256 into a local var, so let's read sha256 directly if needed,
-				// or scanExportRow! Wait: let's add a tiny sha256 lookup only when needed? No, scanGalleryRow already scans sha256Val!
-				r, err := scanGalleryRowWithSHA(rows)
-				if err != nil {
+				if scan == nil {
+					scan = new(galleryRowScanner)
+					dest = scan.bind()
+				}
+				if err := rows.Scan(dest...); err != nil {
 					return err
 				}
-				batch = append(batch, ExportRow{Entry: r.row.entry, SHA256: r.sha256})
-				nextSeq = r.row.sortSeq
-				nextID = r.row.entry.ID
+				r := scan.materialize()
+				batch = append(batch, ExportRow{Entry: r.entry, SHA256: nullStrPtr(scan.sha256Val)})
+				nextSeq = r.sortSeq
+				nextID = r.entry.ID
 			}
 			return rows.Err()
 		}, db.WithMetricName("iter_gallery_export_rows"))
@@ -709,98 +714,6 @@ func (s *Store) IterGalleryExportRows(ctx context.Context, filters *Filters, fn 
 		lastID = &idCopy
 	}
 	return nil
-}
-
-type galleryRowWithSHA struct {
-	row    galleryRow
-	sha256 *string
-}
-
-func scanGalleryRowWithSHA(scanner interface{ Scan(...any) error }) (galleryRowWithSHA, error) {
-	// Since scanGalleryRow is in the same package, we mirror its exact column scan here capturing sha256Val.
-	var r galleryRow
-	var thumbFilename, completedAt sql.NullString
-	var imageWidth, imageHeight sql.NullInt64
-	var sentPrompt, revisedPrompt, reportedSize, reportedQuality sql.NullString
-	var upstreamDurationMs sql.NullInt64
-	var chromaStatus, diagnosticsJSON sql.NullString
-	var model, quality, outputFormat sql.NullString
-	var outputCompression sql.NullInt64
-	var complexity sql.NullString
-	var frameCount, frameDurationMs, markupApplied sql.NullInt64
-	var background, responseFormat, nVal sql.NullString
-	var apiPath, apiPresetName, duration sql.NullString
-	var favorite sql.NullInt64
-	var bytesVal sql.NullInt64
-	var sha256Val sql.NullString
-	var sortSeq sql.NullInt64
-	var maskCoverage sql.NullFloat64
-	var pasteBack sql.NullString
-	var pasteBackScale sql.NullFloat64
-	var safetyIdentifier sql.NullString
-
-	err := scanner.Scan(
-		&r.entry.ID, &r.entry.Prompt, &r.entry.Size, &r.entry.Filename, &thumbFilename, &r.entry.CreatedAt,
-		&completedAt, &imageWidth, &imageHeight, &sentPrompt, &revisedPrompt, &reportedSize, &reportedQuality,
-		&upstreamDurationMs, &chromaStatus, &diagnosticsJSON, &model, &quality, &outputFormat,
-		&outputCompression, &complexity, &frameCount, &frameDurationMs, &markupApplied,
-		&background, &responseFormat, &nVal, &apiPath, &apiPresetName, &duration, &favorite,
-		&bytesVal, &sha256Val, &sortSeq, &maskCoverage, &pasteBack, &pasteBackScale, &safetyIdentifier,
-	)
-	if err != nil {
-		return galleryRowWithSHA{}, err
-	}
-	r.sortSeq = sortSeq.Int64
-	r.entry.ThumbnailFilename = nullStrPtr(thumbFilename)
-	r.entry.CompletedAt = nullStrPtr(completedAt)
-	r.entry.ImageWidth = nullIntPtr(imageWidth)
-	r.entry.ImageHeight = nullIntPtr(imageHeight)
-	r.entry.SentPrompt = nullStrPtr(sentPrompt)
-	r.entry.RevisedPrompt = nullStrPtr(revisedPrompt)
-	r.entry.ReportedSize = nullStrPtr(reportedSize)
-	r.entry.ReportedQuality = nullStrPtr(reportedQuality)
-	r.entry.UpstreamDurationMs = nullIntPtr(upstreamDurationMs)
-	r.entry.ChromaStatus = nullStrPtr(chromaStatus)
-	r.entry.Diagnostics = normalizeDiagnostics(diagnosticsJSON)
-	r.entry.Model = nullStrPtr(model)
-	r.entry.Quality = nullStrPtr(quality)
-	r.entry.OutputFormat = nullStrPtr(outputFormat)
-	r.entry.OutputCompression = nullIntPtr(outputCompression)
-	r.entry.Complexity = nullStrPtr(complexity)
-	r.entry.FrameCount = nullIntPtr(frameCount)
-	r.entry.FrameDurationMs = nullIntPtr(frameDurationMs)
-	if markupApplied.Valid {
-		b := markupApplied.Int64 != 0
-		r.entry.MarkupApplied = &b
-	}
-	r.entry.Background = nullStrPtr(background)
-	r.entry.ResponseFormat = nullStrPtr(responseFormat)
-	if nVal.Valid {
-		if parsed, err := fmt.Sscanf(nVal.String, "%d", new(int)); parsed == 1 && err == nil {
-			var nv int
-			_, _ = fmt.Sscanf(nVal.String, "%d", &nv)
-			r.entry.N = &nv
-		}
-	}
-	r.entry.APIPath = nullStrPtr(apiPath)
-	r.entry.APIPresetName = nullStrPtr(apiPresetName)
-	r.entry.Duration = nullStrPtr(duration)
-	r.entry.Favorite = favorite.Int64 != 0
-	if bytesVal.Valid {
-		v := bytesVal.Int64
-		r.entry.Bytes = &v
-	}
-	if maskCoverage.Valid {
-		v := maskCoverage.Float64
-		r.entry.MaskCoverage = &v
-	}
-	r.entry.PasteBack = nullStrPtr(pasteBack)
-	if pasteBackScale.Valid {
-		v := pasteBackScale.Float64
-		r.entry.PasteBackScale = &v
-	}
-	r.entry.SafetyIdentifier = nullStrPtr(safetyIdentifier)
-	return galleryRowWithSHA{row: r, sha256: nullStrPtr(sha256Val)}, nil
 }
 
 var (

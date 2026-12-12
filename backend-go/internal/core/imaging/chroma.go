@@ -32,11 +32,11 @@ func RemoveChromaBackground(imageBytes []byte, mode string, maxPixels int64) ([]
 	}
 
 	totalEdge := 0
-	var seeds [][2]int
+	var curr []int32
 	checkBorder := func(x, y int) {
 		totalEdge++
 		if matches(x, y, true) {
-			seeds = append(seeds, [2]int{x, y})
+			curr = append(curr, int32(y*w+x))
 		}
 	}
 	for x := 0; x < w; x++ {
@@ -55,63 +55,64 @@ func RemoveChromaBackground(imageBytes []byte, mode string, maxPixels int64) ([]
 			}
 		}
 	}
-	if len(seeds) < max(1, int(float64(totalEdge)*0.05)) {
+	if len(curr) < max(1, int(float64(totalEdge)*0.05)) {
 		return imageBytes, "not_detected", nil
 	}
 
 	visited := make([]byte, w*h)
-	// A full-screen backdrop enqueues a large share of the frame: pre-size the
-	// BFS frontier and store int32 linear indices (4B) instead of [2]int pairs
-	// (16B), which halves the worst-case copy volume from append growth.
-	pixels := w * h
-	queue := make([]int32, 0, min(pixels/4+len(seeds)*4, pixels))
-	for _, pt := range seeds {
-		idx := pt[1]*w + pt[0]
+	for _, idx := range curr {
 		visited[idx] = 1
-		queue = append(queue, int32(idx))
 	}
+	next := make([]int32, 0, len(curr))
 
+	// Traverse layer by layer so dequeued indices are immediately reusable without retaining processed pixels.
 	removed := 0
-	for head := 0; head < len(queue); head++ {
-		idx := int(queue[head])
-		removed++
-		x, y := idx%w, idx/w
-		if x > 0 {
-			if n := idx - 1; visited[n] == 0 && matches(x-1, y, false) {
-				visited[n] = 1
-				queue = append(queue, int32(n))
+	for len(curr) > 0 {
+		next = next[:0]
+		for _, rawIdx := range curr {
+			idx := int(rawIdx)
+			removed++
+			x, y := idx%w, idx/w
+			if x > 0 {
+				if n := idx - 1; visited[n] == 0 && matches(x-1, y, false) {
+					visited[n] = 1
+					next = append(next, int32(n))
+				}
+			}
+			if x+1 < w {
+				if n := idx + 1; visited[n] == 0 && matches(x+1, y, false) {
+					visited[n] = 1
+					next = append(next, int32(n))
+				}
+			}
+			if y > 0 {
+				if n := idx - w; visited[n] == 0 && matches(x, y-1, false) {
+					visited[n] = 1
+					next = append(next, int32(n))
+				}
+			}
+			if y+1 < h {
+				if n := idx + w; visited[n] == 0 && matches(x, y+1, false) {
+					visited[n] = 1
+					next = append(next, int32(n))
+				}
 			}
 		}
-		if x+1 < w {
-			if n := idx + 1; visited[n] == 0 && matches(x+1, y, false) {
-				visited[n] = 1
-				queue = append(queue, int32(n))
-			}
-		}
-		if y > 0 {
-			if n := idx - w; visited[n] == 0 && matches(x, y-1, false) {
-				visited[n] = 1
-				queue = append(queue, int32(n))
-			}
-		}
-		if y+1 < h {
-			if n := idx + w; visited[n] == 0 && matches(x, y+1, false) {
-				visited[n] = 1
-				queue = append(queue, int32(n))
-			}
-		}
+		curr, next = next, curr
 	}
 	if removed < max(1, int(float64(w*h)*0.02)) {
 		return imageBytes, "not_detected", nil
 	}
 
-	rawMask := make([]byte, w*h)
+	// Reuse visited in place as the 0/255 alpha mask for gaussianBlurGray.
 	for i, v := range visited {
 		if v == 0 {
-			rawMask[i] = 255
+			visited[i] = 255
+		} else {
+			visited[i] = 0
 		}
 	}
-	blurredAlpha := gaussianBlurGray(rawMask, w, h, 0.8)
+	blurredAlpha := gaussianBlurGray(visited, w, h, 0.8)
 	// DecodeRGBA returns an unshared pixel slice, so modulate alpha in place.
 	for i := 0; i < w*h; i++ {
 		origA := uint32(rgba[i*4+3])

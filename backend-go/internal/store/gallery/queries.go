@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -81,122 +82,159 @@ type galleryRow struct {
 	sortSeq int64
 }
 
-func scanGalleryRow(scanner interface{ Scan(...any) error }) (galleryRow, error) {
-	var r galleryRow
-	var thumbFilename sql.NullString
-	var completedAt sql.NullString
-	var imageWidth, imageHeight sql.NullInt64
-	var sentPrompt, revisedPrompt, reportedSize, reportedQuality sql.NullString
-	var upstreamDurationMs sql.NullInt64
-	var chromaStatus, diagnosticsJSON sql.NullString
-	var model, quality, outputFormat sql.NullString
-	var outputCompression sql.NullInt64
-	var complexity sql.NullString
-	var frameCount, frameDurationMs, markupApplied sql.NullInt64
-	var background, responseFormat, nVal sql.NullString
-	var apiPath, apiPresetName, duration sql.NullString
-	var favorite sql.NullInt64
-	var bytesVal sql.NullInt64
-	var sha256Val sql.NullString
-	var sortSeq sql.NullInt64
-	var maskCoverage sql.NullFloat64
-	var pasteBack sql.NullString
-	var pasteBackScale sql.NullFloat64
-	var safetyIdentifier sql.NullString
+type galleryRowScanner struct {
+	id                 string
+	prompt             string
+	size               string
+	filename           string
+	thumbFilename      sql.NullString
+	createdAt          string
+	completedAt        sql.NullString
+	imageWidth         sql.NullInt64
+	imageHeight        sql.NullInt64
+	sentPrompt         sql.NullString
+	revisedPrompt      sql.NullString
+	reportedSize       sql.NullString
+	reportedQuality    sql.NullString
+	upstreamDurationMs sql.NullInt64
+	chromaStatus       sql.NullString
+	diagnosticsJSON    sql.NullString
+	model              sql.NullString
+	quality            sql.NullString
+	outputFormat       sql.NullString
+	outputCompression  sql.NullInt64
+	complexity         sql.NullString
+	frameCount         sql.NullInt64
+	frameDurationMs    sql.NullInt64
+	markupApplied      sql.NullInt64
+	background         sql.NullString
+	responseFormat     sql.NullString
+	nVal               sql.NullString
+	apiPath            sql.NullString
+	apiPresetName      sql.NullString
+	duration           sql.NullString
+	favorite           sql.NullInt64
+	bytesVal           sql.NullInt64
+	sha256Val          sql.NullString
+	sortSeq            sql.NullInt64
+	maskCoverage       sql.NullFloat64
+	pasteBack          sql.NullString
+	pasteBackScale     sql.NullFloat64
+	safetyIdentifier   sql.NullString
+	dest               [38]any
+}
 
-	err := scanner.Scan(
-		&r.entry.ID,
-		&r.entry.Prompt,
-		&r.entry.Size,
-		&r.entry.Filename,
-		&thumbFilename,
-		&r.entry.CreatedAt,
-		&completedAt,
-		&imageWidth,
-		&imageHeight,
-		&sentPrompt,
-		&revisedPrompt,
-		&reportedSize,
-		&reportedQuality,
-		&upstreamDurationMs,
-		&chromaStatus,
-		&diagnosticsJSON,
-		&model,
-		&quality,
-		&outputFormat,
-		&outputCompression,
-		&complexity,
-		&frameCount,
-		&frameDurationMs,
-		&markupApplied,
-		&background,
-		&responseFormat,
-		&nVal,
-		&apiPath,
-		&apiPresetName,
-		&duration,
-		&favorite,
-		&bytesVal,
-		&sha256Val,
-		&sortSeq,
-		&maskCoverage,
-		&pasteBack,
-		&pasteBackScale,
-		&safetyIdentifier,
-	)
-	if err != nil {
-		return galleryRow{}, err
+func (s *galleryRowScanner) bind() []any {
+	s.dest = [38]any{
+		&s.id,
+		&s.prompt,
+		&s.size,
+		&s.filename,
+		&s.thumbFilename,
+		&s.createdAt,
+		&s.completedAt,
+		&s.imageWidth,
+		&s.imageHeight,
+		&s.sentPrompt,
+		&s.revisedPrompt,
+		&s.reportedSize,
+		&s.reportedQuality,
+		&s.upstreamDurationMs,
+		&s.chromaStatus,
+		&s.diagnosticsJSON,
+		&s.model,
+		&s.quality,
+		&s.outputFormat,
+		&s.outputCompression,
+		&s.complexity,
+		&s.frameCount,
+		&s.frameDurationMs,
+		&s.markupApplied,
+		&s.background,
+		&s.responseFormat,
+		&s.nVal,
+		&s.apiPath,
+		&s.apiPresetName,
+		&s.duration,
+		&s.favorite,
+		&s.bytesVal,
+		&s.sha256Val,
+		&s.sortSeq,
+		&s.maskCoverage,
+		&s.pasteBack,
+		&s.pasteBackScale,
+		&s.safetyIdentifier,
 	}
+	return s.dest[:]
+}
 
-	r.sortSeq = sortSeq.Int64
-	r.entry.ThumbnailFilename = nullStrPtr(thumbFilename)
-	r.entry.CompletedAt = nullStrPtr(completedAt)
-	r.entry.ImageWidth = nullIntPtr(imageWidth)
-	r.entry.ImageHeight = nullIntPtr(imageHeight)
-	r.entry.SentPrompt = nullStrPtr(sentPrompt)
-	r.entry.RevisedPrompt = nullStrPtr(revisedPrompt)
-	r.entry.ReportedSize = nullStrPtr(reportedSize)
-	r.entry.ReportedQuality = nullStrPtr(reportedQuality)
-	r.entry.UpstreamDurationMs = nullIntPtr(upstreamDurationMs)
-	r.entry.ChromaStatus = nullStrPtr(chromaStatus)
-	r.entry.Diagnostics = normalizeDiagnostics(diagnosticsJSON)
-	r.entry.Model = nullStrPtr(model)
-	r.entry.Quality = nullStrPtr(quality)
-	r.entry.OutputFormat = nullStrPtr(outputFormat)
-	r.entry.OutputCompression = nullIntPtr(outputCompression)
-	r.entry.Complexity = nullStrPtr(complexity)
-	r.entry.FrameCount = nullIntPtr(frameCount)
-	r.entry.FrameDurationMs = nullIntPtr(frameDurationMs)
-	if markupApplied.Valid {
-		b := markupApplied.Int64 != 0
+func (s *galleryRowScanner) materialize() galleryRow {
+	r := galleryRow{
+		entry: galleryschema.GalleryEntry{
+			ID:                 s.id,
+			Prompt:             s.prompt,
+			Size:               s.size,
+			Filename:           s.filename,
+			ThumbnailFilename:  nullStrPtr(s.thumbFilename),
+			CreatedAt:          s.createdAt,
+			CompletedAt:        nullStrPtr(s.completedAt),
+			ImageWidth:         nullIntPtr(s.imageWidth),
+			ImageHeight:        nullIntPtr(s.imageHeight),
+			SentPrompt:         nullStrPtr(s.sentPrompt),
+			RevisedPrompt:      nullStrPtr(s.revisedPrompt),
+			ReportedSize:       nullStrPtr(s.reportedSize),
+			ReportedQuality:    nullStrPtr(s.reportedQuality),
+			UpstreamDurationMs: nullIntPtr(s.upstreamDurationMs),
+			ChromaStatus:       nullStrPtr(s.chromaStatus),
+			Diagnostics:        normalizeDiagnostics(s.diagnosticsJSON),
+			Model:              nullStrPtr(s.model),
+			Quality:            nullStrPtr(s.quality),
+			OutputFormat:       nullStrPtr(s.outputFormat),
+			OutputCompression:  nullIntPtr(s.outputCompression),
+			Complexity:         nullStrPtr(s.complexity),
+			FrameCount:         nullIntPtr(s.frameCount),
+			FrameDurationMs:    nullIntPtr(s.frameDurationMs),
+			Background:         nullStrPtr(s.background),
+			ResponseFormat:     nullStrPtr(s.responseFormat),
+			APIPath:            nullStrPtr(s.apiPath),
+			APIPresetName:      nullStrPtr(s.apiPresetName),
+			Duration:           nullStrPtr(s.duration),
+			Favorite:           s.favorite.Int64 != 0,
+			PasteBack:          nullStrPtr(s.pasteBack),
+			SafetyIdentifier:   nullStrPtr(s.safetyIdentifier),
+		},
+		sortSeq: s.sortSeq.Int64,
+	}
+	if s.markupApplied.Valid {
+		b := s.markupApplied.Int64 != 0
 		r.entry.MarkupApplied = &b
 	}
-	r.entry.Background = nullStrPtr(background)
-	r.entry.ResponseFormat = nullStrPtr(responseFormat)
-	if nVal.Valid {
-		if parsed, err := strconv.Atoi(nVal.String); err == nil {
+	if s.nVal.Valid {
+		if parsed, err := strconv.Atoi(s.nVal.String); err == nil {
 			r.entry.N = &parsed
 		}
 	}
-	r.entry.APIPath = nullStrPtr(apiPath)
-	r.entry.APIPresetName = nullStrPtr(apiPresetName)
-	r.entry.Duration = nullStrPtr(duration)
-	r.entry.Favorite = favorite.Int64 != 0
-	if bytesVal.Valid {
-		v := bytesVal.Int64
+	if s.bytesVal.Valid {
+		v := s.bytesVal.Int64
 		r.entry.Bytes = &v
 	}
-	if maskCoverage.Valid {
-		v := maskCoverage.Float64
+	if s.maskCoverage.Valid {
+		v := s.maskCoverage.Float64
 		r.entry.MaskCoverage = &v
 	}
-	r.entry.PasteBack = nullStrPtr(pasteBack)
-	if pasteBackScale.Valid {
-		v := pasteBackScale.Float64
+	if s.pasteBackScale.Valid {
+		v := s.pasteBackScale.Float64
 		r.entry.PasteBackScale = &v
 	}
-	r.entry.SafetyIdentifier = nullStrPtr(safetyIdentifier)
-	return r, nil
+	return r
+}
+
+func scanGalleryRow(scanner interface{ Scan(...any) error }) (galleryRow, error) {
+	var s galleryRowScanner
+	if err := scanner.Scan(s.bind()...); err != nil {
+		return galleryRow{}, err
+	}
+	return s.materialize(), nil
 }
 
 func nullStrPtr(v sql.NullString) *string {
@@ -543,6 +581,7 @@ func queryGalleryRowsOnConn(
 	conn *sql.Conn,
 	sqlStr string,
 	args []any,
+	capHint int,
 ) ([]galleryRow, error) {
 	rows, err := conn.QueryContext(ctx, sqlStr, args...)
 	if err != nil {
@@ -550,13 +589,23 @@ func queryGalleryRowsOnConn(
 	}
 	defer func() { _ = rows.Close() }()
 
-	var out []galleryRow
+	var (
+		out  []galleryRow
+		scan *galleryRowScanner
+		dest []any
+	)
 	for rows.Next() {
-		r, err := scanGalleryRow(rows)
-		if err != nil {
+		if scan == nil {
+			scan = new(galleryRowScanner)
+			dest = scan.bind()
+			if capHint > 0 {
+				out = make([]galleryRow, 0, capHint)
+			}
+		}
+		if err := rows.Scan(dest...); err != nil {
 			return nil, err
 		}
-		out = append(out, r)
+		out = append(out, scan.materialize())
 	}
 	return out, rows.Err()
 }
@@ -674,7 +723,7 @@ func queryPromptBoundedWindowOnConn(
 	WHERE prompt COLLATE NOCASE LIKE ? ESCAPE '\'
 	LIMIT ?`
 
-	rows, err := queryGalleryRowsOnConn(ctx, conn, sqlStr, args)
+	rows, err := queryGalleryRowsOnConn(ctx, conn, sqlStr, args, need)
 	if err != nil {
 		return nil, false, err
 	}
@@ -733,6 +782,7 @@ func (s *Store) getGalleryPageRowsByAnchorOnConn(
 			conn,
 			`SELECT `+galleryColumnsSQL+` FROM gallery_entries `+plan.execWhereSQL+` ORDER BY sort_seq DESC, id DESC LIMIT ? OFFSET ?`,
 			seedArgs,
+			1,
 		)
 		if err != nil {
 			return nil, err
@@ -783,6 +833,7 @@ func (s *Store) getGalleryPageRowsByAnchorOnConn(
 				conn,
 				`SELECT `+galleryColumnsSQL+` FROM gallery_entries `+exactWhere+` LIMIT 1`,
 				exactArgs,
+				1,
 			)
 			if err != nil {
 				return nil, err
@@ -794,6 +845,7 @@ func (s *Store) getGalleryPageRowsByAnchorOnConn(
 				conn,
 				`SELECT `+galleryColumnsSQL+` FROM gallery_entries `+keysetWhere+` ORDER BY sort_seq DESC, id DESC LIMIT ?`,
 				afterArgs,
+				afterLimit,
 			)
 			if err != nil {
 				return nil, err
@@ -807,22 +859,19 @@ func (s *Store) getGalleryPageRowsByAnchorOnConn(
 		}
 	} else {
 		rowsToSkip := pageDelta*pageSize - 1
-		scanLimit := rowsToSkip + limit
-		afterArgs := append(append([]any{}, plan.execParams...), anchorSortSeq, anchorID, scanLimit)
+		afterArgs := append(append([]any{}, plan.execParams...), anchorSortSeq, anchorID, limit, rowsToSkip)
 		var err error
 		scanned, err = queryGalleryRowsOnConn(
 			ctx,
 			conn,
-			`SELECT `+galleryColumnsSQL+` FROM gallery_entries `+keysetWhere+` ORDER BY sort_seq DESC, id DESC LIMIT ?`,
+			`SELECT `+galleryColumnsSQL+` FROM gallery_entries `+keysetWhere+` ORDER BY sort_seq DESC, id DESC LIMIT ? OFFSET ?`,
 			afterArgs,
+			limit,
 		)
 		if err != nil {
 			return nil, err
 		}
-		if rowsToSkip < len(scanned) {
-			end := min(len(scanned), rowsToSkip+limit)
-			result = scanned[rowsToSkip:end]
-		}
+		result = scanned
 	}
 
 	if len(result) > 0 {
@@ -830,6 +879,7 @@ func (s *Store) getGalleryPageRowsByAnchorOnConn(
 	}
 
 	timingsMs["anchor_ms"] = roundMs(time.Since(started))
+	// anchor_scan_rows reports rows materialized into Go; SQLite still traverses OFFSET within the anchored range.
 	timingsMs["anchor_scan_rows"] = float64(len(scanned))
 	if anchoredByOffset {
 		timingsMs["anchor_seeded_by_offset"] = 1
@@ -961,11 +1011,16 @@ func (s *Store) GetGalleryPage(ctx context.Context, opts PageOptions) (*PageResu
 						}
 					}
 					if !usedWindow {
+						rowCap := pageSize + 1
+						if opts.IncludeCounts && total < rowCap {
+							rowCap = total
+						}
 						args := append(append([]any{}, plan.execParams...), pageSize+1, offset)
 						rows, err = queryGalleryRowsOnConn(
 							ctx, conn,
 							`SELECT `+galleryColumnsSQL+` FROM gallery_entries `+plan.execWhereSQL+` ORDER BY sort_seq DESC, id DESC LIMIT ? OFFSET ?`,
 							args,
+							rowCap,
 						)
 					}
 				}
@@ -1003,6 +1058,7 @@ func (s *Store) GetGalleryPage(ctx context.Context, opts PageOptions) (*PageResu
 						ctx, conn,
 						`SELECT `+galleryColumnsSQL+` FROM gallery_entries `+cWhere+` ORDER BY sort_seq ASC, id ASC LIMIT ?`,
 						args,
+						need,
 					)
 					if err != nil {
 						return err
@@ -1022,11 +1078,9 @@ func (s *Store) GetGalleryPage(ctx context.Context, opts PageOptions) (*PageResu
 				if hasPrev {
 					rawRows = rawRows[:pageSize]
 				}
-				// Reverse rows to DESC order
-				rows = make([]galleryRow, len(rawRows))
-				for i := range rawRows {
-					rows[i] = rawRows[len(rawRows)-1-i]
-				}
+				// Reverse rows in place to DESC order; fetched has no other consumers.
+				slices.Reverse(rawRows)
+				rows = rawRows
 				if needFallbackHasNext && len(rows) > 0 {
 					last := rows[len(rows)-1]
 					afterWhere := combineWhere(plan.execWhereSQL, "(sort_seq, id) < (?, ?)")
@@ -1057,6 +1111,7 @@ func (s *Store) GetGalleryPage(ctx context.Context, opts PageOptions) (*PageResu
 						ctx, conn,
 						`SELECT `+galleryColumnsSQL+` FROM gallery_entries `+cWhere+` ORDER BY sort_seq DESC, id DESC LIMIT ?`,
 						args,
+						need,
 					)
 					if err != nil {
 						return err
@@ -1240,6 +1295,7 @@ func (s *Store) GetGalleryEntriesByIDs(ctx context.Context, imageIDs []string) (
 				conn,
 				`SELECT `+galleryColumnsSQL+` FROM gallery_entries WHERE id IN (`+placeholders+`)`,
 				args,
+				min(len(chunk), 128),
 			)
 			if err != nil {
 				return err

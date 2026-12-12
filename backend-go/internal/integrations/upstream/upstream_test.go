@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"strings"
 	"testing"
@@ -324,5 +325,149 @@ func TestIterBoundedSSEJSONEvents64KiBBoundaryLines(t *testing.T) {
 				t.Fatalf("unexpected decoded events: %+v", events)
 			}
 		})
+	}
+}
+
+type chunkedErrReader struct {
+	payload []byte
+	pos     int
+	chunk   int
+	err     error
+}
+
+func (r *chunkedErrReader) Read(p []byte) (int, error) {
+	if r.pos >= len(r.payload) {
+		if r.err != nil {
+			return 0, r.err
+		}
+		return 0, io.EOF
+	}
+	limit := min(len(p), r.chunk)
+	n := copy(p[:limit], r.payload[r.pos:])
+	r.pos += n
+	if r.pos >= len(r.payload) && r.err != nil {
+		return n, r.err
+	}
+	return n, nil
+}
+
+func TestReadLimitedBytesUnknownLengthAndUntrustedHeaders(t *testing.T) {
+	for _, size := range []int{128, 2048, 64 * 1024} {
+		payload := bytes.Repeat([]byte("z"), size)
+		got, err := ReadLimitedBytes(bytes.NewReader(payload), -1, 128*1024)
+		if err != nil || !bytes.Equal(got, payload) {
+			t.Fatalf("unknown length size=%d failed: err=%v len=%d", size, err, len(got))
+		}
+	}
+
+	// Power-of-two unknown length via twoStepReader should not double on trailing EOF read.
+	const pow2Size = 64 * 1024
+	pow2Data := bytes.Repeat([]byte("k"), pow2Size)
+	gotPow2, err := readAllSized(&twoStepReader{payload: pow2Data}, -1, pow2Size*4)
+	if err != nil || len(gotPow2) != pow2Size || cap(gotPow2) >= pow2Size*2 {
+		t.Fatalf("unknown length power-of-two len=%d cap=%d err=%v", len(gotPow2), cap(gotPow2), err)
+	}
+
+	// Exact maxBytes succeeds; maxBytes+1 fails.
+	const maxBytes = 4096
+	exact := bytes.Repeat([]byte("a"), maxBytes)
+	gotExact, err := ReadLimitedBytes(bytes.NewReader(exact), -1, maxBytes)
+	if err != nil || !bytes.Equal(gotExact, exact) {
+		t.Fatalf("exact maxBytes failed: err=%v len=%d", err, len(gotExact))
+	}
+	over := bytes.Repeat([]byte("a"), maxBytes+1)
+	if _, err := ReadLimitedBytes(bytes.NewReader(over), -1, maxBytes); err == nil || !strings.Contains(err.Error(), "too large") {
+		t.Fatalf("expected too large for maxBytes+1 unknown length, got %v", err)
+	}
+
+	// Untrusted smaller Content-Length with larger actual body.
+	if got, err := ReadLimitedBytes(bytes.NewReader(exact), 10, maxBytes); err != nil || !bytes.Equal(got, exact) {
+		t.Fatalf("untrusted small Content-Length within maxBytes failed: err=%v len=%d", err, len(got))
+	}
+	if _, err := ReadLimitedBytes(bytes.NewReader(over), 10, maxBytes); err == nil || !strings.Contains(err.Error(), "too large") {
+		t.Fatalf("untrusted small Content-Length exceeding maxBytes should fail, got %v", err)
+	}
+
+	// Reader error propagation.
+	sentinel := errors.New("boom-read")
+	if _, err := ReadLimitedBytes(&chunkedErrReader{payload: []byte("abc"), chunk: 2, err: sentinel}, -1, maxBytes); !errors.Is(err, sentinel) {
+		t.Fatalf("expected wrapped sentinel read error, got %v", err)
+	}
+}
+
+func TestIterBoundedSSEJSONEventsEdgeCases(t *testing.T) {
+	// 1. Frame size exact maxFrameBytes succeeds; maxFrameBytes+1 fails cleanly.
+	exactFrame := `data: {"k":"` + strings.Repeat("a", 64) + `"}` + "\n\n"
+	exactFrameLen := len(exactFrame) - 1 // includes the line's trailing '\n'
+	var exactCount int
+	if err := IterBoundedSSEJSONEvents(strings.NewReader(exactFrame), 4096, exactFrameLen, "test", func(ev map[string]any) error {
+		exactCount++
+		if len(ev["k"].(string)) != 64 {
+			t.Fatalf("unexpected payload len")
+		}
+		return nil
+	}); err != nil || exactCount != 1 {
+		t.Fatalf("exact maxFrameBytes failed: count=%d err=%v", exactCount, err)
+	}
+
+	overSingle := `data: {"k":"` + strings.Repeat("a", 65) + `"}` + "\n\n"
+	if err := IterBoundedSSEJSONEvents(strings.NewReader(overSingle), 4096, exactFrameLen, "test", func(map[string]any) error {
+		return nil
+	}); err == nil || !strings.Contains(err.Error(), "frame exceeded max size") {
+		t.Fatalf("expected frame exceeded on maxFrameBytes+1, got %v", err)
+	}
+
+	// Multi-chunk (>64 KiB) frame exceeding maxFrameBytes by 1 byte.
+	const limit64KPlus = 70 * 1024
+	overMulti := `data: {"k":"` + strings.Repeat("b", limit64KPlus+1-len(`data: {"k":""}`)-1) + `"}` + "\n\n"
+	if err := IterBoundedSSEJSONEvents(strings.NewReader(overMulti), 256*1024, limit64KPlus, "test", func(map[string]any) error {
+		return nil
+	}); err == nil || !strings.Contains(err.Error(), "frame exceeded max size") {
+		t.Fatalf("expected frame exceeded on >64KiB maxFrameBytes+1, got %v", err)
+	}
+
+	// 2. Callback early stop does not leak leftover pooled reader state to subsequent calls.
+	stopErr := errors.New("stop-now")
+	multiFrame := "data: {\"n\":1}\n\ndata: {\"n\":2}\n\ndata: {\"n\":3}\n\n"
+	seen := 0
+	err := IterBoundedSSEJSONEvents(strings.NewReader(multiFrame), 4096, 1024, "test", func(ev map[string]any) error {
+		seen++
+		return stopErr
+	})
+	if !errors.Is(err, stopErr) || seen != 1 {
+		t.Fatalf("early stop got err=%v seen=%d", err, seen)
+	}
+	var nextVals []float64
+	if err := IterBoundedSSEJSONEvents(strings.NewReader("data: {\"n\":99}"), 4096, 1024, "test", func(ev map[string]any) error {
+		nextVals = append(nextVals, ev["n"].(float64))
+		return nil
+	}); err != nil || len(nextVals) != 1 || nextVals[0] != 99 {
+		t.Fatalf("pooled reader polluted next stream: vals=%v err=%v", nextVals, err)
+	}
+
+	// 3. Consecutive >64 KiB frames in the same stream must reuse slice cleanly without cross-frame corruption.
+	var sb strings.Builder
+	wants := []string{strings.Repeat("x", 100*1024), strings.Repeat("y", 150*1024), strings.Repeat("z", 80*1024)}
+	for i, w := range wants {
+		sb.WriteString("data: {\"i\":")
+		_ = sb.WriteByte(byte('0' + i))
+		sb.WriteString(",\"v\":\"")
+		sb.WriteString(w)
+		sb.WriteString("\"}\r\n\r\n")
+	}
+	var gotFrames []string
+	if err := IterBoundedSSEJSONEvents(strings.NewReader(sb.String()), 2*1024*1024, 512*1024, "test", func(ev map[string]any) error {
+		gotFrames = append(gotFrames, ev["v"].(string))
+		return nil
+	}); err != nil {
+		t.Fatalf("consecutive large frames failed: %v", err)
+	}
+	if len(gotFrames) != len(wants) {
+		t.Fatalf("got %d large frames, want %d", len(gotFrames), len(wants))
+	}
+	for i := range wants {
+		if gotFrames[i] != wants[i] {
+			t.Fatalf("large frame %d length/content mismatch: got=%d want=%d", i, len(gotFrames[i]), len(wants[i]))
+		}
 	}
 }

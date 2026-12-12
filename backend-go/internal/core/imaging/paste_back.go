@@ -104,16 +104,6 @@ func PasteBackBytes(resultBytes, primaryBytes, maskBytes []byte, opts PasteBackO
 		band = featherBandMinPx
 	}
 
-	compositeMask := gaussianBlurGray(edited, w, h, float64(band)/2.0)
-	for i, alpha := range compositeMask {
-		v := min(255, int(alpha)*featherGain)
-		if edited[i] > byte(v) {
-			compositeMask[i] = edited[i]
-		} else {
-			compositeMask[i] = byte(v)
-		}
-	}
-
 	// Drift guard on preserved pixels outside edited seam.
 	maxSide := max(w, h)
 	sampleScale := math.Min(1.0, float64(driftSampleMaxPx)/float64(maxSide))
@@ -154,6 +144,16 @@ func PasteBackBytes(resultBytes, primaryBytes, maskBytes []byte, opts PasteBackO
 		}
 		if maxMean > driftThreshold {
 			return pasteBackSkipped(resultBytes, "keep_region_changed")
+		}
+	}
+
+	compositeMask := gaussianBlurGray(edited, w, h, float64(band)/2.0)
+	for i, alpha := range compositeMask {
+		v := min(255, int(alpha)*featherGain)
+		if edited[i] > byte(v) {
+			compositeMask[i] = edited[i]
+		} else {
+			compositeMask[i] = byte(v)
 		}
 	}
 
