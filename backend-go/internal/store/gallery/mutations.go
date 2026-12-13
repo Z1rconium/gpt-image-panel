@@ -57,16 +57,36 @@ func (s *Store) InvalidateLocalCaches() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.countCache = make(map[string]cachedInt64)
+	s.countCacheOrder = nil
 	s.totalBytesCache = make(map[string]cachedInt64)
+	s.totalBytesCacheOrder = nil
 	s.filterCacheSet = false
 }
 
-func invalidateGalleryQueryCachesOnConn(ctx context.Context, conn *sql.Conn) error {
-	if _, err := conn.ExecContext(
+// bumpGalleryVersionOnConn increments gallery_version, invalidating every
+// version-keyed cache (in-memory counts, filter options, anchor lookups)
+// without touching the anchor table itself.
+func bumpGalleryVersionOnConn(ctx context.Context, conn *sql.Conn) error {
+	_, err := conn.ExecContext(
 		ctx,
 		`INSERT INTO gallery_meta (key, value) VALUES ('gallery_version', '1')
 		 ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(COALESCE(value, '0') AS INTEGER) + 1 AS TEXT)`,
-	); err != nil {
+	)
+	return err
+}
+
+// invalidateGalleryQueryCachesOnConn bumps the version AND clears deep-page
+// anchors. Reserve the full clear for mutations that reorder rows or change
+// filter fields (favorite/model/size/created_at/sort_seq/filename) and for
+// table rebuilds (imports, delete-all, collections): there the anchor rows
+// are wrong as navigation keys and the clear bounds the table.
+//
+// Insert-like changes (a new image lands at sort_seq = max+1 on top) and
+// deletions only bump the version: existing (sort_seq, id) anchor keysets
+// stay valid, version-keyed lookups safely skip stale rows, and per-query
+// pruning plus the next full clear reclaim them.
+func invalidateGalleryQueryCachesOnConn(ctx context.Context, conn *sql.Conn) error {
+	if err := bumpGalleryVersionOnConn(ctx, conn); err != nil {
 		return err
 	}
 	_, err := conn.ExecContext(ctx, `DELETE FROM gallery_page_anchors`)
@@ -186,6 +206,7 @@ func (s *Store) UpdateGalleryFavorite(ctx context.Context, imageID string, favor
 		favInt = 1
 	}
 	var out *galleryschema.GalleryEntry
+	var thumbStatus map[string]string
 	err := s.db.WriteTx(ctx, func(conn *sql.Conn) error {
 		row := conn.QueryRowContext(
 			ctx,
@@ -206,11 +227,14 @@ func (s *Store) UpdateGalleryFavorite(ctx context.Context, imageID string, favor
 		if err != nil {
 			return err
 		}
-		hydrateEntry(cfg, &r.entry, thumbMap, time.Now().UTC())
+		// Hydration stats the thumbnail files; keep that filesystem work out
+		// of the write transaction (AddValidatedToGallery is the reference).
 		out = &r.entry
+		thumbStatus = thumbMap
 		return nil
 	}, db.WithMetricName("update_gallery_favorite"))
 	if out != nil {
+		hydrateEntry(cfg, out, thumbStatus, time.Now().UTC())
 		s.InvalidateLocalCaches()
 	}
 	return out, err
@@ -226,50 +250,31 @@ func (s *Store) UpdateGalleryEntriesFavorite(ctx context.Context, imageIDs []str
 	if favorite {
 		favInt = 1
 	}
+	// A single UPDATE per chunk reports the matched rows via RowsAffected,
+	// avoiding the extra SELECT id IN (...) pass.
 	matchedCount := 0
 	err := s.db.WriteTx(ctx, func(conn *sql.Conn) error {
-		var foundIDs []string
+		matchedCount = 0
 		for _, chunk := range db.IterSQLiteInChunks(uniqueIDs, db.DefaultInClauseChunkSize) {
-			placeholders := strings.Repeat("?,", len(chunk)-1) + "?"
-			args := make([]any, len(chunk))
-			for i, id := range chunk {
-				args[i] = id
-			}
-			rows, err := conn.QueryContext(ctx, `SELECT id FROM gallery_entries WHERE id IN (`+placeholders+`)`, args...)
-			if err != nil {
-				return err
-			}
-			for rows.Next() {
-				var id string
-				if err := rows.Scan(&id); err != nil {
-					_ = rows.Close()
-					return err
-				}
-				if id != "" {
-					foundIDs = append(foundIDs, id)
-				}
-			}
-			if err := rows.Err(); err != nil {
-				_ = rows.Close()
-				return err
-			}
-			_ = rows.Close()
-		}
-		if len(foundIDs) == 0 {
-			return nil
-		}
-		for _, chunk := range db.IterSQLiteInChunks(foundIDs, db.DefaultInClauseChunkSize) {
 			placeholders := strings.Repeat("?,", len(chunk)-1) + "?"
 			args := make([]any, 0, len(chunk)+1)
 			args = append(args, favInt)
 			for _, id := range chunk {
 				args = append(args, id)
 			}
-			if _, err := conn.ExecContext(ctx, `UPDATE gallery_entries SET favorite = ? WHERE id IN (`+placeholders+`)`, args...); err != nil {
+			res, err := conn.ExecContext(ctx, `UPDATE gallery_entries SET favorite = ? WHERE id IN (`+placeholders+`)`, args...)
+			if err != nil {
 				return err
 			}
+			affected, err := res.RowsAffected()
+			if err != nil {
+				return err
+			}
+			matchedCount += int(affected)
 		}
-		matchedCount = len(foundIDs)
+		if matchedCount == 0 {
+			return nil
+		}
 		return invalidateGalleryQueryCachesOnConn(ctx, conn)
 	}, db.WithMetricName("update_gallery_entries_favorite"))
 	if matchedCount > 0 {
@@ -432,7 +437,9 @@ func (s *Store) DeleteGalleryImages(ctx context.Context, imageIDs []string) (int
 		if err := applyFilterOptionDeltasOnConn(ctx, conn, deltas); err != nil {
 			return err
 		}
-		if err := invalidateGalleryQueryCachesOnConn(ctx, conn); err != nil {
+		// Deletions keep anchor keysets valid: only bump the version instead
+		// of wiping the anchor table on every remove.
+		if err := bumpGalleryVersionOnConn(ctx, conn); err != nil {
 			return err
 		}
 		var err error
@@ -537,7 +544,9 @@ func (s *Store) DeleteGalleryImagesByFilters(ctx context.Context, filters *Filte
 		if err := applyFilterOptionDeltasOnConn(ctx, conn, deltas); err != nil {
 			return err
 		}
-		if err := invalidateGalleryQueryCachesOnConn(ctx, conn); err != nil {
+		// Deletions keep anchor keysets valid: only bump the version instead
+		// of wiping the anchor table on every remove.
+		if err := bumpGalleryVersionOnConn(ctx, conn); err != nil {
 			return err
 		}
 		var err error
@@ -598,11 +607,47 @@ func (s *Store) DeleteAllGalleryImages(ctx context.Context) (int, int, error) {
 		allFNs[fn] = true
 	}
 	deletedFiles := 0
+	// Re-check DB references in ONE chunked query instead of one pool
+	// round-trip per file: the table was just emptied, so this only guards
+	// against another worker re-referencing a file concurrently.
+	fnList := make([]string, 0, len(allFNs))
 	for fn := range allFNs {
-		// Re-check DB reference? Not necessary immediately after DELETE FROM gallery_entries unless another worker inserted;
-		// preserve safety check just like Python _delete_gallery_file_if_unreferenced!
-		isRef, err := s.IsGalleryFilenameReferenced(ctx, fn)
-		if err != nil || isRef {
+		fnList = append(fnList, fn)
+	}
+	stillReferenced := make(map[string]bool, len(fnList))
+	refErr := s.db.Read(ctx, func(conn *sql.Conn) error {
+		for _, chunk := range db.IterSQLiteInChunks(fnList, db.DefaultInClauseChunkSize) {
+			placeholders := strings.Repeat("?,", len(chunk)-1) + "?"
+			args := make([]any, len(chunk))
+			for i, fn := range chunk {
+				args[i] = fn
+			}
+			rows, err := conn.QueryContext(ctx, `SELECT DISTINCT filename FROM gallery_entries WHERE filename IN (`+placeholders+`)`, args...)
+			if err != nil {
+				return err
+			}
+			for rows.Next() {
+				var fn string
+				if err := rows.Scan(&fn); err != nil {
+					_ = rows.Close()
+					return err
+				}
+				stillReferenced[fn] = true
+			}
+			if err := rows.Err(); err != nil {
+				_ = rows.Close()
+				return err
+			}
+			_ = rows.Close()
+		}
+		return nil
+	})
+	// A failed reference check must never delete a possibly referenced file.
+	if refErr != nil {
+		return total, deletedFiles, nil
+	}
+	for _, fn := range fnList {
+		if stillReferenced[fn] {
 			continue
 		}
 		if imgPath, ok := media.SafeImagePath(cfg.ImagesDir, fn); ok {
@@ -972,90 +1017,111 @@ func (s *Store) importGalleryBatch(ctx context.Context, batch []ImportRecord, im
 		return 0, nil
 	}
 
-	err := s.db.WriteTx(ctx, func(conn *sql.Conn) error {
-		// Dedupe incoming IDs and filenames against existing gallery_entries
+	// Dedupe incoming IDs and filenames against existing gallery_entries on a
+	// read connection BEFORE opening the write transaction, so the file
+	// renames below never run while holding the process-wide write lock.
+	usedIDs := make(map[string]bool)
+	usedFNs := make(map[string]bool)
+	if readErr := s.db.Read(ctx, func(conn *sql.Conn) error {
 		var anyRow int
 		hasRows := conn.QueryRowContext(ctx, `SELECT 1 FROM gallery_entries LIMIT 1`).Scan(&anyRow) == nil
-		usedIDs := make(map[string]bool)
-		usedFNs := make(map[string]bool)
-		if hasRows {
-			inIDs := make([]string, len(items))
-			inFNs := make([]string, len(items))
-			for i, it := range items {
-				inIDs[i] = fmt.Sprint(it.entry["id"])
-				inFNs[i] = it.filename
-			}
-			for _, chunk := range db.IterSQLiteInChunks(inFNs, db.DefaultInClauseChunkSize) {
-				ph := strings.Repeat("?,", len(chunk)-1) + "?"
-				args := make([]any, len(chunk))
-				for i, c := range chunk {
-					args[i] = c
-				}
-				rows, err := conn.QueryContext(ctx, `SELECT DISTINCT filename FROM gallery_entries WHERE filename IN (`+ph+`)`, args...)
-				if err != nil {
-					return err
-				}
-				for rows.Next() {
-					var fn string
-					if err := rows.Scan(&fn); err != nil {
-						_ = rows.Close()
-						return err
-					}
-					usedFNs[fn] = true
-				}
-				_ = rows.Close()
-			}
-			for _, chunk := range db.IterSQLiteInChunks(inIDs, db.DefaultInClauseChunkSize) {
-				ph := strings.Repeat("?,", len(chunk)-1) + "?"
-				args := make([]any, len(chunk))
-				for i, c := range chunk {
-					args[i] = c
-				}
-				rows, err := conn.QueryContext(ctx, `SELECT id FROM gallery_entries WHERE id IN (`+ph+`)`, args...)
-				if err != nil {
-					return err
-				}
-				for rows.Next() {
-					var id string
-					if err := rows.Scan(&id); err != nil {
-						_ = rows.Close()
-						return err
-					}
-					usedIDs[id] = true
-				}
-				_ = rows.Close()
-			}
+		if !hasRows {
+			return nil
 		}
-
-		nextSuffix := make(map[string]int)
-		for i := range items {
-			id := fmt.Sprint(items[i].entry["id"])
-			for usedIDs[id] {
-				id = newUUIDv4()
-			}
-			items[i].entry["id"] = id
-			usedIDs[id] = true
-
-			fn := dedupeFilename(items[i].filename, usedFNs, nextSuffix)
-			items[i].entry["filename"] = fn
-			items[i].filename = fn
-			usedFNs[fn] = true
+		inIDs := make([]string, len(items))
+		inFNs := make([]string, len(items))
+		for i, it := range items {
+			inIDs[i] = fmt.Sprint(it.entry["id"])
+			inFNs[i] = it.filename
 		}
-
-		// Promote temp files onto target filenames
-		for _, it := range items {
-			dest, ok := media.SafeImagePath(cfg.ImagesDir, it.filename)
-			if !ok {
-				return fmt.Errorf("invalid destination filename %s", it.filename)
+		for _, chunk := range db.IterSQLiteInChunks(inFNs, db.DefaultInClauseChunkSize) {
+			ph := strings.Repeat("?,", len(chunk)-1) + "?"
+			args := make([]any, len(chunk))
+			for i, c := range chunk {
+				args[i] = c
 			}
-			if err := os.Rename(it.tmpPath, dest); err != nil {
+			rows, err := conn.QueryContext(ctx, `SELECT DISTINCT filename FROM gallery_entries WHERE filename IN (`+ph+`)`, args...)
+			if err != nil {
 				return err
 			}
+			for rows.Next() {
+				var fn string
+				if err := rows.Scan(&fn); err != nil {
+					_ = rows.Close()
+					return err
+				}
+				usedFNs[fn] = true
+			}
+			_ = rows.Close()
 		}
-		for i := range items {
-			items[i].tmpPath = "" // ownership transferred to dest
+		for _, chunk := range db.IterSQLiteInChunks(inIDs, db.DefaultInClauseChunkSize) {
+			ph := strings.Repeat("?,", len(chunk)-1) + "?"
+			args := make([]any, len(chunk))
+			for i, c := range chunk {
+				args[i] = c
+			}
+			rows, err := conn.QueryContext(ctx, `SELECT id FROM gallery_entries WHERE id IN (`+ph+`)`, args...)
+			if err != nil {
+				return err
+			}
+			for rows.Next() {
+				var id string
+				if err := rows.Scan(&id); err != nil {
+					_ = rows.Close()
+					return err
+				}
+				usedIDs[id] = true
+			}
+			_ = rows.Close()
 		}
+		return nil
+	}); readErr != nil {
+		cleanup()
+		return 0, readErr
+	}
 
+	nextSuffix := make(map[string]int)
+	for i := range items {
+		id := fmt.Sprint(items[i].entry["id"])
+		for usedIDs[id] {
+			id = newUUIDv4()
+		}
+		items[i].entry["id"] = id
+		usedIDs[id] = true
+
+		fn := dedupeFilename(items[i].filename, usedFNs, nextSuffix)
+		items[i].entry["filename"] = fn
+		items[i].filename = fn
+		usedFNs[fn] = true
+	}
+
+	// Promote temp files onto target filenames outside the write transaction:
+	// rename latency (significant on NFS/network volumes) must not hold the
+	// single write lock. If the transaction below fails, promoted files become
+	// orphans that CleanupOrphanGalleryFiles reclaims by TTL.
+	for _, it := range items {
+		dest, ok := media.SafeImagePath(cfg.ImagesDir, it.filename)
+		if !ok {
+			cleanup()
+			return 0, fmt.Errorf("invalid destination filename %s", it.filename)
+		}
+		if err := os.Rename(it.tmpPath, dest); err != nil {
+			cleanup()
+			return 0, err
+		}
+	}
+	for i := range items {
+		items[i].tmpPath = "" // ownership transferred to dest
+	}
+	// Verify the promoted files on disk here as well: the per-file stats must
+	// not run inside the write transaction.
+	enqueueNames := make([]string, 0, len(items))
+	for _, it := range items {
+		enqueueNames = append(enqueueNames, it.filename)
+	}
+	enqueueCandidates := thumbnails.FilterExistingImageFiles(cfg.ImagesDir, enqueueNames)
+
+	err := s.db.WriteTx(ctx, func(conn *sql.Conn) error {
 		// Insert gallery_entries rows
 		var maxSeq int64
 		_ = conn.QueryRowContext(ctx, `SELECT COALESCE(MAX(sort_seq), 0) FROM gallery_entries`).Scan(&maxSeq)
@@ -1084,7 +1150,7 @@ func (s *Store) importGalleryBatch(ctx context.Context, batch []ImportRecord, im
 			addFilterOptionMapDeltas(deltas, it.entry, 1)
 			fNames = append(fNames, it.filename)
 		}
-		if err := thumbnails.EnqueueOnConn(ctx, conn, cfg.ImagesDir, fNames, time.Now().UTC()); err != nil {
+		if err := thumbnails.EnqueuePreparedOnConn(ctx, conn, enqueueCandidates, time.Now().UTC()); err != nil {
 			return err
 		}
 		if err := applyFilterOptionDeltasOnConn(ctx, conn, deltas); err != nil {
@@ -1272,6 +1338,19 @@ func (s *Store) AddValidatedToGallery(
 		insertedRow galleryRow
 		thumbMap    map[string]string
 	)
+	// Promote the staged file before opening the write transaction: rename
+	// latency (significant on NFS/network volumes) must not hold the single
+	// write lock. If the transaction below fails, the promoted file becomes an
+	// orphan that CleanupOrphanGalleryFiles reclaims by TTL.
+	if err := os.Rename(tmpPath, dest); err != nil {
+		return nil, err
+	}
+	tmpPath = ""
+	cleanupTmp = false
+	// Verify the promoted file here: the per-file stat must not run inside
+	// the write transaction.
+	enqueueCandidates := thumbnails.FilterExistingImageFiles(cfg.ImagesDir, []string{filename})
+
 	err = s.db.WriteTx(ctx, func(conn *sql.Conn) error {
 		var prevSeq sql.NullInt64
 		var prevModel, prevPreset, prevSize sql.NullString
@@ -1289,12 +1368,6 @@ func (s *Store) AddValidatedToGallery(
 			entryMap["sort_seq"] = maxSeq + 1
 		}
 
-		if err := os.Rename(tmpPath, dest); err != nil {
-			return err
-		}
-		tmpPath = ""
-		cleanupTmp = false
-
 		vals := make([]any, len(allGalleryColumns))
 		for idx, col := range allGalleryColumns {
 			vals[idx] = coerceGalleryColVal(col, entryMap[col])
@@ -1303,7 +1376,7 @@ func (s *Store) AddValidatedToGallery(
 		if err != nil {
 			return err
 		}
-		if err := thumbnails.EnqueueOnConn(ctx, conn, cfg.ImagesDir, []string{filename}, time.Now().UTC()); err != nil {
+		if err := thumbnails.EnqueuePreparedOnConn(ctx, conn, enqueueCandidates, time.Now().UTC()); err != nil {
 			return err
 		}
 
@@ -1315,7 +1388,9 @@ func (s *Store) AddValidatedToGallery(
 		if err := applyFilterOptionDeltasOnConn(ctx, conn, deltas); err != nil {
 			return err
 		}
-		if err := invalidateGalleryQueryCachesOnConn(ctx, conn); err != nil {
+		// New images land at sort_seq = max+1 on top: existing anchors stay
+		// valid, so only bump the version instead of wiping the table.
+		if err := bumpGalleryVersionOnConn(ctx, conn); err != nil {
 			return err
 		}
 		thumbMap, err = s.getThumbnailStatusMapOnConn(ctx, conn, []galleryRow{r})
@@ -1349,6 +1424,7 @@ func (s *Store) UpdateGalleryEntry(ctx context.Context, imageID string, updates 
 		}
 	}
 	var out *galleryschema.GalleryEntry
+	var thumbStatus map[string]string
 	err := s.db.WriteTx(ctx, func(conn *sql.Conn) error {
 		row := conn.QueryRowContext(ctx, `SELECT `+galleryColumnsSQL+` FROM gallery_entries WHERE id = ?`, imageID)
 		cur, err := scanGalleryRow(row)
@@ -1404,12 +1480,17 @@ func (s *Store) UpdateGalleryEntry(ctx context.Context, imageID string, updates 
 		if err != nil {
 			return err
 		}
-		hydrateEntry(cfg, &cur.entry, thumbMap, time.Now().UTC())
+		// Hydration stats the thumbnail files; keep that filesystem work out
+		// of the write transaction (AddValidatedToGallery is the reference).
+		thumbStatus = thumbMap
 		out = &cur.entry
 		return nil
 	}, db.WithMetricName("update_gallery_entry"))
 	if err != nil {
 		return nil, err
+	}
+	if out != nil {
+		hydrateEntry(cfg, out, thumbStatus, time.Now().UTC())
 	}
 	if len(keys) > 0 {
 		s.InvalidateLocalCaches()

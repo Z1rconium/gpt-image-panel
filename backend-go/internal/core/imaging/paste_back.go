@@ -49,8 +49,10 @@ func PasteBackBytes(resultBytes, primaryBytes, maskBytes []byte, opts PasteBackO
 	if err != nil {
 		return pasteBackSkipped(resultBytes, "decode")
 	}
-	maskImg, err := DecodeRGBA(maskBytes, maxPixels)
-	if err != nil || maskImg.W != primary.W || maskImg.H != primary.H {
+	// Only the mask's alpha band is consumed: decode it directly instead of
+	// materializing a full RGBA plane (4x smaller at 2048^2).
+	maskAlpha, mw, mh, err := DecodeAlpha(maskBytes, maxPixels)
+	if err != nil || mw != primary.W || mh != primary.H {
 		return pasteBackSkipped(resultBytes, "decode")
 	}
 	// Read the result dimensions from the header: the aspect guard only needs the size,
@@ -91,12 +93,15 @@ func PasteBackBytes(resultBytes, primaryBytes, maskBytes []byte, opts PasteBackO
 	}
 
 	w, h := primary.W, primary.H
-	edited := make([]byte, w*h)
-	for i := 0; i < w*h; i++ {
-		if maskImg.RGBA[i*4+3] == 0 {
-			edited[i] = 255
+	edited, editedPooled := acquirePooledBytes(w * h)
+	_ = stripParallel(w*h, func(start, end int) int {
+		for i := start; i < end; i++ {
+			if maskAlpha[i] == 0 {
+				edited[i] = 255
+			}
 		}
-	}
+		return 0
+	})
 
 	minSide := min(w, h)
 	band := int(math.RoundToEven(featherBandFraction * float64(minSide)))
@@ -143,11 +148,14 @@ func PasteBackBytes(resultBytes, primaryBytes, maskBytes []byte, opts PasteBackO
 			}
 		}
 		if maxMean > driftThreshold {
+			releasePooledBytes(edited, editedPooled)
 			return pasteBackSkipped(resultBytes, "keep_region_changed")
 		}
 	}
 
-	compositeMask := gaussianBlurGray(edited, w, h, float64(band)/2.0)
+	compositeMask, maskPooled := acquirePooledBytes(w * h)
+	gaussianBlurGrayInto(edited, compositeMask, w, h, float64(band)/2.0)
+	releasePooledBytes(edited, editedPooled)
 	for i, alpha := range compositeMask {
 		v := min(255, int(alpha)*featherGain)
 		if edited[i] > byte(v) {
@@ -163,7 +171,7 @@ func PasteBackBytes(resultBytes, primaryBytes, maskBytes []byte, opts PasteBackO
 		bands = 4
 	}
 	pixels := w * h
-	outPixels := make([]byte, pixels*bands)
+	outPixels, outPooled := acquirePooledBytes(pixels * bands)
 	compositeRange := func(startPx, endPx int) {
 		for i := startPx; i < endPx; i++ {
 			srcIdx := i * 4
@@ -222,6 +230,8 @@ func PasteBackBytes(resultBytes, primaryBytes, maskBytes []byte, opts PasteBackO
 		}
 	}
 	encoded, err := EncodeRaster(outPixels, w, h, bands, imgFmt, quality, false, primary.ICCProfile)
+	releasePooledBytes(outPixels, outPooled)
+	releasePooledBytes(compositeMask, maskPooled)
 	if err != nil {
 		return nil, "", nil, fmt.Errorf("encode composed %s: %w", imgFmt, err)
 	}

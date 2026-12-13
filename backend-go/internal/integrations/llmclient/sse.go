@@ -9,6 +9,9 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
 
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/redaction"
 )
@@ -38,6 +41,56 @@ func (b *byteLimitReader) Read(p []byte) (int, error) {
 	return n, err
 }
 
+// IdleTimeoutReader wraps a response body so a read stall longer than idle
+// cancels the request context (unblocking the read) without a watcher
+// goroutine: each Read arms a one-shot timer that fires cancel on the runtime
+// timer goroutine and disarms on return.
+type IdleTimeoutReader struct {
+	r       io.Reader
+	cancel  context.CancelFunc
+	idle    time.Duration
+	expired atomic.Bool
+}
+
+// WrapIdleTimeout wraps body with a per-read stall limit of idle. cancel must
+// cancel the request context the body reads are bound to. idle <= 0 keeps the
+// body unguarded.
+func WrapIdleTimeout(body io.Reader, cancel context.CancelFunc, idle time.Duration) *IdleTimeoutReader {
+	return &IdleTimeoutReader{r: body, cancel: cancel, idle: idle}
+}
+
+// Expired reports whether the idle deadline fired since the last successful read.
+func (i *IdleTimeoutReader) Expired() bool {
+	return i.expired.Load()
+}
+
+func (i *IdleTimeoutReader) Read(p []byte) (int, error) {
+	if i.idle <= 0 || i.r == nil {
+		if i.r == nil {
+			return 0, io.EOF
+		}
+		return i.r.Read(p)
+	}
+	t := time.AfterFunc(i.idle, func() {
+		i.expired.Store(true)
+		if i.cancel != nil {
+			i.cancel()
+		}
+	})
+	n, err := i.r.Read(p)
+	t.Stop()
+	return n, err
+}
+
+// sseScannerPool recycles the 64KB scanner buffers allocated per SSE stream
+// (upstream/transport.go's sseReaderPool is the precedent).
+var sseScannerPool = sync.Pool{
+	New: func() any {
+		buf := make([]byte, 64*1024)
+		return &buf
+	},
+}
+
 // StreamSSE incrementally reads bounded SSE JSON frames and invokes onEvent per parsed JSON object.
 func StreamSSE(
 	reqCtx context.Context,
@@ -53,7 +106,9 @@ func StreamSSE(
 	}
 	lr := &byteLimitReader{r: body, remaining: maxRespBytes, label: label}
 	scanner := bufio.NewScanner(lr)
-	scanner.Buffer(make([]byte, 64*1024), int(max(64*1024, maxFrameBytes)))
+	bufPtr := sseScannerPool.Get().(*[]byte)
+	scanner.Buffer((*bufPtr)[:0], int(max(64*1024, maxFrameBytes)))
+	defer sseScannerPool.Put(bufPtr)
 
 	var dataLines []string
 	flushFrame := func() (stop bool, err error) {

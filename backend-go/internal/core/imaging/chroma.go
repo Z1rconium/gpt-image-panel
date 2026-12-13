@@ -59,7 +59,7 @@ func RemoveChromaBackground(imageBytes []byte, mode string, maxPixels int64) ([]
 		return imageBytes, "not_detected", nil
 	}
 
-	visited := make([]byte, w*h)
+	visited, visitedPooled := acquirePooledBytes(w * h)
 	for _, idx := range curr {
 		visited[idx] = 1
 	}
@@ -105,21 +105,34 @@ func RemoveChromaBackground(imageBytes []byte, mode string, maxPixels int64) ([]
 	}
 
 	// Reuse visited in place as the 0/255 alpha mask for gaussianBlurGray.
-	for i, v := range visited {
-		if v == 0 {
-			visited[i] = 255
-		} else {
-			visited[i] = 0
+	_ = stripParallel(w*h, func(start, end int) int {
+		for i := start; i < end; i++ {
+			if visited[i] == 0 {
+				visited[i] = 255
+			} else {
+				visited[i] = 0
+			}
 		}
-	}
-	blurredAlpha := gaussianBlurGray(visited, w, h, 0.8)
+		return 0
+	})
+	// The blur consumes its input, so the pooled visited buffer can go back
+	// to its pool as soon as the blur returns.
+	blurredAlpha, blurredPooled := acquirePooledBytes(w * h)
+	gaussianBlurGrayInto(visited, blurredAlpha, w, h, 0.8)
+	releasePooledBytes(visited, visitedPooled)
 	// DecodeRGBA returns an unshared pixel slice, so modulate alpha in place.
-	for i := 0; i < w*h; i++ {
-		origA := uint32(rgba[i*4+3])
-		maskA := uint32(blurredAlpha[i])
-		// Pillow ImageChops.multiply scaling: (a * b) / 255 rounded
-		rgba[i*4+3] = byte((origA*maskA + 127) / 255)
-	}
+	// Constant-stride induction keeps bounds checks off the per-pixel path.
+	totalPx := w * h
+	_ = stripParallel(totalPx, func(start, end int) int {
+		for off := start*4 + 3; off < end*4; off += 4 {
+			origA := uint32(rgba[off])
+			maskA := uint32(blurredAlpha[off>>2])
+			// Pillow ImageChops.multiply scaling: (a * b) / 255 rounded
+			rgba[off] = byte((origA*maskA + 127) / 255)
+		}
+		return 0
+	})
+	releasePooledBytes(blurredAlpha, blurredPooled)
 
 	outPNG, err := EncodeRaster(rgba, w, h, 4, "png", 6, false, nil)
 	if err != nil {

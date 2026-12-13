@@ -67,7 +67,9 @@ func NewService(
 	opts ...Option,
 ) *Service {
 	if tsClient == nil {
-		tsClient = turnstile.NewClient(nil)
+		// Verify through the shared SSRF-guarded client pool instead of a
+		// per-verification http.Client on the default transport.
+		tsClient = turnstile.NewClientFromStore(cfgStore)
 	}
 	s := &Service{
 		cfgStore:  cfgStore,

@@ -32,16 +32,24 @@ func ValidateAndNormalizeImageFile(
 	if err != nil {
 		return "", 0, 0, 0, err
 	}
-	decoded, err := DecodeRGBA(raw, maxPixels)
+	// Zero-pixel-decode header probe: W/H/Orientation plus the pixel-cap check.
+	header, err := ProbeHeader(raw, maxPixels)
 	if err != nil {
 		return "", 0, 0, 0, err
 	}
-	w, h, orient := decoded.W, decoded.H, decoded.Orientation
-	if orient <= 1 || !OrientationRewriteFormats[detectedFmt] {
-		return detectedFmt, w, h, int64(len(raw)), nil
+	w, h, orient := header.W, header.H, header.Orientation
+	needsRewrite := orient > 1 && OrientationRewriteFormats[detectedFmt]
+	if needsRewrite {
+		upW, upH := orientationUprightSize(w, h, orient)
+		if maskSize != nil && (*maskSize == [2]int{w, h}) && (upW != w || upH != h) {
+			needsRewrite = false
+		}
 	}
-	upW, upH := orientationUprightSize(w, h, orient)
-	if maskSize != nil && (*maskSize == [2]int{w, h}) && (upW != w || upH != h) {
+	if !needsRewrite {
+		// Streaming full-decode integrity check without materializing pixels.
+		if _, _, err := InspectRaster(raw, maxPixels); err != nil {
+			return "", 0, 0, 0, err
+		}
 		return detectedFmt, w, h, int64(len(raw)), nil
 	}
 
@@ -51,13 +59,6 @@ func ValidateAndNormalizeImageFile(
 	}
 	bands := 4
 	if !upright.HasAlpha {
-		rgb := make([]byte, upright.W*upright.H*3)
-		for i := 0; i < upright.W*upright.H; i++ {
-			rgb[i*3] = upright.RGBA[i*4]
-			rgb[i*3+1] = upright.RGBA[i*4+1]
-			rgb[i*3+2] = upright.RGBA[i*4+2]
-		}
-		upright.RGBA = rgb
 		bands = 3
 	}
 	quality := -1
@@ -70,7 +71,7 @@ func ValidateAndNormalizeImageFile(
 	case "webp":
 		lossless = true
 	}
-	reencoded, err := EncodeRaster(upright.RGBA, upright.W, upright.H, bands, detectedFmt, quality, lossless, decoded.ICCProfile)
+	reencoded, err := EncodeRasterBandSelect(upright.RGBA, upright.W, upright.H, 4, bands, detectedFmt, quality, lossless, upright.ICCProfile)
 	if err != nil {
 		return "", 0, 0, 0, err
 	}

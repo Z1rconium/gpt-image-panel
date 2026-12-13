@@ -336,9 +336,7 @@ func (s *Service) pollJSON(ctx context.Context, client *http.Client, method, tar
 		if rerr != nil {
 			return nil, resp.StatusCode, &retryablePollError{msg: rerr.Error(), status: resp.StatusCode}
 		}
-		if len(txt) > maxPollErrorTextChars {
-			txt = txt[:maxPollErrorTextChars]
-		}
+		txt = utils.ClipRunes(txt, maxPollErrorTextChars)
 		return nil, resp.StatusCode, &retryablePollError{
 			msg:    redaction.RedactSensitiveText(fmt.Sprintf("HTTP %d: %s", resp.StatusCode, txt), secrets...),
 			status: resp.StatusCode,

@@ -429,7 +429,12 @@ func SyncGalleryToR2(
 		publish("checkpoint", "Checkpoint after "+candidates[len(candidates)-1].filename, candidates[len(candidates)-1].filename)
 
 		if opts.StateRecorder != nil && len(confirmedRows) > 0 {
-			_ = opts.StateRecorder(ctx, confirmedRows)
+			if serr := opts.StateRecorder(ctx, confirmedRows); serr != nil {
+				// Count the rows as failed: "uploaded remotely, state missing
+				// locally" would silently drift on the next comparison pass.
+				res.FailedCount += int64(len(confirmedRows))
+				errorsList = append(errorsList, fmt.Sprintf("state recorder: %v", serr))
+			}
 		}
 	}
 

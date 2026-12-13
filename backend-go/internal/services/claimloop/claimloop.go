@@ -12,10 +12,14 @@ type Config[T any] struct {
 	Name         string
 	RunningLimit func() int
 	IdleInterval time.Duration
-	MaxBackoff   time.Duration
-	KickCh       <-chan struct{}
-	PrecheckFn   func(ctx context.Context) (bool, error)
-	ClaimFn      func(ctx context.Context) (*T, error)
+	// IdleIntervalFn optionally re-reads the idle interval every cycle so
+	// hot-reloaded settings apply without restarting the loop; when set it
+	// takes precedence over IdleInterval.
+	IdleIntervalFn func() time.Duration
+	MaxBackoff     time.Duration
+	KickCh         <-chan struct{}
+	PrecheckFn     func(ctx context.Context) (bool, error)
+	ClaimFn        func(ctx context.Context) (*T, error)
 	// BatchClaimFn optionally claims up to n items in one storage round-trip.
 	// When set it replaces ClaimFn and the per-item precheck: claiming a burst
 	// used to cost n precheck reads plus n write transactions.
@@ -32,15 +36,17 @@ type Config[T any] struct {
 // Run runs the claim -> execute -> adaptive idle-backoff loop until ctx is cancelled,
 // draining all active spawned item tasks before returning.
 func Run[T any](ctx context.Context, cfg Config[T]) error {
-	idleBase := max(10*time.Millisecond, cfg.IdleInterval)
-	maxBackoff := max(idleBase, cfg.MaxBackoff)
-	idleDelay := idleBase
+	idleBase := func() time.Duration {
+		if cfg.IdleIntervalFn != nil {
+			if d := cfg.IdleIntervalFn(); d > 0 {
+				return max(10*time.Millisecond, d)
+			}
+		}
+		return max(10*time.Millisecond, cfg.IdleInterval)
+	}
+	maxBackoff := func() time.Duration { return max(idleBase(), cfg.MaxBackoff) }
+	idleDelay := idleBase()
 	forceClaim := false
-
-	doneCh := make(chan struct{}, 64)
-	var mu sync.Mutex
-	activeCount := 0
-	var wg sync.WaitGroup
 
 	getLimit := func() int {
 		if cfg.RunningLimit != nil {
@@ -50,6 +56,13 @@ func Run[T any](ctx context.Context, cfg Config[T]) error {
 		}
 		return 1
 	}
+
+	// Size the done channel so every in-flight task can queue a completion
+	// signal; a full buffer would drop wakes and stretch the idle backoff.
+	doneCh := make(chan struct{}, max(64, getLimit()))
+	var mu sync.Mutex
+	activeCount := 0
+	var wg sync.WaitGroup
 
 	getActive := func() int {
 		mu.Lock()
@@ -68,7 +81,7 @@ func Run[T any](ctx context.Context, cfg Config[T]) error {
 			return true
 		case <-cfg.KickCh:
 			timer.Stop()
-			idleDelay = idleBase
+			idleDelay = idleBase()
 			forceClaim = true
 		case <-doneCh:
 			timer.Stop()
@@ -128,9 +141,9 @@ func Run[T any](ctx context.Context, cfg Config[T]) error {
 				}
 			}
 			if claimed > 0 {
-				idleDelay = idleBase
+				idleDelay = idleBase()
 			} else if getActive() < limit {
-				idleDelay = min(maxBackoff, max(idleBase, idleDelay*2))
+				idleDelay = min(maxBackoff(), max(idleBase(), idleDelay*2))
 			}
 			sleepFor := idleDelay
 			if cfg.SleepIntervalFn != nil {
@@ -205,12 +218,12 @@ func Run[T any](ctx context.Context, cfg Config[T]) error {
 		}
 
 		if claimed > 0 {
-			idleDelay = idleBase
+			idleDelay = idleBase()
 		} else if getActive() < limit {
 			if cfg.OnClaimMiss != nil {
 				cfg.OnClaimMiss()
 			}
-			idleDelay = min(maxBackoff, max(idleBase, idleDelay*2))
+			idleDelay = min(maxBackoff(), max(idleBase(), idleDelay*2))
 		}
 
 		sleepFor := idleDelay

@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/config"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/apipaths"
@@ -18,6 +19,13 @@ import (
 const (
 	errorBodyMaxBytes      = 8 * 1024
 	minTotalTimeoutSeconds = 180
+	// maxTotalStreamSeconds relaxes the overall stream hard cap: with the
+	// per-read idle timeout (streamIdleTimeout) bounding upstream stalls, the
+	// total deadline only backstops pathological trickling streams instead of
+	// killing long multi-turn agent work.
+	maxTotalStreamSeconds = 900
+	// streamIdleTimeout bounds how long one SSE read may stall without bytes.
+	streamIdleTimeout = 90 * time.Second
 )
 
 var toolsUnsupportedHints = []string{"tool", "function", "stream"}
@@ -25,6 +33,13 @@ var toolsUnsupportedHints = []string{"tool", "function", "stream"}
 // RequestTotalTimeoutSeconds computes the request deadline matching backend/app/integrations/agent_client.py.
 func RequestTotalTimeoutSeconds(timeoutSeconds int) int {
 	return max(timeoutSeconds*3, minTotalTimeoutSeconds)
+}
+
+// RequestStreamTimeoutSeconds computes the deadline for streaming requests:
+// the base total, relaxed to maxTotalStreamSeconds since stream stalls are
+// bounded per-read by the idle timeout instead of by the total cap.
+func RequestStreamTimeoutSeconds(timeoutSeconds int) int {
+	return max(RequestTotalTimeoutSeconds(timeoutSeconds), maxTotalStreamSeconds)
 }
 
 // StreamParams configures a single model round against the Agent endpoint.
@@ -53,7 +68,7 @@ type Client struct {
 // NewClient constructs an agentclient.Client.
 func NewClient(cfgStore *config.Store, pool *httpx.ClientPool) *Client {
 	if pool == nil && cfgStore != nil {
-		pool = httpx.NewClientPool(cfgStore.Load())
+		pool = httpx.NewClientPool(nil, httpx.WithConfigStore(cfgStore))
 	}
 	return &Client{
 		cfgStore: cfgStore,
@@ -305,7 +320,7 @@ func (c *Client) StreamAgentResponse(ctx context.Context, params StreamParams, e
 		APIKey:            params.APIKey,
 		Body:              bodyBytes,
 		TimeoutKind:       httpx.TimeoutUpstream,
-		TimeoutSeconds:    RequestTotalTimeoutSeconds(timeoutSec),
+		TimeoutSeconds:    RequestStreamTimeoutSeconds(timeoutSec),
 		ErrorBodyMaxBytes: errorBodyMaxBytes,
 		Label:             "Agent endpoint",
 	})
@@ -328,7 +343,7 @@ func (c *Client) StreamAgentResponse(ctx context.Context, params StreamParams, e
 
 	ct := strings.ToLower(resp.Header.Get("Content-Type"))
 	if strings.Contains(ct, "text/event-stream") {
-		return c.consumeSSEStream(reqCtx, resp.Body, maxRespBytes, maxFrameBytes, useResponses, params.APIKey, emit)
+		return c.consumeSSEStream(reqCtx, cancel, resp.Body, maxRespBytes, maxFrameBytes, useResponses, params.APIKey, emit)
 	}
 
 	// Non-streaming JSON body fallback when gateway ignored stream=true
@@ -371,6 +386,7 @@ type streamParser interface {
 
 func (c *Client) consumeSSEStream(
 	reqCtx context.Context,
+	cancel context.CancelFunc,
 	body io.Reader,
 	maxRespBytes int64,
 	maxFrameBytes int64,
@@ -385,7 +401,10 @@ func (c *Client) consumeSSEStream(
 		p = NewChatStreamParser(secret)
 	}
 
-	err := llmclient.StreamSSE(reqCtx, body, maxRespBytes, maxFrameBytes, "Agent", secret, func(evObj map[string]any) error {
+	// Guard each SSE read with an idle deadline: an upstream stall fails fast
+	// instead of waiting out the (relaxed) overall request deadline.
+	idleBody := llmclient.WrapIdleTimeout(body, cancel, streamIdleTimeout)
+	err := llmclient.StreamSSE(reqCtx, idleBody, maxRespBytes, maxFrameBytes, "Agent", secret, func(evObj map[string]any) error {
 		events, ferr := p.Feed(evObj)
 		if ferr != nil {
 			return ferr
@@ -398,6 +417,9 @@ func (c *Client) consumeSSEStream(
 		return nil
 	})
 	if err != nil {
+		if idleBody.Expired() {
+			return &TimeoutError{Err: err}
+		}
 		var toErr *llmclient.TimeoutError
 		if errors.As(err, &toErr) {
 			return &TimeoutError{Err: toErr.Err}

@@ -168,116 +168,135 @@ func hostAllowed(host string, d *RequestConfig) bool {
 	return len(d.allowedHosts) == 0 || d.allowedHosts[host]
 }
 
-func isTrustedProxyRequest(r *http.Request, d *RequestConfig) bool {
+// requestAccessState caches per-request host/scheme/peer resolution so the
+// host, HTTPS, and CSRF checks share a single parse of each header. It is
+// built once per request, immutable afterwards, and safe to expose via context.
+type requestAccessState struct {
+	d *RequestConfig
+
+	peerIP       string
+	trustedProxy bool
+	// loopbackHealth marks loopback /health probes (exempt from host checks).
+	loopbackHealth bool
+
+	rawHost  string
+	normHost string
+
+	fwdHostRaw  string
+	normFwdHost string
+	hasFwdHost  bool
+
+	scheme    string
+	fwdScheme string
+
+	originComputed bool
+	originValue    string
+}
+
+// resolveRequestAccess performs the one-pass host/scheme/peer resolution
+// shared by RequestHostAllowed, GetRequestOrigin, RequestIsHTTPS, and
+// CSRFOriginAllowed. All url.Parse work happens here, at most once.
+func resolveRequestAccess(r *http.Request, d *RequestConfig) *requestAccessState {
 	peer := security.ExtractRemoteIP(r.RemoteAddr)
-	return security.IsTrustedProxy(peer, d.cfg.TrustProxyHeaders, d.Networks)
-}
-
-func firstForwardedHost(r *http.Request) string {
-	raw := r.Header.Get("X-Forwarded-Host")
-	if raw == "" {
-		return ""
+	st := &requestAccessState{
+		d:            d,
+		peerIP:       peer,
+		trustedProxy: security.IsTrustedProxy(peer, d.cfg.TrustProxyHeaders, d.Networks),
+		scheme:       requestScheme(r),
 	}
-	first, _, _ := strings.Cut(raw, ",")
-	return strings.TrimSpace(first)
-}
-
-func isLoopbackHealthProbe(r *http.Request) bool {
-	if r.URL.Path != "/health" {
-		return false
-	}
-	peer := security.ExtractRemoteIP(r.RemoteAddr)
-	addr, err := netip.ParseAddr(peer)
-	if err != nil {
-		return false
-	}
-	return addr.Unmap().IsLoopback()
-}
-
-func requestRawHost(r *http.Request) string {
-	if r.Host != "" {
-		return r.Host
-	}
-	return r.URL.Host
-}
-
-// RequestHostAllowed validates Host and optional trusted X-Forwarded-Host against ALLOWED_HOSTS and PUBLIC_ORIGIN.
-func RequestHostAllowed(r *http.Request, d *RequestConfig) (bool, string) {
-	if d.invalidPublicOrigin {
-		return false, "PUBLIC_ORIGIN is invalid"
-	}
-	if isLoopbackHealthProbe(r) {
-		return true, ""
-	}
-	host := NormalizeHost(requestRawHost(r))
-	if host == "" || !hostAllowed(host, d) {
-		return false, "Host is not allowed"
-	}
-	if isTrustedProxyRequest(r, d) {
-		if fwdHost := firstForwardedHost(r); fwdHost != "" {
-			normFwd := NormalizeHost(fwdHost)
-			if normFwd == "" || !hostAllowed(normFwd, d) {
-				return false, "Forwarded host is not allowed"
-			}
+	st.loopbackHealth = isLoopbackHealthProbePeer(r.URL.Path, peer)
+	st.rawHost = requestRawHost(r)
+	st.normHost = NormalizeHost(st.rawHost)
+	if st.trustedProxy {
+		st.fwdHostRaw = firstForwardedHost(r)
+		st.hasFwdHost = st.fwdHostRaw != ""
+		if st.hasFwdHost {
+			st.normFwdHost = NormalizeHost(st.fwdHostRaw)
 		}
-	}
-	return true, ""
-}
-
-func requestScheme(r *http.Request) string {
-	if r.TLS != nil {
-		return "https"
-	}
-	if r.URL.Scheme != "" {
-		return strings.ToLower(r.URL.Scheme)
-	}
-	return "http"
-}
-
-// GetRequestOrigin resolves the canonical origin of the request.
-func GetRequestOrigin(r *http.Request, d *RequestConfig) string {
-	if d.publicOrigin != "" {
-		return d.publicOrigin
-	}
-	scheme := requestScheme(r)
-	host := NormalizeHost(requestRawHost(r))
-	if host == "" {
-		return ""
-	}
-	if isTrustedProxyRequest(r, d) {
 		if fwdProto := r.Header.Get("X-Forwarded-Proto"); fwdProto != "" {
 			first, _, _ := strings.Cut(fwdProto, ",")
 			trustedScheme := strings.ToLower(strings.TrimSpace(first))
 			if trustedScheme == "http" || trustedScheme == "https" {
-				scheme = trustedScheme
+				st.fwdScheme = trustedScheme
 			}
 		}
-		if fwdHost := firstForwardedHost(r); fwdHost != "" {
-			normFwd := NormalizeHost(fwdHost)
-			if normFwd == "" {
+	}
+	return st
+}
+
+// hostCheck reports whether the request Host (and the trusted forwarded host)
+// is allowed.
+func (st *requestAccessState) hostCheck() (bool, string) {
+	d := st.d
+	if d.invalidPublicOrigin {
+		return false, "PUBLIC_ORIGIN is invalid"
+	}
+	if st.loopbackHealth {
+		return true, ""
+	}
+	if st.normHost == "" || !hostAllowed(st.normHost, d) {
+		return false, "Host is not allowed"
+	}
+	if st.hasFwdHost && (st.normFwdHost == "" || !hostAllowed(st.normFwdHost, d)) {
+		return false, "Forwarded host is not allowed"
+	}
+	return true, ""
+}
+
+// Origin resolves the canonical origin of the request, memoized per state.
+func (st *requestAccessState) Origin() string {
+	if st.originComputed {
+		return st.originValue
+	}
+	st.originComputed = true
+	st.originValue = st.computeOrigin()
+	return st.originValue
+}
+
+func (st *requestAccessState) computeOrigin() string {
+	d := st.d
+	if d.publicOrigin != "" {
+		return d.publicOrigin
+	}
+	host := st.normHost
+	if host == "" {
+		return ""
+	}
+	scheme := st.scheme
+	if st.trustedProxy {
+		if st.fwdScheme != "" {
+			scheme = st.fwdScheme
+		}
+		if st.hasFwdHost {
+			if st.normFwdHost == "" {
 				return ""
 			}
-			host = normFwd
+			host = st.normFwdHost
 		}
 	}
 	return NormalizeOrigin(scheme + "://" + host)
 }
 
-// RequestIsHTTPS returns true if the client reached the service over HTTPS.
-func RequestIsHTTPS(r *http.Request, d *RequestConfig) bool {
-	origin := GetRequestOrigin(r, d)
-	return strings.HasPrefix(origin, "https://")
+// IsHTTPS reports whether the client reached the service over HTTPS.
+func (st *requestAccessState) IsHTTPS() bool {
+	return strings.HasPrefix(st.Origin(), "https://")
 }
 
-// CSRFOriginAllowed enforces CSRF validation on unsafe HTTP methods.
-func CSRFOriginAllowed(r *http.Request, d *RequestConfig) bool {
+// Secrets returns the log-redaction secret values from the config snapshot.
+func (st *requestAccessState) Secrets() []string {
+	return st.d.Secrets
+}
+
+// csrfAllowed enforces CSRF validation on unsafe HTTP methods.
+func (st *requestAccessState) csrfAllowed(r *http.Request) bool {
+	d := st.d
 	if !d.cfg.CSRFOriginCheckEnabled || isCSRFSafeMethod(r.Method) {
 		return true
 	}
-	if ok, _ := RequestHostAllowed(r, d); !ok {
+	if ok, _ := st.hostCheck(); !ok {
 		return false
 	}
-	expectedOrigin := GetRequestOrigin(r, d)
+	expectedOrigin := st.Origin()
 	if expectedOrigin == "" {
 		return false
 	}
@@ -303,4 +322,61 @@ func CSRFOriginAllowed(r *http.Request, d *RequestConfig) bool {
 	}
 
 	return false
+}
+
+func firstForwardedHost(r *http.Request) string {
+	raw := r.Header.Get("X-Forwarded-Host")
+	if raw == "" {
+		return ""
+	}
+	first, _, _ := strings.Cut(raw, ",")
+	return strings.TrimSpace(first)
+}
+
+func isLoopbackHealthProbePeer(path, peer string) bool {
+	if path != "/health" {
+		return false
+	}
+	addr, err := netip.ParseAddr(peer)
+	if err != nil {
+		return false
+	}
+	return addr.Unmap().IsLoopback()
+}
+
+func requestRawHost(r *http.Request) string {
+	if r.Host != "" {
+		return r.Host
+	}
+	return r.URL.Host
+}
+
+// RequestHostAllowed validates Host and optional trusted X-Forwarded-Host against ALLOWED_HOSTS and PUBLIC_ORIGIN.
+func RequestHostAllowed(r *http.Request, d *RequestConfig) (bool, string) {
+	return resolveRequestAccess(r, d).hostCheck()
+}
+
+func requestScheme(r *http.Request) string {
+	if r.TLS != nil {
+		return "https"
+	}
+	if r.URL.Scheme != "" {
+		return strings.ToLower(r.URL.Scheme)
+	}
+	return "http"
+}
+
+// GetRequestOrigin resolves the canonical origin of the request.
+func GetRequestOrigin(r *http.Request, d *RequestConfig) string {
+	return resolveRequestAccess(r, d).Origin()
+}
+
+// RequestIsHTTPS returns true if the client reached the service over HTTPS.
+func RequestIsHTTPS(r *http.Request, d *RequestConfig) bool {
+	return resolveRequestAccess(r, d).IsHTTPS()
+}
+
+// CSRFOriginAllowed enforces CSRF validation on unsafe HTTP methods.
+func CSRFOriginAllowed(r *http.Request, d *RequestConfig) bool {
+	return resolveRequestAccess(r, d).csrfAllowed(r)
 }

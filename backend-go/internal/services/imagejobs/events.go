@@ -6,6 +6,8 @@ import (
 	"sort"
 	"time"
 
+	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/config"
+
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/schemas/generation"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/services/ssefeed"
 	ijstore "github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/imagejobs"
@@ -13,22 +15,33 @@ import (
 
 var activeStatusSlice = []string{"queued", "running"}
 
+// imageJobPollBaseInterval reads the SSE poll base interval from the store so
+// hot reloads of IMAGE_JOB_UNIT_POLL_INTERVAL_SECONDS apply to live feeds.
+func imageJobPollBaseInterval(cfgStore *config.Store) time.Duration {
+	if cfg := cfgStore.Load(); cfg != nil && cfg.ImageJobUnitPollIntervalSeconds > 0 {
+		return time.Duration(cfg.ImageJobUnitPollIntervalSeconds * float64(time.Second))
+	}
+	return 350 * time.Millisecond
+}
+
 func (s *Service) ensureSSEFeeds() (*ssefeed.KeyedFeed, *ssefeed.KeyedFeed) {
+	if pair := s.sseFeeds.Load(); pair != nil {
+		return pair.jobFeed, pair.listFeed
+	}
 	s.sseMu.Lock()
-	jf := s.jobFeed
-	lf := s.listFeed
-	if jf == nil && s.store != nil && s.cfgStore != nil {
-		basePoll := 350 * time.Millisecond
-		if cfg := s.cfgStore.Load(); cfg != nil && cfg.ImageJobUnitPollIntervalSeconds > 0 {
-			basePoll = time.Duration(cfg.ImageJobUnitPollIntervalSeconds * float64(time.Second))
-		}
+	defer s.sseMu.Unlock()
+	if pair := s.sseFeeds.Load(); pair != nil {
+		return pair.jobFeed, pair.listFeed
+	}
+	var jf, lf *ssefeed.KeyedFeed
+	if s.store != nil && s.cfgStore != nil {
 		jf = ssefeed.NewKeyedFeed(
 			"GenerateJob",
 			s.cfgStore,
 			s.metrics,
 			s.logger,
 			"sse.poll_queries.generate",
-			basePoll,
+			imageJobPollBaseInterval(s.cfgStore),
 			func(ctx context.Context, keys []string) (map[string]string, error) {
 				_, _, edges, err := s.store.GetGenerateSSEEdges(ctx, nil, keys, false)
 				return edges, err
@@ -43,24 +56,23 @@ func (s *Service) ensureSSEFeeds() (*ssefeed.KeyedFeed, *ssefeed.KeyedFeed) {
 				}
 				return ssefeed.Event{Event: "job", Data: row.ToGenerateJobStatus()}, nil
 			},
+			ssefeed.WithBaseIntervalFn(func() time.Duration {
+				return imageJobPollBaseInterval(s.cfgStore)
+			}),
+			ssefeed.WithPollContext(s.ssePollCtxFn),
 		)
-		s.jobFeed = jf
 		if s.topology != nil {
 			jf.SetTopology(s.topology)
 		}
 	}
 	if lf == nil && s.store != nil && s.cfgStore != nil {
-		basePoll := 350 * time.Millisecond
-		if cfg := s.cfgStore.Load(); cfg != nil && cfg.ImageJobUnitPollIntervalSeconds > 0 {
-			basePoll = time.Duration(cfg.ImageJobUnitPollIntervalSeconds * float64(time.Second))
-		}
 		lf = ssefeed.NewKeyedFeed(
 			"GenerateJobs",
 			s.cfgStore,
 			s.metrics,
 			s.logger,
 			"sse.poll_queries.generate",
-			basePoll,
+			imageJobPollBaseInterval(s.cfgStore),
 			func(ctx context.Context, _ []string) (map[string]string, error) {
 				rc, maxUpd, _, err := s.store.GetGenerateSSEEdges(ctx, activeStatusSlice, nil, true)
 				if err != nil {
@@ -75,13 +87,16 @@ func (s *Service) ensureSSEFeeds() (*ssefeed.KeyedFeed, *ssefeed.KeyedFeed) {
 				}
 				return ssefeed.Event{Event: "jobs", Data: jobs}, nil
 			},
+			ssefeed.WithBaseIntervalFn(func() time.Duration {
+				return imageJobPollBaseInterval(s.cfgStore)
+			}),
+			ssefeed.WithPollContext(s.ssePollCtxFn),
 		)
-		s.listFeed = lf
 		if s.topology != nil {
 			lf.SetTopology(s.topology)
 		}
 	}
-	s.sseMu.Unlock()
+	s.sseFeeds.Store(&sseFeedPair{jobFeed: jf, listFeed: lf})
 	return jf, lf
 }
 

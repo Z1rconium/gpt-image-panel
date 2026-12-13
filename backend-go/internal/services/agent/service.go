@@ -62,6 +62,7 @@ type Service struct {
 	reservations int
 	cancelChans  map[string]chan struct{}
 	wakeupSubs   map[string]map[chan struct{}]struct{}
+	turnPollers  map[string]*turnEventPoller
 
 	lastPurgeUnixNano atomic.Int64
 }
@@ -131,6 +132,7 @@ func NewService(
 		activeTurns:    make(map[string]bool),
 		cancelChans:    make(map[string]chan struct{}),
 		wakeupSubs:     make(map[string]map[chan struct{}]struct{}),
+		turnPollers:    make(map[string]*turnEventPoller),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -138,7 +140,7 @@ func NewService(
 		}
 	}
 	if s.pool == nil {
-		s.pool = httpx.NewClientPool(cfg)
+		s.pool = httpx.NewClientPool(cfg, httpx.WithConfigStore(cfgStore))
 	}
 	if s.client == nil {
 		s.client = agentclient.NewClient(cfgStore, s.pool)
@@ -216,6 +218,73 @@ func (s *Service) notifyTurnWakeup(turnID string) {
 		}
 	}
 	s.mu.Unlock()
+}
+
+// turnEventPoller coalesces cross-worker event polling for one turn: a
+// single goroutine watches the shared event cursor and wakes every local
+// subscriber, so N subscribers on the same turn cost one DB poll per tick
+// instead of N.
+type turnEventPoller struct {
+	cancel context.CancelFunc
+	wg     sync.WaitGroup
+	refs   int
+}
+
+// subscribeTurnPoller joins (or starts) the coalesced poller for turnID and
+// returns a release func. The poller stops once the last subscriber releases.
+func (s *Service) subscribeTurnPoller(turnID string) func() {
+	parent := context.Background()
+	s.mu.Lock()
+	if s.runCtx != nil {
+		parent = s.runCtx
+	}
+	p := s.turnPollers[turnID]
+	if p == nil {
+		ctx, cancel := context.WithCancel(parent)
+		p = &turnEventPoller{cancel: cancel}
+		s.turnPollers[turnID] = p
+		p.wg.Add(1)
+		go p.poll(ctx, s, turnID)
+	}
+	p.refs++
+	s.mu.Unlock()
+	return func() {
+		s.mu.Lock()
+		if cur := s.turnPollers[turnID]; cur == p {
+			p.refs--
+			if p.refs <= 0 {
+				delete(s.turnPollers, turnID)
+				p.cancel()
+				s.mu.Unlock()
+				p.wg.Wait()
+				return
+			}
+		}
+		s.mu.Unlock()
+	}
+}
+
+func (p *turnEventPoller) poll(ctx context.Context, s *Service, turnID string) {
+	defer p.wg.Done()
+	last, err := s.store.ReadEventCursor(ctx, turnID)
+	if err != nil {
+		last = 0
+	}
+	tick := time.NewTimer(DefaultEventPollTick)
+	defer tick.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tick.C:
+		}
+		cur, err := s.store.ReadEventCursor(ctx, turnID)
+		if err == nil && cur > last {
+			last = cur
+			s.notifyTurnWakeup(turnID)
+		}
+		tick.Reset(DefaultEventPollTick)
+	}
 }
 
 func (s *Service) cleanupTurnHandles(turnID string) {

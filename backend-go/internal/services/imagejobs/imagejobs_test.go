@@ -292,9 +292,10 @@ func TestSettleTerminalInvariants(t *testing.T) {
 		ssefeed.NewKeyedFeed("job", cfgStore, svc.metrics, nil, "poll", 50*time.Millisecond, stubEdges, stubEvent),
 		ssefeed.NewKeyedFeed("list", cfgStore, svc.metrics, nil, "poll", 50*time.Millisecond, stubEdges, stubEvent),
 	)
-	_, unsubJob := svc.jobFeed.Subscribe(ctx, "job-settle")
+	jobFeed, listFeed := svc.ensureSSEFeeds()
+	_, unsubJob := jobFeed.Subscribe(ctx, "job-settle")
 	defer unsubJob()
-	_, unsubList := svc.listFeed.Subscribe(ctx, "all")
+	_, unsubList := listFeed.Subscribe(ctx, "all")
 	defer unsubList()
 	_ = jobEvents
 	_ = listEvents
@@ -509,7 +510,7 @@ func TestPreviewCacheByteBudgetEviction(t *testing.T) {
 	svc.mu.Lock()
 	cachedBytes := svc.previewBytesSum
 	slots := len(svc.previews["job-budget"])
-	orderLen := len(svc.previewOrder)
+	orderLen := svc.previewLRU.Len()
 	svc.mu.Unlock()
 
 	if cachedBytes > previewCacheMaxTotalBytes {
@@ -541,7 +542,7 @@ func TestPreviewCacheByteBudgetEviction(t *testing.T) {
 	svc.dropJobMemory("job-budget")
 	svc.mu.Lock()
 	afterClear := svc.previewBytesSum
-	afterClearOrderLen := len(svc.previewOrder)
+	afterClearOrderLen := svc.previewLRU.Len()
 	svc.mu.Unlock()
 	if afterClear != 0 || afterClearOrderLen != 0 {
 		t.Fatalf("expected zero cached preview bytes and order entries after dropJobMemory, got bytes=%d order=%d", afterClear, afterClearOrderLen)
@@ -572,7 +573,7 @@ func TestPreviewCacheLRUOrderAndUnitCleanup(t *testing.T) {
 
 	svc.ClearUnitPreviews("j", 0)
 	svc.mu.Lock()
-	orderLen := len(svc.previewOrder)
+	orderLen := svc.previewLRU.Len()
 	svc.mu.Unlock()
 	if orderLen != 1 {
 		t.Fatalf("expected previewOrder compacted to 1 after ClearUnitPreviews, got %d", orderLen)

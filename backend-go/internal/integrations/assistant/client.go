@@ -71,7 +71,7 @@ type Client struct {
 // NewClient constructs an assistant Client.
 func NewClient(cfgStore *config.Store, pool *httpx.ClientPool) *Client {
 	if pool == nil && cfgStore != nil {
-		pool = httpx.NewClientPool(cfgStore.Load())
+		pool = httpx.NewClientPool(nil, httpx.WithConfigStore(cfgStore))
 	}
 	return &Client{
 		cfgStore: cfgStore,

@@ -38,31 +38,36 @@ func ValidateEditMaskFile(path string, expectedW, expectedH int, maxPixels int64
 	if err != nil {
 		return EditMaskInfo{}, errors.New("Mask data could not be read")
 	}
-	decoded, err := DecodeRGBA(raw, maxPixels)
+	// Only the alpha band is consumed: decode it directly instead of
+	// materializing a full RGBA plane (4x smaller at 2048^2).
+	alpha, mw, mh, err := DecodeAlpha(raw, maxPixels)
 	if err != nil {
+		if errors.Is(err, ErrNoAlpha) {
+			return EditMaskInfo{}, errors.New("Mask must be a PNG file with an alpha channel")
+		}
 		return EditMaskInfo{}, errors.New("Image data must be a fully decodable supported raster image")
 	}
-	if !decoded.HasAlpha {
-		return EditMaskInfo{}, errors.New("Mask must be a PNG file with an alpha channel")
-	}
-	if decoded.W != expectedW || decoded.H != expectedH {
+	if mw != expectedW || mh != expectedH {
 		return EditMaskInfo{}, fmt.Errorf(
 			"Mask dimensions must match the primary image: mask is %dx%d, image is %dx%d",
-			decoded.W, decoded.H, expectedW, expectedH,
+			mw, mh, expectedW, expectedH,
 		)
 	}
 
-	total := decoded.W * decoded.H
-	zeros := 0
+	total := mw * mh
 	la := make([]byte, total*2)
-	for i := 0; i < total; i++ {
-		a := decoded.RGBA[i*4+3]
-		if a == 0 {
-			zeros++
+	zeros := stripParallel(total, func(start, end int) int {
+		localZeros := 0
+		for i := start; i < end; i++ {
+			a := alpha[i]
+			if a == 0 {
+				localZeros++
+			}
+			la[i*2] = 0
+			la[i*2+1] = a
 		}
-		la[i*2] = 0
-		la[i*2+1] = a
-	}
+		return localZeros
+	})
 	ratio := 0.0
 	if total > 0 {
 		ratio = float64(zeros) / float64(total)
@@ -70,13 +75,13 @@ func ValidateEditMaskFile(path string, expectedW, expectedH int, maxPixels int64
 	if ratio <= 0 {
 		return EditMaskInfo{}, errors.New("Mask has no fully transparent region to edit")
 	}
-	optimized, err := EncodeRaster(la, decoded.W, decoded.H, 2, "png", 6, false, nil)
+	optimized, err := EncodeRaster(la, mw, mh, 2, "png", 6, false, nil)
 	if err != nil {
 		return EditMaskInfo{}, err
 	}
 	return EditMaskInfo{
-		Width:            decoded.W,
-		Height:           decoded.H,
+		Width:            mw,
+		Height:           mh,
 		TransparentRatio: ratio,
 		OptimizedPNG:     optimized,
 	}, nil

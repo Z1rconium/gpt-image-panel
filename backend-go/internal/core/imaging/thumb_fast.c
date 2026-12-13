@@ -338,29 +338,104 @@ static int apply_exif_orientation(const uint8_t *src, int w, int h, int ch, int 
 	if (!dst) {
 		return -1;
 	}
-	for (int dy = 0; dy < dh; dy++) {
-		for (int dx = 0; dx < dw; dx++) {
-			int sx = dx, sy = dy;
-			switch (orient) {
-			case 2: sx = w - 1 - dx; sy = dy; break;
-			case 3: sx = w - 1 - dx; sy = h - 1 - dy; break;
-			case 4: sx = dx; sy = h - 1 - dy; break;
-			case 5: sx = dy; sy = dx; break;
-			case 6: sx = dy; sy = h - 1 - dx; break;
-			case 7: sx = w - 1 - dy; sy = h - 1 - dx; break;
-			case 8: sx = w - 1 - dy; sy = dx; break;
-			}
-			const uint8_t *sp = src + ((size_t)sy * (size_t)w + (size_t)sx) * (size_t)ch;
-			uint8_t *dp = dst + ((size_t)dy * (size_t)dw + (size_t)dx) * (size_t)ch;
-			for (int c = 0; c < ch; c++) {
-				dp[c] = sp[c];
+	/* One loop per orientation: the switch used to sit in the innermost
+	   loop and dominated transform time on large inputs. */
+	const size_t row_bytes = (size_t)dw * (size_t)ch;
+	switch (orient) {
+	case 2: /* flip horizontal */
+		for (int dy = 0; dy < dh; dy++) {
+			const uint8_t *sp = src + (size_t)dy * (size_t)w * (size_t)ch;
+			uint8_t *dp = dst + (size_t)dy * row_bytes;
+			for (int dx = 0; dx < dw; dx++) {
+				memcpy(dp + (size_t)dx * (size_t)ch,
+				       sp + (size_t)(w - 1 - dx) * (size_t)ch, (size_t)ch);
 			}
 		}
+		break;
+	case 3: /* rotate 180 */
+		for (int dy = 0; dy < dh; dy++) {
+			const uint8_t *sp = src + (size_t)(h - 1 - dy) * (size_t)w * (size_t)ch;
+			uint8_t *dp = dst + (size_t)dy * row_bytes;
+			for (int dx = 0; dx < dw; dx++) {
+				memcpy(dp + (size_t)dx * (size_t)ch,
+				       sp + (size_t)(w - 1 - dx) * (size_t)ch, (size_t)ch);
+			}
+		}
+		break;
+	case 4: /* flip vertical: whole-row copies */
+		for (int dy = 0; dy < dh; dy++) {
+			memcpy(dst + (size_t)dy * row_bytes,
+			       src + (size_t)(h - 1 - dy) * (size_t)w * (size_t)ch, row_bytes);
+		}
+		break;
+	case 5: /* transpose */
+		for (int dy = 0; dy < dh; dy++) {
+			uint8_t *dp = dst + (size_t)dy * row_bytes;
+			for (int dx = 0; dx < dw; dx++) {
+				memcpy(dp + (size_t)dx * (size_t)ch,
+				       src + ((size_t)dx * (size_t)w + (size_t)dy) * (size_t)ch, (size_t)ch);
+			}
+		}
+		break;
+	case 6: /* rotate 90 CW */
+		for (int dy = 0; dy < dh; dy++) {
+			uint8_t *dp = dst + (size_t)dy * row_bytes;
+			for (int dx = 0; dx < dw; dx++) {
+				memcpy(dp + (size_t)dx * (size_t)ch,
+				       src + ((size_t)(h - 1 - dx) * (size_t)w + (size_t)dy) * (size_t)ch, (size_t)ch);
+			}
+		}
+		break;
+	case 7: /* transpose + flip both axes */
+		for (int dy = 0; dy < dh; dy++) {
+			uint8_t *dp = dst + (size_t)dy * row_bytes;
+			for (int dx = 0; dx < dw; dx++) {
+				memcpy(dp + (size_t)dx * (size_t)ch,
+				       src + ((size_t)(h - 1 - dx) * (size_t)w + (size_t)(w - 1 - dy)) * (size_t)ch, (size_t)ch);
+			}
+		}
+		break;
+	case 8: /* rotate 270 */
+		for (int dy = 0; dy < dh; dy++) {
+			uint8_t *dp = dst + (size_t)dy * row_bytes;
+			for (int dx = 0; dx < dw; dx++) {
+				memcpy(dp + (size_t)dx * (size_t)ch,
+				       src + ((size_t)dx * (size_t)w + (size_t)(w - 1 - dy)) * (size_t)ch, (size_t)ch);
+			}
+		}
+		break;
 	}
 	*out_pix = dst;
 	*out_w = dw;
 	*out_h = dh;
 	return 0;
+}
+
+/* Growing glib-owned output buffer; the encoder writes straight into it so
+   the final full-output copy disappears. */
+typedef struct {
+	uint8_t *buf;
+	size_t len;
+	size_t cap;
+} GWebPWriter;
+
+static int gwebp_write(const uint8_t *data, size_t data_size, const WebPPicture *pic) {
+	GWebPWriter *w = (GWebPWriter *)pic->custom_ptr;
+	if (w->len + data_size > w->cap) {
+		size_t ncap = w->cap ? w->cap : 65536;
+		while (ncap < w->len + data_size) {
+			ncap *= 2;
+		}
+		uint8_t *nb = (uint8_t *)g_realloc(w->buf, ncap);
+		if (!nb) {
+			return 0;
+		}
+		w->buf = nb;
+		w->cap = ncap;
+	}
+	memcpy(w->buf + w->len, data, data_size);
+	w->len += data_size;
+	return 1;
 }
 
 static int encode_webp_galloc(const uint8_t *pix, int w, int h, int ch, void **out_buf, size_t *out_len) {
@@ -378,9 +453,11 @@ static int encode_webp_galloc(const uint8_t *pix, int w, int h, int ch, void **o
 	pic.width = w;
 	pic.height = h;
 
-	WebPMemoryWriter wrt;
-	WebPMemoryWriterInit(&wrt);
-	pic.writer = WebPMemoryWrite;
+	GWebPWriter wrt;
+	wrt.buf = NULL;
+	wrt.len = 0;
+	wrt.cap = 0;
+	pic.writer = gwebp_write;
 	pic.custom_ptr = &wrt;
 
 	int ok = 0;
@@ -390,21 +467,14 @@ static int encode_webp_galloc(const uint8_t *pix, int w, int h, int ch, void **o
 		ok = WebPPictureImportRGB(&pic, pix, w * 3);
 	}
 	if (!ok || !WebPEncode(&cfg, &pic)) {
-		WebPMemoryWriterClear(&wrt);
+		g_free(wrt.buf);
 		WebPPictureFree(&pic);
 		return -1;
 	}
 	WebPPictureFree(&pic);
 
-	void *gbuf = g_malloc(wrt.size);
-	if (!gbuf) {
-		WebPMemoryWriterClear(&wrt);
-		return -1;
-	}
-	memcpy(gbuf, wrt.mem, wrt.size);
-	*out_buf = gbuf;
-	*out_len = wrt.size;
-	WebPMemoryWriterClear(&wrt);
+	*out_buf = wrt.buf;
+	*out_len = wrt.len;
 	return 0;
 }
 
@@ -447,6 +517,122 @@ static void cleanup_png_state(PngDecodeState *st) {
 	free(st->raw);
 	free(st->resized);
 	memset(st, 0, sizeof(*st));
+}
+
+// ---------------- PNG streaming downscale helpers ----------------
+// Separable variants of the fast resizer so PNG rows can be downscaled
+// horizontally the moment they are decoded, without materializing the
+// full-resolution pixel plane (an 8K PNG used to peak ~132MB here).
+
+static void box_shrink_row_2x_inplace(uint8_t *row, int sw, int ch) {
+	int dw = sw / 2;
+	if (ch == 3) {
+		for (int x = 0; x < dw; x++) {
+			int sx = x * 6;
+			row[x * 3 + 0] = (uint8_t)((row[sx + 0] + row[sx + 3] + 1) >> 1);
+			row[x * 3 + 1] = (uint8_t)((row[sx + 1] + row[sx + 4] + 1) >> 1);
+			row[x * 3 + 2] = (uint8_t)((row[sx + 2] + row[sx + 5] + 1) >> 1);
+		}
+	} else {
+		for (int x = 0; x < dw; x++) {
+			int sx = x * 8;
+			row[x * 4 + 0] = (uint8_t)((row[sx + 0] + row[sx + 4] + 1) >> 1);
+			row[x * 4 + 1] = (uint8_t)((row[sx + 1] + row[sx + 5] + 1) >> 1);
+			row[x * 4 + 2] = (uint8_t)((row[sx + 2] + row[sx + 6] + 1) >> 1);
+			row[x * 4 + 3] = (uint8_t)((row[sx + 3] + row[sx + 7] + 1) >> 1);
+		}
+	}
+}
+
+static void resize_row_lanczos3_h(const uint8_t *srow, int sw, int dw, int ch, const TapRow16 *tx, uint8_t *drow) {
+	if (ch == 3) {
+		for (int x = 0; x < dw; x++) {
+			int start = tx[x].start;
+			int len = tx[x].len;
+			const int16_t *w = tx[x].weights;
+			int32_t r = 0, g = 0, b = 0;
+			const uint8_t *sp = srow + (size_t)start * 3;
+			for (int k = 0; k < len; k++) {
+				int32_t wk = w[k];
+				r += sp[k * 3 + 0] * wk;
+				g += sp[k * 3 + 1] * wk;
+				b += sp[k * 3 + 2] * wk;
+			}
+			drow[x * 3 + 0] = clamp14(r);
+			drow[x * 3 + 1] = clamp14(g);
+			drow[x * 3 + 2] = clamp14(b);
+		}
+	} else {
+		for (int x = 0; x < dw; x++) {
+			int start = tx[x].start;
+			int len = tx[x].len;
+			const int16_t *w = tx[x].weights;
+			int32_t r = 0, g = 0, b = 0, a = 0;
+			const uint8_t *sp = srow + (size_t)start * 4;
+			for (int k = 0; k < len; k++) {
+				int32_t wk = w[k];
+				r += sp[k * 4 + 0] * wk;
+				g += sp[k * 4 + 1] * wk;
+				b += sp[k * 4 + 2] * wk;
+				a += sp[k * 4 + 3] * wk;
+			}
+			drow[x * 4 + 0] = clamp14(r);
+			drow[x * 4 + 1] = clamp14(g);
+			drow[x * 4 + 2] = clamp14(b);
+			drow[x * 4 + 3] = clamp14(a);
+		}
+	}
+	(void)sw;
+}
+
+// Halves the row count of a dw-wide buffer in place (upper half of the rows
+// becomes garbage; the caller continues with height/2).
+static void box_shrink_rows_2x_inplace(uint8_t *buf, int sh, int dw, int ch) {
+	int dh = sh / 2;
+	size_t stride = (size_t)dw * (size_t)ch;
+	for (int y = 0; y < dh; y++) {
+		const uint8_t *r0 = buf + (size_t)(y * 2) * stride;
+		const uint8_t *r1 = r0 + stride;
+		uint8_t *out = buf + (size_t)y * stride;
+		for (size_t x = 0; x < stride; x++) {
+			out[x] = (uint8_t)((r0[x] + r1[x] + 1) >> 1);
+		}
+	}
+}
+
+// Vertical-only Lanczos pass from a dw-wide intermediate of sh rows into dst.
+static int resize_lanczos3_v(const uint8_t *mid, int sh, int dw, int dh, int ch, uint8_t *dst) {
+	int16_t *py_pool = NULL;
+	TapRow16 *ty = build_taps16(sh, dh, &py_pool);
+	int row_bytes = dw * ch;
+	int32_t *acc_row = (int32_t *)malloc((size_t)row_bytes * sizeof(int32_t));
+	if (!ty || !acc_row) {
+		free(acc_row);
+		free(py_pool);
+		free(ty);
+		return -1;
+	}
+	for (int y = 0; y < dh; y++) {
+		int start = ty[y].start;
+		int len = ty[y].len;
+		const int16_t *w = ty[y].weights;
+		memset(acc_row, 0, (size_t)row_bytes * sizeof(int32_t));
+		for (int k = 0; k < len; k++) {
+			int32_t wk = w[k];
+			const uint8_t *srow = mid + (size_t)(start + k) * (size_t)row_bytes;
+			for (int x = 0; x < row_bytes; x++) {
+				acc_row[x] += (int32_t)srow[x] * wk;
+			}
+		}
+		uint8_t *drow = dst + (size_t)y * (size_t)row_bytes;
+		for (int x = 0; x < row_bytes; x++) {
+			drow[x] = clamp14(acc_row[x]);
+		}
+	}
+	free(acc_row);
+	free(py_pool);
+	free(ty);
+	return 0;
 }
 
 static int try_thumb_png(
@@ -557,41 +743,67 @@ static int try_thumb_png(
 		return THUMB_FAST_FALLBACK;
 	}
 
-	st.raw = (uint8_t *)malloc((size_t)h * rb);
-	st.rows = (png_bytep *)malloc((size_t)h * sizeof(png_bytep));
-	if (!st.raw || !st.rows) {
-		cleanup_png_state(&st);
-		return THUMB_FAST_FALLBACK;
-	}
-	for (uint32_t y = 0; y < h; y++) {
-		st.rows[y] = st.raw + (size_t)y * rb;
-	}
-	png_read_image(st.png, st.rows);
-	png_read_end(st.png, NULL);
-
-	png_destroy_read_struct(&st.png, &st.info, NULL);
-	st.png = NULL;
-	st.info = NULL;
-	free(st.rows);
-	st.rows = NULL;
-
-	if (ch == 4 && strip_opaque_alpha_inplace(st.raw, (int)w, (int)h)) {
-		ch = 3;
-	}
-
 	int dw = (int)w, dh = (int)h;
-	uint8_t *final_pix = st.raw;
-	if (compute_target_dims((int)w, (int)h, max_side, &dw, &dh)) {
-		if (ch == 4) {
-			premultiply_rgba_inplace(st.raw, (size_t)w * (size_t)h);
+	int need_resize = compute_target_dims((int)w, (int)h, max_side, &dw, &dh);
+	int interlace = png_get_interlace_type(st.png, st.info);
+	uint8_t *final_pix = NULL;
+
+	if (need_resize && interlace == PNG_INTERLACE_NONE) {
+		// Streaming downscale: decode row by row and apply the horizontal
+		// box/Lanczos passes immediately, so the full-resolution pixel plane
+		// is never materialized (an 8K PNG used to peak ~132MB here; the
+		// intermediate is only dw wide).
+		int box_levels = 0;
+		int cur_w = (int)w;
+		while (cur_w >= dw * 4 && cur_w / 2 > 0) {
+			cur_w /= 2;
+			box_levels++;
 		}
-		st.resized = (uint8_t *)malloc((size_t)dw * (size_t)dh * (size_t)ch);
-		if (!st.resized || resize_lanczos3_fast(st.raw, (int)w, (int)h, ch, st.resized, dw, dh) != 0) {
+		int16_t *tx_pool = NULL;
+		TapRow16 *tx = build_taps16(cur_w, dw, &tx_pool);
+		uint8_t *row = (uint8_t *)malloc(rb);
+		uint8_t *mid = (uint8_t *)malloc((size_t)dw * (size_t)h * (size_t)ch);
+		if (!tx || !row || !mid) {
+			free(tx_pool);
+			free(tx);
+			free(row);
+			free(mid);
 			cleanup_png_state(&st);
 			return THUMB_FAST_FALLBACK;
 		}
-		free(st.raw);
-		st.raw = NULL;
+		size_t mid_stride = (size_t)dw * (size_t)ch;
+		for (uint32_t y = 0; y < h; y++) {
+			png_read_rows(st.png, &row, NULL, 1);
+			if (ch == 4) {
+				premultiply_rgba_inplace(row, (size_t)w);
+			}
+			int cw = (int)w;
+			for (int i = 0; i < box_levels; i++) {
+				box_shrink_row_2x_inplace(row, cw, ch);
+				cw /= 2;
+			}
+			resize_row_lanczos3_h(row, cw, dw, ch, tx, mid + (size_t)y * mid_stride);
+		}
+		png_read_end(st.png, NULL);
+		free(tx_pool);
+		free(tx);
+		free(row);
+		png_destroy_read_struct(&st.png, &st.info, NULL);
+		st.png = NULL;
+		st.info = NULL;
+
+		int cur_h = (int)h;
+		while (cur_h >= dh * 4 && cur_h / 2 > 0) {
+			box_shrink_rows_2x_inplace(mid, cur_h, dw, ch);
+			cur_h /= 2;
+		}
+		st.resized = (uint8_t *)malloc((size_t)dw * (size_t)dh * (size_t)ch);
+		if (!st.resized || resize_lanczos3_v(mid, cur_h, dw, dh, ch, st.resized) != 0) {
+			free(mid);
+			cleanup_png_state(&st);
+			return THUMB_FAST_FALLBACK;
+		}
+		free(mid);
 		if (ch == 4) {
 			unpremultiply_rgba_inplace(st.resized, (size_t)dw * (size_t)dh);
 			if (strip_opaque_alpha_inplace(st.resized, dw, dh)) {
@@ -599,6 +811,51 @@ static int try_thumb_png(
 			}
 		}
 		final_pix = st.resized;
+	} else {
+		// No downscale, or an Adam7-interlaced image (rows arrive in pass
+		// order): read the full frame like before.
+		st.raw = (uint8_t *)malloc((size_t)h * rb);
+		st.rows = (png_bytep *)malloc((size_t)h * sizeof(png_bytep));
+		if (!st.raw || !st.rows) {
+			cleanup_png_state(&st);
+			return THUMB_FAST_FALLBACK;
+		}
+		for (uint32_t y = 0; y < h; y++) {
+			st.rows[y] = st.raw + (size_t)y * rb;
+		}
+		png_read_image(st.png, st.rows);
+		png_read_end(st.png, NULL);
+
+		png_destroy_read_struct(&st.png, &st.info, NULL);
+		st.png = NULL;
+		st.info = NULL;
+		free(st.rows);
+		st.rows = NULL;
+
+		if (ch == 4 && strip_opaque_alpha_inplace(st.raw, (int)w, (int)h)) {
+			ch = 3;
+		}
+
+		final_pix = st.raw;
+		if (need_resize) {
+			if (ch == 4) {
+				premultiply_rgba_inplace(st.raw, (size_t)w * (size_t)h);
+			}
+			st.resized = (uint8_t *)malloc((size_t)dw * (size_t)dh * (size_t)ch);
+			if (!st.resized || resize_lanczos3_fast(st.raw, (int)w, (int)h, ch, st.resized, dw, dh) != 0) {
+				cleanup_png_state(&st);
+				return THUMB_FAST_FALLBACK;
+			}
+			free(st.raw);
+			st.raw = NULL;
+			if (ch == 4) {
+				unpremultiply_rgba_inplace(st.resized, (size_t)dw * (size_t)dh);
+				if (strip_opaque_alpha_inplace(st.resized, dw, dh)) {
+					ch = 3;
+				}
+			}
+			final_pix = st.resized;
+		}
 	}
 
 	if (encode_webp_galloc(final_pix, dw, dh, ch, out_buf, out_len) != 0) {
@@ -783,9 +1040,16 @@ static int try_thumb_jpeg(
 		cleanup_jpeg_state(&st);
 		return THUMB_FAST_FALLBACK;
 	}
+	/* Batch scanline reads: one call per 16 rows instead of per row cuts
+	   per-call overhead on multi-megapixel inputs. */
+	JSAMPROW batch_rows[16];
 	while (st.cinfo.output_scanline < st.cinfo.output_height) {
-		JSAMPROW row = st.raw + (size_t)st.cinfo.output_scanline * stride;
-		jpeg_read_scanlines(&st.cinfo, &row, 1);
+		int remaining = (int)st.cinfo.output_height - (int)st.cinfo.output_scanline;
+		int batch = remaining < 16 ? remaining : 16;
+		for (int i = 0; i < batch; i++) {
+			batch_rows[i] = st.raw + ((size_t)st.cinfo.output_scanline + (size_t)i) * stride;
+		}
+		jpeg_read_scanlines(&st.cinfo, batch_rows, (unsigned int)batch);
 	}
 	jpeg_finish_decompress(&st.cinfo);
 	jpeg_destroy_decompress(&st.cinfo);

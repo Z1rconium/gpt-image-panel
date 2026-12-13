@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/config"
+	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/integrations/httpx"
 )
 
 // Verification represents the outcome of Cloudflare Turnstile siteverify.
@@ -33,6 +34,18 @@ type Client struct {
 }
 
 // NewClient creates a Turnstile client with an optional custom http.Client.
+// NewClientFromStore builds a Client over the shared SSRF-guarded HTTP pool
+// (probe timeouts), instead of a fresh default-transport client per
+// verification.
+func NewClientFromStore(cfgStore *config.Store) *Client {
+	pool := httpx.NewClientPool(nil, httpx.WithConfigStore(cfgStore))
+	client, err := pool.Get(httpx.TimeoutProbe, "", true)
+	if err != nil {
+		return NewClient(nil)
+	}
+	return NewClient(client)
+}
+
 func NewClient(httpClient *http.Client) *Client {
 	return &Client{httpClient: httpClient}
 }

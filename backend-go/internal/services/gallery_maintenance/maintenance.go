@@ -378,15 +378,43 @@ func (s *Service) RunGalleryFileGC(ctx context.Context, workerID string, initial
 			continue
 		}
 
-		stats, err := s.gallery.CleanupOrphanGalleryFiles(ctx, gallerystore.DefaultOrphanFileTTLSeconds, gallerystore.DefaultOrphanGCBatchSize, s.now())
-		if err != nil {
-			s.logger.Warn("Gallery file GC error", slog.String("error", err.Error()))
-		} else if stats.RemovedImages > 0 || stats.RemovedThumbnails > 0 || stats.Failed > 0 {
-			if s.metrics != nil {
-				s.metrics.Increment("gallery.file_gc_runs", 1)
+		// Cleanup can outlast the 120s lease on large galleries; renew at
+		// half-lease intervals so a second worker cannot steal the
+		// singleton lease mid-run and GC concurrently.
+		gcDone := make(chan struct{}, 1)
+		go func() {
+			defer func() { gcDone <- struct{}{} }()
+			stats, err := s.gallery.CleanupOrphanGalleryFiles(ctx, gallerystore.DefaultOrphanFileTTLSeconds, gallerystore.DefaultOrphanGCBatchSize, s.now())
+			if err != nil {
+				s.logger.Warn("Gallery file GC error", slog.String("error", err.Error()))
+			} else if stats.RemovedImages > 0 || stats.RemovedThumbnails > 0 || stats.Failed > 0 {
+				if s.metrics != nil {
+					s.metrics.Increment("gallery.file_gc_runs", 1)
+				}
+			}
+			_, _ = s.coord.CleanupAuxiliaryState(ctx, s.now())
+		}()
+		halfLease := max(time.Second, backgroundTaskLeaseDuration/2)
+	renewLoop:
+		for {
+			timer := time.NewTimer(halfLease)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				break renewLoop
+			case <-gcDone:
+				timer.Stop()
+				break renewLoop
+			case <-timer.C:
+			}
+			rnow := s.now()
+			renewed, rerr := s.coord.AcquireBackgroundLease(ctx, leaseName, workerID, rnow.Add(backgroundTaskLeaseDuration), rnow, nil)
+			if rerr != nil {
+				s.logger.Warn("Gallery file GC lease renewal error", slog.String("error", rerr.Error()))
+			} else if !renewed {
+				s.logger.Warn("Gallery file GC lease lost mid-run")
 			}
 		}
-		_, _ = s.coord.CleanupAuxiliaryState(ctx, s.now())
 		_, _ = s.coord.ReleaseBackgroundLease(context.Background(), leaseName, workerID, s.now())
 		delay = galleryFileGCInterval
 	}

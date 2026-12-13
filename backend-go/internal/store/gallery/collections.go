@@ -278,21 +278,20 @@ func getCollectionOnConn(ctx context.Context, conn *sql.Conn, collectionID strin
 }
 
 func nameTakenOnConn(ctx context.Context, conn *sql.Conn, name, excludeID string) (bool, error) {
-	rows, err := conn.QueryContext(ctx, `SELECT name FROM gallery_collections WHERE id != ?`, excludeID)
+	// gallery_collections.name is declared COLLATE NOCASE, so this is a
+	// case-insensitive equality probe served by the unique index on name —
+	// no need to scan the whole table and EqualFold in Go.
+	var existing string
+	err := conn.QueryRowContext(ctx,
+		`SELECT name FROM gallery_collections WHERE name = ? AND id != ? LIMIT 1`,
+		name, excludeID).Scan(&existing)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
 	if err != nil {
 		return false, err
 	}
-	defer func() { _ = rows.Close() }()
-	for rows.Next() {
-		var existing string
-		if err := rows.Scan(&existing); err != nil {
-			return false, err
-		}
-		if strings.EqualFold(existing, name) {
-			return true, nil
-		}
-	}
-	return false, rows.Err()
+	return true, nil
 }
 
 func aliasTakenOnConn(ctx context.Context, conn *sql.Conn, alias, excludeID string) (bool, error) {
@@ -562,15 +561,38 @@ func (s *Store) ReorderGalleryCollectionItems(ctx context.Context, collectionID 
 	return out, exists, validPerm, err
 }
 
+// collectionOnConn loads one collection row on any connection; a missing
+// collection yields (nil, nil).
+func collectionOnConn(ctx context.Context, conn *sql.Conn, collectionID string) (*galleryschema.GalleryCollection, error) {
+	row := conn.QueryRowContext(ctx, collectionSelectSQL+` WHERE c.id = ?`, collectionID)
+	c, err := scanCollection(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &c, nil
+}
+
 // AddGalleryCollectionItems adds imageIDs into collectionID and invalidates gallery caches when changed.
-func (s *Store) AddGalleryCollectionItems(ctx context.Context, collectionID string, imageIDs []string) (int, error) {
+func (s *Store) AddGalleryCollectionItems(ctx context.Context, collectionID string, imageIDs []string) (int, *galleryschema.GalleryCollection, error) {
 	chunks := db.IterSQLiteInChunks(imageIDs, db.DefaultInClauseChunkSize)
 	if len(chunks) == 0 {
-		return 0, nil
+		col, err := s.GetGalleryCollection(ctx, collectionID)
+		return 0, col, err
 	}
 	nowStr := utils.UTCNow(time.Now().UTC())
 	changed := 0
+	var updated *galleryschema.GalleryCollection
 	err := s.db.WriteTx(ctx, func(conn *sql.Conn) error {
+		existing, cerr := collectionOnConn(ctx, conn, collectionID)
+		if cerr != nil {
+			return cerr
+		}
+		if existing == nil {
+			return nil
+		}
 		for _, chunk := range chunks {
 			placeholders := strings.Repeat("?,", len(chunk)-1) + "?"
 			args := make([]any, 0, len(chunk)+2)
@@ -593,22 +615,37 @@ func (s *Store) AddGalleryCollectionItems(ctx context.Context, collectionID stri
 			}
 		}
 		if changed > 0 {
-			return invalidateGalleryQueryCachesOnConn(ctx, conn)
+			if err := invalidateGalleryQueryCachesOnConn(ctx, conn); err != nil {
+				return err
+			}
 		}
+		cur, cerr := collectionOnConn(ctx, conn, collectionID)
+		if cerr != nil {
+			return cerr
+		}
+		updated = cur
 		return nil
 	}, db.WithMetricName("add_gallery_collection_items"))
 	if changed > 0 {
 		s.InvalidateLocalCaches()
 	}
-	return changed, err
+	return changed, updated, err
 }
 
 // AddGalleryCollectionItemsByFilters adds all matching gallery entries into collectionID.
-func (s *Store) AddGalleryCollectionItemsByFilters(ctx context.Context, collectionID string, filters *Filters) (int, error) {
+func (s *Store) AddGalleryCollectionItemsByFilters(ctx context.Context, collectionID string, filters *Filters) (int, *galleryschema.GalleryCollection, error) {
 	whereSQL, params := BuildGalleryFilterWhere(filters, s.db.FTSAvailable())
 	nowStr := utils.UTCNow(time.Now().UTC())
 	changed := 0
+	var updated *galleryschema.GalleryCollection
 	err := s.db.WriteTx(ctx, func(conn *sql.Conn) error {
+		existing, cerr := collectionOnConn(ctx, conn, collectionID)
+		if cerr != nil {
+			return cerr
+		}
+		if existing == nil {
+			return nil
+		}
 		args := make([]any, 0, len(params)+2)
 		args = append(args, collectionID, nowStr)
 		args = append(args, params...)
@@ -624,24 +661,40 @@ func (s *Store) AddGalleryCollectionItemsByFilters(ctx context.Context, collecti
 		n, _ := res.RowsAffected()
 		changed = max(0, int(n))
 		if changed > 0 {
-			return invalidateGalleryQueryCachesOnConn(ctx, conn)
+			if err := invalidateGalleryQueryCachesOnConn(ctx, conn); err != nil {
+				return err
+			}
 		}
+		cur, cerr := collectionOnConn(ctx, conn, collectionID)
+		if cerr != nil {
+			return cerr
+		}
+		updated = cur
 		return nil
 	}, db.WithMetricName("add_gallery_collection_items_by_filters"))
 	if changed > 0 {
 		s.InvalidateLocalCaches()
 	}
-	return changed, err
+	return changed, updated, err
 }
 
 // RemoveGalleryCollectionItems removes imageIDs from collectionID.
-func (s *Store) RemoveGalleryCollectionItems(ctx context.Context, collectionID string, imageIDs []string) (int, error) {
+func (s *Store) RemoveGalleryCollectionItems(ctx context.Context, collectionID string, imageIDs []string) (int, *galleryschema.GalleryCollection, error) {
 	chunks := db.IterSQLiteInChunks(imageIDs, db.DefaultInClauseChunkSize)
 	if len(chunks) == 0 {
-		return 0, nil
+		col, err := s.GetGalleryCollection(ctx, collectionID)
+		return 0, col, err
 	}
 	changed := 0
+	var updated *galleryschema.GalleryCollection
 	err := s.db.WriteTx(ctx, func(conn *sql.Conn) error {
+		existing, cerr := collectionOnConn(ctx, conn, collectionID)
+		if cerr != nil {
+			return cerr
+		}
+		if existing == nil {
+			return nil
+		}
 		for _, chunk := range chunks {
 			placeholders := strings.Repeat("?,", len(chunk)-1) + "?"
 			args := make([]any, 0, len(chunk)+1)
@@ -663,21 +716,36 @@ func (s *Store) RemoveGalleryCollectionItems(ctx context.Context, collectionID s
 			}
 		}
 		if changed > 0 {
-			return invalidateGalleryQueryCachesOnConn(ctx, conn)
+			if err := invalidateGalleryQueryCachesOnConn(ctx, conn); err != nil {
+				return err
+			}
 		}
+		cur, cerr := collectionOnConn(ctx, conn, collectionID)
+		if cerr != nil {
+			return cerr
+		}
+		updated = cur
 		return nil
 	}, db.WithMetricName("remove_gallery_collection_items"))
 	if changed > 0 {
 		s.InvalidateLocalCaches()
 	}
-	return changed, err
+	return changed, updated, err
 }
 
 // RemoveGalleryCollectionItemsByFilters removes all matching gallery entries from collectionID.
-func (s *Store) RemoveGalleryCollectionItemsByFilters(ctx context.Context, collectionID string, filters *Filters) (int, error) {
+func (s *Store) RemoveGalleryCollectionItemsByFilters(ctx context.Context, collectionID string, filters *Filters) (int, *galleryschema.GalleryCollection, error) {
 	whereSQL, params := BuildGalleryFilterWhere(filters, s.db.FTSAvailable())
 	changed := 0
+	var updated *galleryschema.GalleryCollection
 	err := s.db.WriteTx(ctx, func(conn *sql.Conn) error {
+		existing, cerr := collectionOnConn(ctx, conn, collectionID)
+		if cerr != nil {
+			return cerr
+		}
+		if existing == nil {
+			return nil
+		}
 		args := make([]any, 0, len(params)+1)
 		args = append(args, collectionID)
 		args = append(args, params...)
@@ -692,14 +760,21 @@ func (s *Store) RemoveGalleryCollectionItemsByFilters(ctx context.Context, colle
 		n, _ := res.RowsAffected()
 		changed = max(0, int(n))
 		if changed > 0 {
-			return invalidateGalleryQueryCachesOnConn(ctx, conn)
+			if err := invalidateGalleryQueryCachesOnConn(ctx, conn); err != nil {
+				return err
+			}
 		}
+		cur, cerr := collectionOnConn(ctx, conn, collectionID)
+		if cerr != nil {
+			return cerr
+		}
+		updated = cur
 		return nil
 	}, db.WithMetricName("remove_gallery_collection_items_by_filters"))
 	if changed > 0 {
 		s.InvalidateLocalCaches()
 	}
-	return changed, err
+	return changed, updated, err
 }
 
 // ExportedCollection represents one collection record inside an export archive's metadata.

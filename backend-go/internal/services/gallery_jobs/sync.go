@@ -5,6 +5,7 @@ import (
 	"errors"
 	"maps"
 	"strings"
+	"sync"
 
 	"golang.org/x/sync/errgroup"
 
@@ -135,6 +136,10 @@ func (s *Service) RunSyncJob(ctx context.Context, job *coordination.GalleryJob, 
 	var syncRes r2.SyncResult
 	var syncErr error
 	eg.Go(func() error {
+		// publishSnapshot in r2.SyncGalleryToR2 runs on concurrent upload
+		// workers, so ProgressCB may be invoked concurrently; the resume cursor
+		// in payload is shared mutable state and must be guarded.
+		var payloadMu sync.Mutex
 		opts := r2.SyncOptions{
 			TotalCount:    totalCount,
 			FullReconcile: fullReconcile,
@@ -162,8 +167,10 @@ func (s *Service) RunSyncJob(ctx context.Context, job *coordination.GalleryJob, 
 				delete(u, "last_filename")
 				stageStr, _ := u["stage"].(string)
 				if fullReconcile && lastFn != "" {
+					payloadMu.Lock()
 					payload["start_after_filename"] = lastFn
 					u["payload"] = maps.Clone(payload)
+					payloadMu.Unlock()
 				}
 				if stageStr == "completed" {
 					// Final completed payload is written cleanly once SyncGalleryToR2 returns.

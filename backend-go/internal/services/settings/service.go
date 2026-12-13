@@ -3,6 +3,7 @@ package settings
 import (
 	"context"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 
@@ -19,6 +20,7 @@ import (
 	settingsschema "github.com/Z1rconium/gpt-image-panel/backend-go/internal/schemas/settings"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/db"
 	settingsstore "github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/settings"
+	"sync"
 )
 
 // Service implements Settings, Presets, Provider Mapping, R2 Health, and Overall Config business logic.
@@ -32,6 +34,36 @@ type Service struct {
 	lookupIPs       func(context.Context, string) ([]string, error)
 	s3ClientFactory func(r2.EffectiveSettings, int) r2.S3Client
 	reloader        *db.OverallConfigReloader
+
+	// r2ClientMu guards r2Clients: R2 health probes reuse one S3 client per
+	// effective settings instead of rebuilding a Transport (fresh TLS state)
+	// on every probe.
+	r2ClientMu sync.Mutex
+	r2Clients  map[string]r2.S3Client
+}
+
+// r2HealthClient returns a cached S3 client for the resolved settings so
+// repeated probes reuse the same pooled TLS connections.
+func (s *Service) r2HealthClient(eff r2.EffectiveSettings, concurrency int) r2.S3Client {
+	key := eff.EndpointURL + "\x00" + eff.BucketName + "\x00" + eff.Region + "\x00" + eff.AccessKeyID + "\x00" + eff.SecretAccessKey + "\x00" + strconv.Itoa(concurrency)
+	s.r2ClientMu.Lock()
+	if c, ok := s.r2Clients[key]; ok {
+		s.r2ClientMu.Unlock()
+		return c
+	}
+	s.r2ClientMu.Unlock()
+	c := r2.NewHTTPS3Client(eff, concurrency, nil)
+	s.r2ClientMu.Lock()
+	if s.r2Clients == nil {
+		s.r2Clients = make(map[string]r2.S3Client)
+	}
+	// Bounded: keep at most a handful of settings variants alive.
+	if len(s.r2Clients) >= 8 {
+		clear(s.r2Clients)
+	}
+	s.r2Clients[key] = c
+	s.r2ClientMu.Unlock()
+	return c
 }
 
 // Option customizes Service construction.
@@ -56,7 +88,7 @@ func WithConfigReloader(r *db.OverallConfigReloader) Option {
 func NewService(cfgStore *config.Store, database *db.DB, store *settingsstore.Store, opts ...Option) *Service {
 	var pool *httpx.ClientPool
 	if cfgStore != nil {
-		pool = httpx.NewClientPool(cfgStore.Load())
+		pool = httpx.NewClientPool(nil, httpx.WithConfigStore(cfgStore))
 	}
 	s := &Service{
 		cfgStore: cfgStore,

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -96,3 +97,43 @@ func TestStreamSSEParsesEventsAndStopsOnDone(t *testing.T) {
 		t.Fatalf("expected byte limit Error, got %v", err)
 	}
 }
+
+func TestWrapIdleTimeoutCancelsStalledRead(t *testing.T) {
+	t.Parallel()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	release := make(chan struct{})
+	body := io.Reader(func() io.Reader {
+		return aReaderFunc(func(p []byte) (int, error) {
+			<-release
+			return 0, io.EOF
+		})
+	}())
+	idle := WrapIdleTimeout(body, cancel, 20*time.Millisecond)
+
+	done := make(chan error, 1)
+	go func() {
+		buf := make([]byte, 4)
+		_, err := idle.Read(buf)
+		done <- err
+	}()
+
+	select {
+	case <-ctx.Done():
+		// idle deadline fired and cancelled the request context while the
+		// underlying read was still blocked
+		if !idle.Expired() {
+			t.Fatal("expected idle reader to report expiry")
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("expected stalled read to be cancelled by the idle deadline")
+	}
+	close(release)
+	_ = <-done
+}
+
+type aReaderFunc func([]byte) (int, error)
+
+func (f aReaderFunc) Read(p []byte) (int, error) { return f(p) }

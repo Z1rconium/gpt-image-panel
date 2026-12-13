@@ -18,6 +18,7 @@ type RequestConfig struct {
 	cfg                 *config.Config
 	Networks            []netip.Prefix
 	Secrets             []string
+	ipAllowlist         []security.IPAllowlistRule
 	allowedHosts        map[string]bool
 	allowedHostsEntries int
 	publicOrigin        string
@@ -46,11 +47,17 @@ func RequestConfigFor(cfg *config.Config) *RequestConfig {
 	return st
 }
 
+// ipRules returns the pre-parsed IP allowlist rules for this snapshot.
+func (d *RequestConfig) ipRules() []security.IPAllowlistRule {
+	return d.ipAllowlist
+}
+
 func computeRequestConfig(cfg *config.Config) *RequestConfig {
 	return &RequestConfig{
 		cfg:                 cfg,
 		Networks:            security.ParseTrustedProxyNetworks(cfg.TrustedProxyIPs),
 		Secrets:             cfg.ActiveSecretValues(),
+		ipAllowlist:         security.ParseIPAllowlist(cfg.IPAllowlist),
 		allowedHosts:        configuredAllowedHosts(cfg),
 		allowedHostsEntries: len(validators.SplitAllowlist(cfg.AllowedHosts, ",")),
 		publicOrigin:        configuredPublicOrigin(cfg),

@@ -66,58 +66,61 @@ type FullMetricsSnapshot struct {
 	Workers          []WorkerSnapshot         `json:"workers"`
 }
 
-type sampleRing struct {
-	buf  []float64
-	head int
-	size int
-}
-
-func (r *sampleRing) add(v float64, maxCap int) {
-	if len(r.buf) < maxCap {
-		r.buf = append(r.buf, v)
-		r.size = len(r.buf)
-		return
-	}
-	r.buf[r.head] = v
-	r.head = (r.head + 1) % maxCap
-	r.size = maxCap
-}
-
-func (r *sampleRing) values() []float64 {
-	out := make([]float64, len(r.buf))
-	copy(out, r.buf)
-	return out
-}
-
-// metricsShards spreads histogram state over independent locks so unrelated
-// metric names never serialize against each other.
-const metricsShards = 32
-
 // MetricsStore is a thread-safe in-memory counter and latency histogram store.
 //
 // Counters are per-name atomics reached through an RWMutex-guarded map, and
-// histograms are sharded by name: the hot paths (one counter bump per request,
-// per SSE event, per DB call) no longer queue behind one process-wide mutex.
+// timing samples live in per-name lock-free rings: the hot paths (one counter
+// bump per request, per SSE event, per DB call) never queue behind one
+// process-wide mutex, even when every request writes the same metric name.
 type MetricsStore struct {
 	countersMu sync.RWMutex
 	maxSamples int
 	counters   map[string]*atomic.Int64
-	shards     [metricsShards]metricsShard
+
+	ringsMu sync.RWMutex
+	rings   map[string]*sampleRing
 }
 
-type metricsShard struct {
-	mu    sync.Mutex
-	rings map[string]*sampleRing
+// sampleRing is a fixed-capacity ring of float64 samples. Writers only perform
+// an atomic head bump plus one atomic slot store, so concurrent observers of
+// the same metric name do not serialize on a shared lock. Snapshots are
+// best-effort: a sample landing while a snapshot reads the ring may be
+// double-counted or missed, which is acceptable for latency summaries.
+type sampleRing struct {
+	buf  []atomic.Uint64 // float64 bits, one slot per sample
+	cap  uint64
+	head atomic.Uint64 // total add() calls; slot of the i-th write is (i-1)%cap
 }
 
-func shardIndex(name string) uint32 {
-	// FNV-1a over the metric name; collisions only mean a shared lock.
-	var h uint32 = 2166136261
-	for i := 0; i < len(name); i++ {
-		h ^= uint32(name[i])
-		h *= 16777619
+func newSampleRing(capacity int) *sampleRing {
+	if capacity < 1 {
+		capacity = 1
 	}
-	return h % metricsShards
+	return &sampleRing{
+		buf: make([]atomic.Uint64, capacity),
+		cap: uint64(capacity),
+	}
+}
+
+func (r *sampleRing) add(v float64) {
+	idx := r.head.Add(1) - 1
+	r.buf[idx%r.cap].Store(math.Float64bits(v))
+}
+
+// values returns up to the last cap samples, oldest first.
+func (r *sampleRing) values() []float64 {
+	total := r.head.Load()
+	n := total
+	if n > r.cap {
+		n = r.cap
+	}
+	out := make([]float64, 0, n)
+	start := (total - n) % r.cap
+	for i := uint64(0); i < n; i++ {
+		slot := (start + i) % r.cap
+		out = append(out, math.Float64frombits(r.buf[slot].Load()))
+	}
+	return out
 }
 
 // NewMetricsStore creates a MetricsStore retaining at most maxSamples (min 100) per metric.
@@ -131,9 +134,7 @@ func NewMetricsStore(maxSamples int) *MetricsStore {
 	m := &MetricsStore{
 		maxSamples: maxSamples,
 		counters:   make(map[string]*atomic.Int64),
-	}
-	for i := range m.shards {
-		m.shards[i].rings = make(map[string]*sampleRing)
+		rings:      make(map[string]*sampleRing),
 	}
 	return m
 }
@@ -165,15 +166,21 @@ func (m *MetricsStore) ObserveMs(name string, elapsedMs float64) {
 	if m == nil || elapsedMs < 0 || math.IsNaN(elapsedMs) || math.IsInf(elapsedMs, 0) {
 		return
 	}
-	shard := &m.shards[shardIndex(name)]
-	shard.mu.Lock()
-	ring, ok := shard.rings[name]
-	if !ok {
-		ring = &sampleRing{}
-		shard.rings[name] = ring
+	m.ringsMu.RLock()
+	ring := m.rings[name]
+	m.ringsMu.RUnlock()
+	if ring != nil {
+		ring.add(elapsedMs)
+		return
 	}
-	ring.add(elapsedMs, m.maxSamples)
-	shard.mu.Unlock()
+	m.ringsMu.Lock()
+	ring = m.rings[name]
+	if ring == nil {
+		ring = newSampleRing(m.maxSamples)
+		m.rings[name] = ring
+	}
+	m.ringsMu.Unlock()
+	ring.add(elapsedMs)
 }
 
 // Snapshot returns a copy of current counters and timing summaries.
@@ -192,14 +199,11 @@ func (m *MetricsStore) Snapshot() Snapshot {
 	m.countersMu.RUnlock()
 
 	rawSamples := make(map[string][]float64, len(counters))
-	for i := range m.shards {
-		shard := &m.shards[i]
-		shard.mu.Lock()
-		for name, ring := range shard.rings {
-			rawSamples[name] = ring.values()
-		}
-		shard.mu.Unlock()
+	m.ringsMu.RLock()
+	for name, ring := range m.rings {
+		rawSamples[name] = ring.values()
 	}
+	m.ringsMu.RUnlock()
 
 	timings := make(map[string]TimingSummary, len(rawSamples))
 	for name, vals := range rawSamples {
@@ -219,12 +223,9 @@ func (m *MetricsStore) Reset() {
 	m.countersMu.Lock()
 	clear(m.counters)
 	m.countersMu.Unlock()
-	for i := range m.shards {
-		shard := &m.shards[i]
-		shard.mu.Lock()
-		clear(shard.rings)
-		shard.mu.Unlock()
-	}
+	m.ringsMu.Lock()
+	clear(m.rings)
+	m.ringsMu.Unlock()
 }
 
 func round2(v float64) float64 {

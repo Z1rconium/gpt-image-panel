@@ -125,7 +125,7 @@ func TestSelectionTokenAndExportImportRoundtrip(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateGalleryCollection: %v", err)
 	}
-	if _, err := gal.AddGalleryCollectionItems(ctx, col.ID, []string{"g1"}); err != nil {
+	if _, _, err := gal.AddGalleryCollectionItems(ctx, col.ID, []string{"g1"}); err != nil {
 		t.Fatalf("AddGalleryCollectionItems: %v", err)
 	}
 

@@ -55,17 +55,43 @@ var (
 type Store struct {
 	db *db.DB
 
-	mu              sync.Mutex
-	countCache      map[string]cachedInt64
-	totalBytesCache map[string]cachedInt64
-	filterCacheVer  int64
-	filterCacheSet  bool
-	filterCacheOpts galleryschema.GalleryFilterOptions
+	mu                   sync.Mutex
+	countCache           map[string]cachedInt64
+	countCacheOrder      []string
+	totalBytesCache      map[string]cachedInt64
+	totalBytesCacheOrder []string
+	filterCacheVer       int64
+	filterCacheSet       bool
+	filterCacheOpts      galleryschema.GalleryFilterOptions
 }
 
 type cachedInt64 struct {
 	expiresAt time.Time
 	value     int64
+}
+
+// storeCachedInt64 inserts or refreshes an entry in an insertion-ordered
+// int64 cache, evicting the oldest half once maxSize is exceeded. Eviction
+// keeps hot recent filters alive instead of dropping the whole cache.
+func storeCachedInt64(
+	cache map[string]cachedInt64,
+	order *[]string,
+	maxSize int,
+	key string,
+	ttl time.Duration,
+	value int64,
+) {
+	if _, exists := cache[key]; !exists {
+		*order = append(*order, key)
+	}
+	cache[key] = cachedInt64{expiresAt: time.Now().Add(ttl), value: value}
+	if len(cache) > maxSize {
+		drop := len(*order) / 2
+		for _, k := range (*order)[:drop] {
+			delete(cache, k)
+		}
+		*order = append((*order)[:0], (*order)[drop:]...)
+	}
 }
 
 // NewStore creates a gallery Store.
@@ -463,10 +489,7 @@ func (s *Store) getGalleryCountOnConn(
 	}
 
 	s.mu.Lock()
-	if len(s.countCache) >= galleryCountCacheMaxSize {
-		clear(s.countCache)
-	}
-	s.countCache[ck] = cachedInt64{expiresAt: now.Add(galleryCountCacheSeconds), value: total}
+	storeCachedInt64(s.countCache, &s.countCacheOrder, galleryCountCacheMaxSize, ck, galleryCountCacheSeconds, total)
 	s.mu.Unlock()
 	return int(total), nil
 }
@@ -507,10 +530,7 @@ func (s *Store) getGalleryTotalBytesOnConn(
 	}
 
 	s.mu.Lock()
-	if len(s.totalBytesCache) >= galleryTotalBytesCacheMaxSize {
-		clear(s.totalBytesCache)
-	}
-	s.totalBytesCache[ck] = cachedInt64{expiresAt: now.Add(galleryTotalBytesCacheSeconds), value: totalBytes}
+	storeCachedInt64(s.totalBytesCache, &s.totalBytesCacheOrder, galleryTotalBytesCacheMaxSize, ck, galleryTotalBytesCacheSeconds, totalBytes)
 	s.mu.Unlock()
 	return totalBytes, nil
 }

@@ -1,10 +1,11 @@
 package imagejobs
 
 import (
+	"container/list"
 	"context"
 	"log/slog"
-	"slices"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/config"
@@ -60,6 +61,9 @@ type Dependencies struct {
 	Topology      *ssefeed.InstanceTopology
 	Logger        *slog.Logger
 	KickThumbnail func()
+	// PollCtxFn supplies the SSE edge-poller parent context (app shutdown
+	// lifecycle); nil falls back to the first subscriber's request context.
+	PollCtxFn func() context.Context
 }
 
 // Service coordinates image job admission, execution, SSE publication, and cleanup.
@@ -86,13 +90,21 @@ type Service struct {
 	lastPersistAt   map[string]time.Time
 	lastAggAt       map[string]time.Time
 	previews        map[string]map[previewSlotKey]PreviewFrame
-	previewOrder    []previewSlotKeyWithJob
+	previewLRU      *list.List
+	previewElems    map[previewSlotKeyWithJob]*list.Element
 	previewBytesSum int
 
 	sseMu        sync.Mutex
-	jobFeed      *ssefeed.KeyedFeed
-	listFeed     *ssefeed.KeyedFeed
+	sseFeeds     atomic.Pointer[sseFeedPair]
+	ssePollCtxFn func() context.Context
 	listDebounce map[string]*time.Timer
+}
+
+// sseFeedPair bundles the two job SSE feeds for one atomic load on publish
+// paths; a stored pair is immutable once published.
+type sseFeedPair struct {
+	jobFeed  *ssefeed.KeyedFeed
+	listFeed *ssefeed.KeyedFeed
 }
 
 type previewSlotKey struct {
@@ -110,11 +122,11 @@ type previewSlotKeyWithJob struct {
 func NewService(deps Dependencies) *Service {
 	pool := deps.ClientPool
 	if pool == nil && deps.CfgStore != nil {
-		pool = httpx.NewClientPool(deps.CfgStore.Load())
+		pool = httpx.NewClientPool(nil, httpx.WithConfigStore(deps.CfgStore))
 	}
 	up := deps.Upstream
 	if up == nil && deps.CfgStore != nil {
-		up = upstream.NewService(deps.CfgStore.Load(), pool, nil)
+		up = upstream.NewService(deps.CfgStore, pool, nil)
 	}
 	wh := deps.Webhook
 	if wh == nil && deps.CfgStore != nil {
@@ -122,6 +134,7 @@ func NewService(deps Dependencies) *Service {
 	}
 	return &Service{
 		cfgStore:      deps.CfgStore,
+		ssePollCtxFn:  deps.PollCtxFn,
 		db:            deps.DB,
 		store:         deps.Store,
 		gallery:       deps.Gallery,
@@ -140,15 +153,35 @@ func NewService(deps Dependencies) *Service {
 		lastPersistAt: make(map[string]time.Time),
 		lastAggAt:     make(map[string]time.Time),
 		previews:      make(map[string]map[previewSlotKey]PreviewFrame),
+		previewLRU:    list.New(),
+		previewElems:  make(map[previewSlotKeyWithJob]*list.Element),
 		listDebounce:  make(map[string]*time.Timer),
+	}
+}
+
+// SetSSEPollContext routes lazily built feeds' edge pollers to the
+// app-managed background context so they terminate during shutdown.
+func (s *Service) SetSSEPollContext(fn func() context.Context) {
+	s.ssePollCtxFn = fn
+}
+
+// WaitSSEFeeds blocks until the job and list feeds' edge pollers exit; a nil
+// snapshot (feeds never built) returns immediately.
+func (s *Service) WaitSSEFeeds() {
+	if pair := s.sseFeeds.Load(); pair != nil {
+		if pair.jobFeed != nil {
+			pair.jobFeed.Wait()
+		}
+		if pair.listFeed != nil {
+			pair.listFeed.Wait()
+		}
 	}
 }
 
 // SetSSEFeeds attaches the single-job and jobs-list SSE feeds.
 func (s *Service) SetSSEFeeds(jobFeed, listFeed *ssefeed.KeyedFeed) {
 	s.sseMu.Lock()
-	s.jobFeed = jobFeed
-	s.listFeed = listFeed
+	s.sseFeeds.Store(&sseFeedPair{jobFeed: jobFeed, listFeed: listFeed})
 	topo := s.topology
 	s.sseMu.Unlock()
 	if topo != nil {
@@ -224,14 +257,12 @@ func (s *Service) ClearUnitPreviews(jobID string, unitIndex int) {
 					s.previewBytesSum = 0
 				}
 				delete(slots, k)
+				s.removePreviewLRULocked(previewSlotKeyWithJob{jobID: jobID, unitIndex: k.unitIndex, callIndex: k.callIndex})
 			}
 		}
 		if len(slots) == 0 {
 			delete(s.previews, jobID)
 		}
-		s.previewOrder = slices.DeleteFunc(s.previewOrder, func(e previewSlotKeyWithJob) bool {
-			return e.jobID == jobID && e.unitIndex == unitIndex
-		})
 	}
 	s.mu.Unlock()
 }
@@ -244,11 +275,27 @@ func (s *Service) clearJobPreviewsLocked(jobID string) {
 		if s.previewBytesSum < 0 {
 			s.previewBytesSum = 0
 		}
-		s.previewOrder = slices.DeleteFunc(s.previewOrder, func(e previewSlotKeyWithJob) bool {
-			return e.jobID == jobID
-		})
+		for k := range slots {
+			s.removePreviewLRULocked(previewSlotKeyWithJob{jobID: jobID, unitIndex: k.unitIndex, callIndex: k.callIndex})
+		}
 	}
 	delete(s.previews, jobID)
+}
+
+// removePreviewLRULocked drops one slot from the LRU list; callers hold s.mu.
+func (s *Service) removePreviewLRULocked(orderKey previewSlotKeyWithJob) {
+	if el, ok := s.previewElems[orderKey]; ok {
+		s.previewLRU.Remove(el)
+		delete(s.previewElems, orderKey)
+	}
+}
+
+// touchPreviewLRULocked records orderKey as most-recently-used; callers hold s.mu.
+func (s *Service) touchPreviewLRULocked(orderKey previewSlotKeyWithJob) {
+	if el, ok := s.previewElems[orderKey]; ok {
+		s.previewLRU.Remove(el)
+	}
+	s.previewElems[orderKey] = s.previewLRU.PushBack(orderKey)
 }
 
 // PublishPreview caches (bounded) and publishes one partial image frame.
@@ -277,25 +324,19 @@ func (s *Service) PublishPreview(frame PreviewFrame) {
 		}
 		if old, exists := slots[key]; exists {
 			s.previewBytesSum -= old.BytesLen
-			if idx := slices.Index(s.previewOrder, orderKey); idx >= 0 {
-				s.previewOrder = append(slices.Delete(s.previewOrder, idx, idx+1), orderKey)
-			}
+			s.touchPreviewLRULocked(orderKey)
 		} else if maxEntries > 0 {
-			for len(s.previewOrder) >= maxEntries {
-				oldest := s.previewOrder[0]
-				s.previewOrder = s.previewOrder[1:]
-				s.evictPreviewSlotLocked(oldest)
+			for s.previewLRU.Len() >= maxEntries {
+				s.evictPreviewSlotLocked(s.previewLRU.Front().Value.(previewSlotKeyWithJob))
 			}
-			s.previewOrder = append(s.previewOrder, orderKey)
+			s.touchPreviewLRULocked(orderKey)
 		}
 		slots[key] = frame
 		s.previewBytesSum += frame.BytesLen
 		// Total-bytes LRU bound; never below one entry so the new frame survives.
 		maxTotalBytes := max(previewCacheMaxTotalBytes, maxEntryBytes)
-		for s.previewBytesSum > maxTotalBytes && len(s.previewOrder) > 0 {
-			oldest := s.previewOrder[0]
-			s.previewOrder = s.previewOrder[1:]
-			s.evictPreviewSlotLocked(oldest)
+		for s.previewBytesSum > maxTotalBytes && s.previewLRU.Len() > 0 {
+			s.evictPreviewSlotLocked(s.previewLRU.Front().Value.(previewSlotKeyWithJob))
 		}
 		s.mu.Unlock()
 	}
@@ -306,6 +347,7 @@ func (s *Service) PublishPreview(frame PreviewFrame) {
 // keeps the byte budget in sync; missing slots (already cleared per-unit or
 // per-job) are a no-op.
 func (s *Service) evictPreviewSlotLocked(entry previewSlotKeyWithJob) {
+	s.removePreviewLRULocked(entry)
 	if js := s.previews[entry.jobID]; js != nil {
 		key := previewSlotKey{unitIndex: entry.unitIndex, callIndex: entry.callIndex}
 		if f, ok := js[key]; ok {
@@ -322,9 +364,14 @@ func (s *Service) evictPreviewSlotLocked(entry previewSlotKeyWithJob) {
 }
 
 func (s *Service) notifyPreviewSubscribers(frame PreviewFrame) {
-	s.sseMu.Lock()
-	jf := s.jobFeed
-	s.sseMu.Unlock()
+	// Hot path per preview frame: read the immutable feed pair without
+	// touching sseMu; the slow path only runs before first initialization.
+	var jf *ssefeed.KeyedFeed
+	if pair := s.sseFeeds.Load(); pair != nil {
+		jf = pair.jobFeed
+	} else {
+		jf, _ = s.ensureSSEFeeds()
+	}
 	if jf != nil {
 		jf.Publish(frame.JobID, ssefeed.Event{Event: "preview", Data: frame})
 	}
@@ -376,6 +423,20 @@ func (s *Service) broadcastJobStatus(status generation.GenerateJobStatus, deboun
 	}
 }
 
+// SubscribeJobEvents subscribes to status events for one generate job. Wakes
+// are immediate for locally published transitions (agent image polling uses
+// this instead of per-goroutine SQLite re-reads); the cross-instance poller
+// backs the subscription when multiple workers are active. Returns a nil
+// channel with a no-op unsubscribe when the feed cannot be built.
+func (s *Service) SubscribeJobEvents(ctx context.Context, jobID string) (<-chan ssefeed.Event, func()) {
+	jf, _ := s.ensureSSEFeeds()
+	if jf == nil {
+		return nil, func() {}
+	}
+	ch, unsubscribe := jf.Subscribe(ctx, jobID)
+	return ch, unsubscribe
+}
+
 func (s *Service) cancelListDebounce(jobID string) {
 	s.sseMu.Lock()
 	if t := s.listDebounce[jobID]; t != nil {
@@ -391,15 +452,25 @@ func (s *Service) scheduleListDebounce(status generation.GenerateJobStatus) {
 	if t := s.listDebounce[status.JobID]; t != nil {
 		t.Stop()
 	}
-	s.listDebounce[status.JobID] = time.AfterFunc(120*time.Millisecond, func() {
+	var t *time.Timer
+	t = time.AfterFunc(120*time.Millisecond, func() {
 		s.sseMu.Lock()
-		delete(s.listDebounce, status.JobID)
-		lf := s.listFeed
+		// Only clear the slot if it still holds this timer; a newer
+		// schedule may have replaced it while this callback waited on
+		// sseMu, and deleting the replacement would drop its publish.
+		if s.listDebounce[status.JobID] == t {
+			delete(s.listDebounce, status.JobID)
+		}
+		var lf *ssefeed.KeyedFeed
+		if pair := s.sseFeeds.Load(); pair != nil {
+			lf = pair.listFeed
+		}
 		s.sseMu.Unlock()
 		if lf != nil {
 			lf.Publish("all", ssefeed.Event{Event: "jobs", Data: s.SnapshotActiveJobs()})
 		}
 	})
+	s.listDebounce[status.JobID] = t
 }
 
 // StoreGenerateJob updates job status in memory and throttles DB persistence for non-terminal updates.

@@ -571,8 +571,31 @@ func (d *DB) EnsureSchema(ctx context.Context) error {
 		return fmt.Errorf("set synchronous=NORMAL: %w", err)
 	}
 
-	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
-		return fmt.Errorf("begin schema migration tx: %w", err)
+	// Concurrent instances may race on the schema transaction at startup;
+	// use the critical busy budget (2000ms x attempts) with backoff instead
+	// of the connection's default 250ms, which made simultaneous bootstraps
+	// fail with SQLITE_BUSY.
+	busyMs, attempts := resolveBusyPolicy(cfg, true, false)
+	if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA busy_timeout = %d", busyMs)); err != nil {
+		return fmt.Errorf("set schema busy_timeout: %w", err)
+	}
+	beginErr := error(nil)
+	for attempt := 0; ; attempt++ {
+		if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+			beginErr = err
+		} else {
+			beginErr = nil
+			break
+		}
+		if !IsSQLiteBusy(beginErr) || attempt >= attempts {
+			break
+		}
+		if serr := sleepWithContext(ctx, retryDelay(cfg.SQLiteBusyRetryBaseMs, attempt)); serr != nil {
+			return serr
+		}
+	}
+	if beginErr != nil {
+		return fmt.Errorf("begin schema migration tx: %w", beginErr)
 	}
 	committed := false
 	defer func() {

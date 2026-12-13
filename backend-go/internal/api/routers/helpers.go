@@ -25,9 +25,18 @@ func writeRouteError(
 	detail string,
 	extraHeaders http.Header,
 ) {
-	cfg := cfgStore.Load()
-	d := middleware.RequestConfigFor(cfg)
-	hsts := middleware.RequestIsHTTPS(r, d)
+	// Reuse the one-pass access resolution stored by the AccessControl
+	// middleware; only requests that bypass it pay for a fresh resolve.
+	var hsts bool
+	var secrets []string
+	if access := middleware.AccessStateFromContext(r.Context()); access != nil {
+		hsts = access.IsHTTPS()
+		secrets = access.Secrets()
+	} else {
+		d := middleware.RequestConfigFor(cfgStore.Load())
+		hsts = middleware.RequestIsHTTPS(r, d)
+		secrets = d.Secrets
+	}
 	middleware.WriteError(
 		w,
 		middleware.CorrelationIDFromContext(r.Context()),
@@ -36,7 +45,7 @@ func writeRouteError(
 		detail,
 		extraHeaders,
 		hsts,
-		d.Secrets...,
+		secrets...,
 	)
 }
 

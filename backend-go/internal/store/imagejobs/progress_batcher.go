@@ -111,7 +111,15 @@ func (b *ProgressBatcher) runLoop() {
 			select {
 			case <-timer.C:
 			case <-b.wakeCh:
-				timer.Stop()
+				if !timer.Stop() {
+					// Drain a concurrent expiry: without this, the stale tick
+					// left in the channel could make the next Reset fire
+					// immediately and collapse the group-commit window.
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
 			}
 		}
 

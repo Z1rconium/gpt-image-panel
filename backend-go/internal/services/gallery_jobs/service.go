@@ -39,17 +39,18 @@ var slugNonAlnumRe = regexp.MustCompile(`[^A-Za-z0-9_-]+`)
 
 // Service coordinates gallery background jobs, leases, SSE feeds, selection tokens, and archives.
 type Service struct {
-	cfgStore *config.Store
-	coord    *coordination.Store
-	gallery  *gallerystore.Store
-	settings *settingsstore.Store
-	metrics  *observability.MetricsStore
-	logger   *slog.Logger
-	sseLimit *ssefeed.Limiter
-	topology *ssefeed.InstanceTopology
-	feeds    map[string]*ssefeed.KeyedFeed
-	kicks    map[string]chan struct{}
-	nowFn    func() time.Time
+	cfgStore     *config.Store
+	coord        *coordination.Store
+	gallery      *gallerystore.Store
+	settings     *settingsstore.Store
+	metrics      *observability.MetricsStore
+	logger       *slog.Logger
+	sseLimit     *ssefeed.Limiter
+	topology     *ssefeed.InstanceTopology
+	feeds        map[string]*ssefeed.KeyedFeed
+	ssePollCtxFn func() context.Context
+	kicks        map[string]chan struct{}
+	nowFn        func() time.Time
 
 	onKickThumbnail func()
 	nodeImageClient *nodeimage.Client
@@ -77,6 +78,22 @@ func WithSSELimiter(lim *ssefeed.Limiter) Option {
 // WithTopology attaches an InstanceTopology tracker to gallery job SSE feeds.
 func WithTopology(t *ssefeed.InstanceTopology) Option {
 	return func(s *Service) { s.topology = t }
+}
+
+// WithSSEPollContext routes the feeds' edge pollers to the app-managed
+// background context so they terminate during container shutdown.
+func WithSSEPollContext(fn func() context.Context) Option {
+	return func(s *Service) { s.ssePollCtxFn = fn }
+}
+
+// WaitSSEFeeds blocks until every feed's edge poller has exited.
+func (s *Service) WaitSSEFeeds() {
+	if s == nil {
+		return
+	}
+	for _, f := range s.feeds {
+		f.Wait()
+	}
 }
 
 // SetAIAnalyzeRunner wires or updates the runner used for KindAIAnalyze jobs.
@@ -144,6 +161,7 @@ func NewService(
 					Data:  BuildPayloadForKind(k, job),
 				}, nil
 			},
+			ssefeed.WithPollContext(s.ssePollCtxFn),
 		)
 		if s.topology != nil {
 			s.feeds[k].SetTopology(s.topology)

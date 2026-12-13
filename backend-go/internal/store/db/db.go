@@ -22,6 +22,15 @@ type sqliteConnector struct {
 	dsn     string
 	driver  *sqlite3.SQLiteDriver
 	initSQL []string
+
+	// gen counts successful physical Connects. Per-connection PRAGMA
+	// caches compare it to detect pool rebuilds instead of re-running the
+	// PRAGMA on every use.
+	gen atomic.Int64
+}
+
+func (c *sqliteConnector) currentGeneration() int64 {
+	return c.gen.Load()
 }
 
 func (c *sqliteConnector) Connect(ctx context.Context) (driver.Conn, error) {
@@ -37,6 +46,7 @@ func (c *sqliteConnector) Connect(ctx context.Context) (driver.Conn, error) {
 			}
 		}
 	}
+	c.gen.Add(1)
 	return conn, nil
 }
 
@@ -48,7 +58,9 @@ func (c *sqliteConnector) Driver() driver.Driver {
 type DB struct {
 	readPool         *sql.DB
 	writeDB          *sql.DB
+	writeConnector   *sqliteConnector
 	writeMu          sync.Mutex
+	lastWriteGen     int64
 	lastWriteBusyMs  int
 	cfgStore         *config.Store
 	metrics          *observability.MetricsStore
@@ -68,6 +80,18 @@ func sanitizeTempStore(raw string) string {
 	}
 }
 
+// buildPragmas assembles the per-connection PRAGMA preamble applied whenever a
+// new physical SQLite connection is opened (including pool rebuilds).
+//
+// Memory note for operators: `cache_size = -N` sets a per-connection page
+// cache of N KiB. Total steady-state memory is therefore roughly
+//
+//	cacheKB * (readConns + 1)   where readConns = max(4, DBExecutorWorkers)
+//
+// so raising SQLiteCacheSizeMB or DBExecutorWorkers multiplies the footprint
+// linearly. PRAGMAs are only applied when a connection is created, so changing
+// SQLiteCacheSizeMB, SQLiteMmapSizeMB or SQLiteTempStore requires a process
+// restart to take effect on existing pooled connections.
 func buildPragmas(cfg *config.Config, readOnly bool) []string {
 	cacheKB := max(1, cfg.SQLiteCacheSizeMB) * 1024
 	mmapBytes := int64(max(0, cfg.SQLiteMmapSizeMB)) * 1024 * 1024
@@ -138,12 +162,12 @@ func Open(cfgStore *config.Store, metrics *observability.MetricsStore, logger *s
 	writeDB.SetMaxIdleConns(1)
 
 	d := &DB{
-		readPool:        readPool,
-		writeDB:         writeDB,
-		lastWriteBusyMs: max(1, cfg.SQLiteBusyTimeoutMs),
-		cfgStore:        cfgStore,
-		metrics:         metrics,
-		logger:          logger,
+		readPool:       readPool,
+		writeDB:        writeDB,
+		writeConnector: writeConn,
+		cfgStore:       cfgStore,
+		metrics:        metrics,
+		logger:         logger,
 	}
 	return d, nil
 }

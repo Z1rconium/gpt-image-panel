@@ -27,9 +27,6 @@ const (
 var ErrBodyTooLarge = errors.New("request body too large")
 
 var (
-	markupRestoreRe = regexp.MustCompile(`^/api/generate/[^/]+/markup/restore$`)
-	maskRestoreRe   = regexp.MustCompile(`^/api/generate/[^/]+/mask/restore$`)
-
 	exactJSONRoutes = map[string]bool{
 		"POST /api/access":                              true,
 		"POST /api/agent/conversations":                 true,
@@ -120,8 +117,24 @@ func isFormOrMultipartPath(path string) bool {
 	return matchesSegmentPrefix(path, "/api/import") ||
 		matchesSegmentPrefix(path, "/api/assistant/image/prompt") ||
 		matchesSegmentPrefix(path, "/api/edits") ||
-		markupRestoreRe.MatchString(path) ||
-		maskRestoreRe.MatchString(path)
+		isGenerateRestorePath(path)
+}
+
+// isGenerateRestorePath matches /api/generate/{id}/markup/restore and
+// /api/generate/{id}/mask/restore with plain string checks; a regex on this
+// per-request path is unnecessary.
+func isGenerateRestorePath(path string) bool {
+	const prefix = "/api/generate/"
+	if !strings.HasPrefix(path, prefix) {
+		return false
+	}
+	rest := path[len(prefix):]
+	slash := strings.IndexByte(rest, '/')
+	if slash <= 0 {
+		return false
+	}
+	tail := rest[slash+1:]
+	return tail == "markup/restore" || tail == "mask/restore"
 }
 
 // MaxBodyForPath computes the per-route body size cap matching backend/app/api/body_limit.py.
@@ -275,7 +288,7 @@ func readBoundedJSONBody(
 					copy(out, tmp[:n])
 					return out, 0, ""
 				}
-				if buf.Cap() == 0 && contentLength > int64(n) && contentLength <= maxBytes && contentLength <= 64*1024 {
+				if buf.Cap() == 0 && contentLength > int64(n) && contentLength <= maxBytes {
 					buf.Grow(int(contentLength))
 				}
 				buf.Write(tmp[:n])
@@ -323,7 +336,7 @@ func readBoundedJSONBody(
 	}()
 
 	var buf bytes.Buffer
-	if contentLength > 0 && contentLength <= maxBytes && contentLength <= 64*1024 {
+	if contentLength > 0 && contentLength <= maxBytes {
 		buf.Grow(int(contentLength))
 	}
 	totalTimer := time.NewTimer(totalTimeout)

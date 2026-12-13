@@ -74,6 +74,10 @@ func (s *Service) StreamTurnEvents(ctx context.Context, turnID string, after int
 
 	wakeupCh, unsub := s.subscribeWakeup(turnID)
 	defer unsub()
+	if s.crossWorkerTurnStream() {
+		unsubPoller := s.subscribeTurnPoller(turnID)
+		defer unsubPoller()
+	}
 
 	cursor := max(int64(0), after)
 	lastSweep := conn.Now()
@@ -139,12 +143,11 @@ func (s *Service) StreamTurnEvents(ctx context.Context, turnID string, after int
 			}
 		}
 
-		pollTick := DefaultEventPollTick
-		if s.topology != nil && s.topology.IsSingleInstance() {
-			if cfg := s.config(); cfg == nil || cfg.GoSSEInProcessBus {
-				pollTick = conn.WaitTimeout(5 * time.Second)
-			}
-		}
+		// Event delivery is wakeup-driven: in-process notifications in
+		// single-instance bus mode, the coalesced per-turn DB poller when
+		// cross-worker visibility is needed. This tick is only the
+		// keep-alive/TTL safety bound.
+		pollTick := conn.WaitTimeout(5 * time.Second)
 		timer := time.NewTimer(pollTick)
 		select {
 		case <-ctx.Done():
@@ -155,4 +158,15 @@ func (s *Service) StreamTurnEvents(ctx context.Context, turnID string, after int
 		case <-timer.C:
 		}
 	}
+}
+
+// crossWorkerTurnStream reports whether turn streams must poll the shared DB
+// for events written by other workers (multi-instance, or single-instance
+// with the in-process SSE bus disabled).
+func (s *Service) crossWorkerTurnStream() bool {
+	if s.topology == nil || !s.topology.IsSingleInstance() {
+		return true
+	}
+	cfg := s.config()
+	return cfg != nil && !cfg.GoSSEInProcessBus
 }

@@ -51,6 +51,15 @@ func WithAllowLoopbackTest(allow bool) PoolOption {
 	}
 }
 
+// WithConfigStore wires the pool to a config store so transports built after a
+// hot reload follow the fresh settings; without a store the pool keeps the
+// snapshot captured at construction.
+func WithConfigStore(store *config.Store) PoolOption {
+	return func(p *ClientPool) {
+		p.cfgStore = store
+	}
+}
+
 // WithLookupIPAddr injects a custom DNS resolver into transports and URL validation on this pool.
 func WithLookupIPAddr(fn func(context.Context, string) ([]net.IPAddr, error)) PoolOption {
 	return func(p *ClientPool) {
@@ -86,6 +95,7 @@ type dnsCacheEntry struct {
 // ClientPool caches SSRF-safe HTTP transports and clients keyed by (kind, socks5Proxy, disableRedirects).
 type ClientPool struct {
 	cfg               *config.Config
+	cfgStore          *config.Store
 	allowLoopbackTest bool
 	lookupIPAddr      func(context.Context, string) ([]net.IPAddr, error)
 	hostRewrite       func(string) string
@@ -119,6 +129,15 @@ func NewClientPool(cfg *config.Config, opts ...PoolOption) *ClientPool {
 		}
 	}
 	return p
+}
+
+// currentCfg returns the freshest config snapshot available: the wired store
+// when set, otherwise the construction snapshot.
+func (p *ClientPool) currentCfg() *config.Config {
+	if p.cfgStore != nil {
+		return p.cfgStore.Load()
+	}
+	return p.cfg
 }
 
 // RewriteExampleHostURL rewrites example.com test hosts onto local upstreamOrigin / webhookOrigin bases.
@@ -228,7 +247,20 @@ func (p *ClientPool) resolveForValidation(ctx context.Context, host string) ([]s
 			exp := p.now().Add(dnsValidationCacheTTL)
 			p.dnsMu.Lock()
 			if len(p.dnsCache) >= dnsValidationCacheMaxEntries {
-				clear(p.dnsCache)
+				// Evict a random quarter instead of clearing everything: a
+				// full clear dumps the whole hot set on one overflow.
+				drop := dnsValidationCacheMaxEntries / 4
+				if drop < 1 {
+					drop = 1
+				}
+				dropped := 0
+				for k := range p.dnsCache {
+					if dropped >= drop {
+						break
+					}
+					delete(p.dnsCache, k)
+					dropped++
+				}
 			}
 			p.dnsCache[key] = dnsCacheEntry{ips: ips, expiresAt: exp}
 			p.dnsMu.Unlock()

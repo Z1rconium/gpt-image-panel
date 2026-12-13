@@ -164,9 +164,12 @@ func AccessControl(cfgStore *config.Store, logger *slog.Logger, opts ...AccessCo
 				cfg.TrustProxyHeaders,
 				networks,
 			)
-			hsts := RequestIsHTTPS(r, d)
+			// One-pass host/scheme/peer resolution shared by the host, HTTPS,
+			// and CSRF checks below.
+			access := resolveRequestAccess(r, d)
+			hsts := access.IsHTTPS()
 
-			if ok, detail := RequestHostAllowed(r, d); !ok {
+			if ok, detail := access.hostCheck(); !ok {
 				if logger != nil {
 					logger.Warn("Rejected request: host check failed",
 						slog.String("path", r.URL.Path),
@@ -178,7 +181,7 @@ func AccessControl(cfgStore *config.Store, logger *slog.Logger, opts ...AccessCo
 				return
 			}
 
-			if r.URL.Path != "/health" && !security.IsIPAllowed(clientIP, cfg.IPAllowlist) {
+			if r.URL.Path != "/health" && !security.IPAllowedByRules(clientIP, d.ipRules()) {
 				if logger != nil {
 					logger.Warn("Rejected request: ip not allowed",
 						slog.String("path", r.URL.Path),
@@ -189,7 +192,7 @@ func AccessControl(cfgStore *config.Store, logger *slog.Logger, opts ...AccessCo
 				return
 			}
 
-			if !CSRFOriginAllowed(r, d) {
+			if !access.csrfAllowed(r) {
 				if logger != nil {
 					logger.Warn("Rejected request: csrf check failed",
 						slog.String("path", r.URL.Path),
@@ -217,7 +220,7 @@ func AccessControl(cfgStore *config.Store, logger *slog.Logger, opts ...AccessCo
 				}
 			}
 
-			r = r.WithContext(WithRequestMeta(r.Context(), corrID, clientIP))
+			r = r.WithContext(WithRequestMeta(r.Context(), corrID, clientIP, access))
 
 			hooked := &headerHookResponseWriter{
 				w:             w,

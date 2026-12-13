@@ -27,7 +27,7 @@ type Client struct {
 // NewClient constructs an llmclient.Client.
 func NewClient(cfgStore *config.Store, pool *httpx.ClientPool) *Client {
 	if pool == nil && cfgStore != nil {
-		pool = httpx.NewClientPool(cfgStore.Load())
+		pool = httpx.NewClientPool(nil, httpx.WithConfigStore(cfgStore))
 	}
 	return &Client{cfgStore: cfgStore, pool: pool}
 }
@@ -112,6 +112,17 @@ func (c *Client) doPost(
 
 // ReadBoundedJSON reads up to maxRespBytes from body and unmarshals a JSON object.
 func ReadBoundedJSON(reqCtx context.Context, body io.Reader, maxRespBytes int64, label, secret string) (map[string]any, error) {
+	rawResp, err := readBoundedRaw(reqCtx, body, maxRespBytes, label, secret)
+	if err != nil {
+		return nil, err
+	}
+	return decodeJSONObject(rawResp, label)
+}
+
+// readBoundedRaw reads up to maxRespBytes from body, mapping read failures and
+// oversize responses to the shared error types. PostJSON shares it instead of
+// inlining a second copy of the logic.
+func readBoundedRaw(reqCtx context.Context, body io.Reader, maxRespBytes int64, label, secret string) ([]byte, error) {
 	if strings.TrimSpace(label) == "" {
 		label = "LLM upstream"
 	}
@@ -131,6 +142,14 @@ func ReadBoundedJSON(reqCtx context.Context, body io.Reader, maxRespBytes int64,
 			Status:  http.StatusBadGateway,
 			Message: fmt.Sprintf("%s response exceeded %d bytes", label, maxRespBytes),
 		}
+	}
+	return rawResp, nil
+}
+
+// decodeJSONObject unmarshals a raw bounded response into a JSON object.
+func decodeJSONObject(rawResp []byte, label string) (map[string]any, error) {
+	if strings.TrimSpace(label) == "" {
+		label = "LLM upstream"
 	}
 	var decoded map[string]any
 	if err := json.Unmarshal(rawResp, &decoded); err != nil || decoded == nil {
@@ -162,22 +181,9 @@ func (c *Client) PostJSON(ctx context.Context, params JSONRequestParams) (map[st
 	if maxBytes <= 0 {
 		maxBytes = 4 * 1024 * 1024
 	}
-	rawResp, rerr := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+	rawResp, rerr := readBoundedRaw(reqCtx, resp.Body, maxBytes, label, params.APIKey)
 	if rerr != nil {
-		if reqCtx.Err() == context.DeadlineExceeded || os.IsTimeout(rerr) {
-			return nil, durationMs, &TimeoutError{Message: label + " request timed out", Err: rerr}
-		}
-		return nil, durationMs, &Error{
-			Status:  http.StatusBadGateway,
-			Message: label + " connection error: " + redaction.RedactSensitiveText(rerr.Error(), params.APIKey),
-			Err:     rerr,
-		}
-	}
-	if int64(len(rawResp)) > maxBytes {
-		return nil, durationMs, &Error{
-			Status:  http.StatusBadGateway,
-			Message: fmt.Sprintf("%s response exceeded %d bytes", label, maxBytes),
-		}
+		return nil, durationMs, rerr
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return nil, durationMs, &Error{
@@ -186,13 +192,9 @@ func (c *Client) PostJSON(ctx context.Context, params JSONRequestParams) (map[st
 			Message: ExtractUpstreamErrorMessage(rawResp, resp.StatusCode, label, params.APIKey),
 		}
 	}
-	var decoded map[string]any
-	if err := json.Unmarshal(rawResp, &decoded); err != nil || decoded == nil {
-		return nil, durationMs, &Error{
-			Status:  http.StatusBadGateway,
-			Message: label + " returned non-JSON response",
-			Err:     err,
-		}
+	decoded, derr := decodeJSONObject(rawResp, label)
+	if derr != nil {
+		return nil, durationMs, derr
 	}
 	return decoded, durationMs, nil
 }

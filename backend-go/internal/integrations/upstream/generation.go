@@ -49,61 +49,107 @@ func isCanonicalStdBase64(s string) bool {
 }
 
 // Service orchestrates OpenAI-compatible and declarative async_json upstream calls.
+//
+// It holds the config store (not a snapshot) so hot-reloaded settings such as
+// MAX_FILE_SIZE_MB apply to new calls without rebuilding the service.
 type Service struct {
-	cfg    *config.Config
-	pool   *httpx.ClientPool
-	budget *httpx.MemoryBudget
+	cfgStore *config.Store
+	pool     *httpx.ClientPool
+	budget   *httpx.MemoryBudget
 }
 
-// NewService constructs an upstream Service from config, HTTP client pool, and memory budget.
-func NewService(cfg *config.Config, pool *httpx.ClientPool, budget *httpx.MemoryBudget) *Service {
+// NewService constructs an upstream Service from a config store, HTTP client
+// pool, and memory budget.
+func NewService(cfgStore *config.Store, pool *httpx.ClientPool, budget *httpx.MemoryBudget) *Service {
 	if pool == nil {
-		pool = httpx.NewClientPool(cfg)
+		pool = httpx.NewClientPool(nil, httpx.WithConfigStore(cfgStore))
 	}
 	if budget == nil {
-		mb := 128
-		if cfg != nil && cfg.UpstreamMemoryBudgetMB > 0 {
-			mb = cfg.UpstreamMemoryBudgetMB
+		var cfg *config.Config
+		if cfgStore != nil {
+			cfg = cfgStore.Load()
 		}
-		budget = httpx.NewMemoryBudget(int64(mb) * 1024 * 1024)
+		budget = httpx.NewMemoryBudget(defaultMemoryBudgetBytes(cfg))
 	}
-	return &Service{cfg: cfg, pool: pool, budget: budget}
+	return &Service{cfgStore: cfgStore, pool: pool, budget: budget}
+}
+
+// loadCfg returns the current config snapshot, or nil when no store is wired.
+func (s *Service) loadCfg() *config.Config {
+	if s.cfgStore == nil {
+		return nil
+	}
+	return s.cfgStore.Load()
+}
+
+// minConcurrentGenerateSlots is the concurrency floor the fallback memory
+// budget must accommodate; see defaultMemoryBudgetBytes.
+const minConcurrentGenerateSlots = 2
+
+// defaultMemoryBudgetBytes derives the service memory budget: the configured
+// UPSTREAM_MEMORY_BUDGET_MB, but never below the weight of
+// min(MAX_ACTIVE_GENERATE_JOBS, 2) concurrent base64 tasks. Without the floor
+// the default 256MB budget serializes the default 2 concurrent jobs, because
+// each b64 task reserves MAX_UPSTREAM_JSON_MB + task-image bytes up front.
+func defaultMemoryBudgetBytes(cfg *config.Config) int64 {
+	jsonMB := 16
+	if cfg != nil && cfg.MaxUpstreamJSONMB > 0 {
+		jsonMB = cfg.MaxUpstreamJSONMB
+	}
+	imgMB := 50
+	if cfg != nil && cfg.MaxUpstreamImageBytesPerTaskMB > 0 {
+		imgMB = cfg.MaxUpstreamImageBytesPerTaskMB
+	}
+	slots := minConcurrentGenerateSlots
+	if cfg != nil && cfg.MaxActiveGenerateJobs > 0 {
+		slots = min(cfg.MaxActiveGenerateJobs, minConcurrentGenerateSlots)
+	}
+	floor := int64(jsonMB+imgMB) * int64(slots) * 1024 * 1024
+	if cfg != nil && cfg.UpstreamMemoryBudgetMB > 0 {
+		if explicit := int64(cfg.UpstreamMemoryBudgetMB) * 1024 * 1024; explicit > floor {
+			return explicit
+		}
+	}
+	return floor
 }
 
 func (s *Service) maxJSONBytes() int64 {
+	cfg := s.loadCfg()
 	mb := 16
-	if s.cfg != nil && s.cfg.MaxUpstreamJSONMB > 0 {
-		mb = s.cfg.MaxUpstreamJSONMB
+	if cfg != nil && cfg.MaxUpstreamJSONMB > 0 {
+		mb = cfg.MaxUpstreamJSONMB
 	}
 	return int64(mb) * 1024 * 1024
 }
 
 func (s *Service) maxFileBytes() int64 {
+	cfg := s.loadCfg()
 	mb := 50
-	if s.cfg != nil && s.cfg.MaxFileSizeMB > 0 {
-		mb = s.cfg.MaxFileSizeMB
+	if cfg != nil && cfg.MaxFileSizeMB > 0 {
+		mb = cfg.MaxFileSizeMB
 	}
 	return int64(mb) * 1024 * 1024
 }
 
 func (s *Service) maxTaskImageBytes() int64 {
+	cfg := s.loadCfg()
 	mb := 50
-	if s.cfg != nil && s.cfg.MaxUpstreamImageBytesPerTaskMB > 0 {
-		mb = s.cfg.MaxUpstreamImageBytesPerTaskMB
+	if cfg != nil && cfg.MaxUpstreamImageBytesPerTaskMB > 0 {
+		mb = cfg.MaxUpstreamImageBytesPerTaskMB
 	}
 	return int64(mb) * 1024 * 1024
 }
 
 func (s *Service) maxPixels() int64 {
-	if s.cfg != nil && s.cfg.MaxImagePixels > 0 {
-		return int64(s.cfg.MaxImagePixels)
+	if cfg := s.loadCfg(); cfg != nil && cfg.MaxImagePixels > 0 {
+		return int64(cfg.MaxImagePixels)
 	}
 	return 36_000_000
 }
 
 func (s *Service) userAgent() string {
-	if s.cfg != nil && s.cfg.UpstreamUserAgent != "" {
-		return s.cfg.UpstreamUserAgent
+	if cfg := s.loadCfg(); cfg != nil && cfg.UpstreamUserAgent != "" {
+		return cfg.UpstreamUserAgent
 	}
 	return "gpt-image-panel"
 }
@@ -162,7 +208,7 @@ func (s *Service) ExtractArtifactsFromUpstreamData(
 			hooks.Progress(stage, fmt.Sprintf("%s (%d/%d)", msg, idx+1, total))
 		}
 		dlStart := time.Now()
-		imgBytes, err := ExtractImageBytes(ctx, s.pool, s.cfg, imgData, responsePreview, maxBytes)
+		imgBytes, err := ExtractImageBytes(ctx, s.pool, s.loadCfg(), imgData, responsePreview, maxBytes)
 		hooks.StageTimer.ObserveSince("download_decode", dlStart)
 		if err != nil {
 			return err
@@ -306,12 +352,12 @@ func (s *Service) ConsumeStreamingImageResponse(
 
 	maxTotalMB := 32
 	maxFrameMB := 16
-	if s.cfg != nil {
-		if s.cfg.StreamingMaxTotalMB > 0 {
-			maxTotalMB = s.cfg.StreamingMaxTotalMB
+	if cfg := s.loadCfg(); cfg != nil {
+		if cfg.StreamingMaxTotalMB > 0 {
+			maxTotalMB = cfg.StreamingMaxTotalMB
 		}
-		if s.cfg.StreamingMaxFrameMB > 0 {
-			maxFrameMB = s.cfg.StreamingMaxFrameMB
+		if cfg.StreamingMaxFrameMB > 0 {
+			maxFrameMB = cfg.StreamingMaxFrameMB
 		}
 	}
 	maxTotalBytes := int64(maxTotalMB) * 1024 * 1024
@@ -484,7 +530,7 @@ func (s *Service) CallImageGenerationAPI(
 		return s.callAsyncProviderGenerationAPI(ctx, apiURL, apiKey, apiPath, payload, apiPresetName, socks5Proxy, promptGuard, providerConfigRaw, hooks)
 	}
 
-	normPath := apipaths.NormalizeAPIPath(apiPath, s.cfg)
+	normPath := apipaths.NormalizeAPIPath(apiPath, s.loadCfg())
 	if err := payload.NormalizeModelOptions(normPath); err != nil {
 		return nil, &UpstreamAPIError{Message: err.Error(), Err: err}
 	}
@@ -503,7 +549,7 @@ func (s *Service) CallImageGenerationAPI(
 		if hooks.Progress != nil {
 			hooks.Progress("building_responses_payload", "Building Responses API payload")
 		}
-		reqBody = BuildResponsesRequestData(s.cfg, payload, promptGuard, useStreaming, partialImages)
+		reqBody = BuildResponsesRequestData(s.loadCfg(), payload, promptGuard, useStreaming, partialImages)
 	case apipaths.ChatCompletionsAPIPath:
 		if hooks.Progress != nil {
 			hooks.Progress("building_chat_completions_payload", "Building Chat Completions API payload")
@@ -804,7 +850,7 @@ func (s *Service) callAsyncProviderGenerationAPI(
 	providerConfigRaw any,
 	hooks ExecutionHooks,
 ) ([]RawImageArtifact, error) {
-	normPath := apipaths.NormalizeAPIPath(apiPath, s.cfg)
+	normPath := apipaths.NormalizeAPIPath(apiPath, s.loadCfg())
 	if err := payload.NormalizeModelOptions(normPath); err != nil {
 		return nil, &UpstreamAPIError{Message: err.Error(), Err: err}
 	}

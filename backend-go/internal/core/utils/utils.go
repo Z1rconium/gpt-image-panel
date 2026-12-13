@@ -5,8 +5,25 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"sync"
 	"time"
 )
+
+type marshalState struct {
+	buf *bytes.Buffer
+	enc *json.Encoder
+}
+
+// marshalPool recycles the encoder+buffer pair used by every API JSON
+// response; SetEscapeHTML(false) is configured once per pooled encoder.
+var marshalPool = sync.Pool{
+	New: func() any {
+		buf := &bytes.Buffer{}
+		enc := json.NewEncoder(buf)
+		enc.SetEscapeHTML(false)
+		return &marshalState{buf: buf, enc: enc}
+	},
+}
 
 // UTCNow formats now as Python's datetime.now(timezone.utc).isoformat().
 func UTCNow(now time.Time) string {
@@ -21,17 +38,35 @@ func BeijingNow(now time.Time) string {
 
 // MarshalNoEscapeHTML encodes v as compact JSON without HTML escaping (<, >, &).
 func MarshalNoEscapeHTML(v any) ([]byte, error) {
-	var buf bytes.Buffer
-	enc := json.NewEncoder(&buf)
-	enc.SetEscapeHTML(false)
-	if err := enc.Encode(v); err != nil {
+	st := marshalPool.Get().(*marshalState)
+	st.buf.Reset()
+	err := st.enc.Encode(v)
+	b := st.buf.Bytes()
+	if err != nil {
+		marshalPool.Put(st)
 		return nil, err
 	}
-	b := buf.Bytes()
-	if len(b) > 0 && b[len(b)-1] == '\n' {
-		b = b[:len(b)-1]
+	// Encoder.Encode appends a trailing newline; the wire format is compact JSON.
+	if n := len(b); n > 0 && b[n-1] == '\n' {
+		b = b[:n-1]
 	}
-	return b, nil
+	out := make([]byte, len(b))
+	copy(out, b)
+	marshalPool.Put(st)
+	return out, nil
+}
+
+// ClipRunes truncates s to at most maxRunes runes without cutting a UTF-8
+// sequence in half (byte slicing can produce invalid UTF-8 error text).
+func ClipRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return string(r[:maxRunes])
 }
 
 // NewCorrelationID returns a 32-char lowercase hex correlation ID matching Python uuid.uuid4().hex.

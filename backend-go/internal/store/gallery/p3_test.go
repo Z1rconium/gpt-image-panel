@@ -75,7 +75,7 @@ func TestGalleryP3MutationsCollectionsGCAndR2State(t *testing.T) {
 	if _, err := st.CreateGalleryCollection(ctx, "favorites album", nil); err != ErrCollectionNameConflict {
 		t.Fatalf("expected ErrCollectionNameConflict, got %v", err)
 	}
-	added, err := st.AddGalleryCollectionItems(ctx, col.ID, []string{"img-1", "img-2"})
+	added, _, err := st.AddGalleryCollectionItems(ctx, col.ID, []string{"img-1", "img-2"})
 	if err != nil || added != 2 {
 		t.Fatalf("AddGalleryCollectionItems=(%d,%v)", added, err)
 	}

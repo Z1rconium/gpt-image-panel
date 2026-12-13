@@ -429,3 +429,54 @@ func TestThumbnailFastPathAndLimits(t *testing.T) {
 		t.Fatalf("fromFile thumb=(%dx%d alpha=%v fmt=%q err=%v)", w, h, hasAlpha, DetectImageFormat(fromFileOut), err)
 	}
 }
+
+func TestRenderThumbnailStreamingLargePNG(t *testing.T) {
+	t.Parallel()
+
+	// 4096x2048 exercises the streaming PNG downscale path (per-row horizontal
+	// box+Lanczos into a 512-wide intermediate, then vertical pass).
+	w, h := 4096, 2048
+	pix := make([]byte, w*h*3)
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			i := (y*w + x) * 3
+			pix[i] = byte(x * 255 / w)
+			pix[i+1] = byte(y * 255 / h)
+			pix[i+2] = byte((x + y) % 256)
+		}
+	}
+	pngBytes, err := EncodeRaster(pix, w, h, 3, "png", 6, false, nil)
+	if err != nil {
+		t.Fatalf("encode source png: %v", err)
+	}
+	webp, tw, th, hasAlpha, err := RenderThumbnailWebP(pngBytes, 512, 100_000_000)
+	if err != nil {
+		t.Fatalf("RenderThumbnailWebP: %v", err)
+	}
+	if tw != 512 || th != 256 {
+		t.Fatalf("thumb dims=%dx%d want 512x256", tw, th)
+	}
+	if hasAlpha {
+		t.Fatal("opaque PNG must not gain alpha")
+	}
+	dec, err := DecodeRGBA(webp, 100_000_000)
+	if err != nil {
+		t.Fatalf("decode thumb: %v", err)
+	}
+	// The horizontal gradient must survive: left third much darker than right third.
+	var leftMean, rightMean float64
+	for y := 0; y < dec.H; y++ {
+		for x := 0; x < dec.W; x++ {
+			v := float64(dec.RGBA[(y*dec.W+x)*4])
+			if x < dec.W/3 {
+				leftMean += v
+			} else if x >= 2*dec.W/3 {
+				rightMean += v
+			}
+		}
+	}
+	n := float64(dec.H * (dec.W / 3))
+	if leftMean/n > rightMean/n/3 {
+		t.Fatalf("gradient lost: left=%.1f right=%.1f", leftMean/n, rightMean/n)
+	}
+}

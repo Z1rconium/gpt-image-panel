@@ -128,6 +128,19 @@ func newSafeTransport(opts TransportOptions) (*http.Transport, error) {
 		if err != nil {
 			return nil, err
 		}
+		// The SOCKS5 dialer below replaces the guarded DialContext entirely,
+		// so the proxy host itself must pass the same SSRF checks here.
+		// Resolution of proxied target hostnames happens on the proxy side;
+		// rebinding protection for those targets relies on the URL validation
+		// layer (validators.ValidateUpstreamURL and friends).
+		if !opts.AllowLoopbackTest && !IsTestLoopbackAllowed(u.Host) {
+			lookupCtx, cancel := context.WithTimeout(context.Background(), dialTimeout)
+			err := validateSocks5ProxyHost(lookupCtx, u.Host, lookup)
+			cancel()
+			if err != nil {
+				return nil, err
+			}
+		}
 		var auth *proxy.Auth
 		if u.User != nil {
 			pw, _ := u.User.Password()
@@ -151,7 +164,11 @@ func newSafeTransport(opts TransportOptions) (*http.Transport, error) {
 	}
 
 	return &http.Transport{
-		Proxy:                 proxyFunc,
+		Proxy: proxyFunc,
+		// Custom DialContext/Proxy disable Go's automatic h2 negotiation;
+		// opt back in so concurrent upstream generation multiplexes over one
+		// TLS connection instead of filling MaxConnsPerHost.
+		ForceAttemptHTTP2:     true,
 		MaxIdleConns:          maxTotal,
 		MaxIdleConnsPerHost:   maxConns,
 		MaxConnsPerHost:       maxConns,
@@ -160,4 +177,33 @@ func newSafeTransport(opts TransportOptions) (*http.Transport, error) {
 		ResponseHeaderTimeout: respHeaderTimeout,
 		DialContext:           dialCtx,
 	}, nil
+}
+
+// validateSocks5ProxyHost applies the dial-time SSRF rules to the proxy
+// address itself before the unguarded x/net/proxy dialer is installed.
+func validateSocks5ProxyHost(ctx context.Context, hostport string, lookup func(context.Context, string) ([]net.IPAddr, error)) error {
+	host, _, err := net.SplitHostPort(hostport)
+	if err != nil {
+		return fmt.Errorf("invalid SOCKS5 proxy address %q: %w", hostport, err)
+	}
+	normalizedHost := strings.TrimRight(strings.ToLower(host), ".")
+	if validators.BlockedHostnames[normalizedHost] {
+		return fmt.Errorf("Blocked SOCKS5 proxy hostname: %s", normalizedHost)
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if validators.IsPrivateIP(ip.String()) {
+			return fmt.Errorf("Connection to private/internal SOCKS5 proxy IP blocked: %s", ip.String())
+		}
+		return nil
+	}
+	addrs, err := lookup(ctx, host)
+	if err != nil {
+		return fmt.Errorf("DNS lookup failed for SOCKS5 proxy %s: %w", host, err)
+	}
+	for _, a := range addrs {
+		if !validators.IsPrivateIP(a.IP.String()) {
+			return nil
+		}
+	}
+	return fmt.Errorf("All resolved IPs for SOCKS5 proxy '%s' are private/internal — connection blocked", host)
 }

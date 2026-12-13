@@ -191,10 +191,19 @@ func (s *Service) RefreshOnce(ctx context.Context) error {
 	return nil
 }
 
+// refreshInterval reads the current refresh interval so hot reloads of
+// RUNTIME_METRICS_REFRESH_SECONDS apply to the running loop.
+func (s *Service) refreshInterval() time.Duration {
+	seconds := 1.0
+	if cfg := s.cfgStore.Load(); cfg != nil && cfg.RuntimeMetricsRefreshSeconds > 0 {
+		seconds = cfg.RuntimeMetricsRefreshSeconds
+	}
+	return time.Duration(max(1.0, seconds) * float64(time.Second))
+}
+
 // Run periodically executes RefreshOnce until ctx is cancelled.
 func (s *Service) Run(ctx context.Context) error {
-	interval := time.Duration(max(1.0, s.cfgStore.Load().RuntimeMetricsRefreshSeconds) * float64(time.Second))
-	ticker := time.NewTicker(interval)
+	ticker := time.NewTicker(s.refreshInterval())
 	defer ticker.Stop()
 
 	for {
@@ -207,6 +216,10 @@ func (s *Service) Run(ctx context.Context) error {
 				if s.logger != nil {
 					s.logger.Warn("Runtime metrics refresh failed", slog.String("error", err.Error()))
 				}
+			}
+			// Follow hot-reloaded intervals without restarting the loop.
+			if next := s.refreshInterval(); next > 0 {
+				ticker.Reset(next)
 			}
 		}
 	}

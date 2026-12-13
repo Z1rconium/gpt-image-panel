@@ -93,14 +93,14 @@ func NewService(
 		}
 	}
 	if s.pool == nil {
-		s.pool = httpx.NewClientPool(cfg)
+		s.pool = httpx.NewClientPool(cfg, httpx.WithConfigStore(cfgStore))
 	}
 	s.llm = llmclient.NewClient(cfgStore, s.pool)
 	if s.client == nil {
 		s.client = assistantclient.NewClient(cfgStore, s.pool)
 	}
 	if s.upstreamSvc == nil {
-		s.upstreamSvc = upstream.NewService(cfg, s.pool, nil)
+		s.upstreamSvc = upstream.NewService(cfgStore, s.pool, nil)
 	}
 	if s.logger == nil {
 		s.logger = slog.Default()

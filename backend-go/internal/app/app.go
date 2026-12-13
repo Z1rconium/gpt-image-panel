@@ -87,6 +87,30 @@ type Container struct {
 	bgMu     sync.Mutex
 	bgCancel context.CancelFunc
 	bgWg     sync.WaitGroup
+	pollCtx  *pollCtxState
+}
+
+// pollCtxState hands SSE feed edge pollers a context that follows the
+// container's background-worker lifecycle: Background until StartWorkers
+// runs, then the shared bgCtx that Shutdown cancels.
+type pollCtxState struct {
+	mu  sync.Mutex
+	ctx context.Context
+}
+
+func (p *pollCtxState) get() context.Context {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.ctx != nil {
+		return p.ctx
+	}
+	return context.Background()
+}
+
+func (p *pollCtxState) set(ctx context.Context) {
+	p.mu.Lock()
+	p.ctx = ctx
+	p.mu.Unlock()
 }
 
 // New constructs and wires the application Container. When WithDB is omitted, it verifies writable storage,
@@ -142,7 +166,7 @@ func New(ctx context.Context, cfgStore *config.Store, logger *slog.Logger, opts 
 		}
 	}
 
-	pool := httpx.NewClientPool(cfg)
+	pool := httpx.NewClientPool(cfg, httpx.WithConfigStore(cfgStore))
 
 	coordStore := coordination.NewStore(database)
 	galStore := gallerystore.NewStore(database)
@@ -164,9 +188,11 @@ func New(ctx context.Context, cfgStore *config.Store, logger *slog.Logger, opts 
 	})
 
 	var maintService *gallerymaintenance.Service
+	pollCtx := &pollCtxState{}
 	jobOpts := []galleryjobs.Option{
 		galleryjobs.WithSSELimiter(sseLimiter),
 		galleryjobs.WithTopology(topology),
+		galleryjobs.WithSSEPollContext(pollCtx.get),
 		galleryjobs.WithKickThumbnail(func() {
 			if maintService != nil {
 				maintService.KickThumbnail()
@@ -181,6 +207,7 @@ func New(ctx context.Context, cfgStore *config.Store, logger *slog.Logger, opts 
 
 	imageJobsService := imagejobs.NewService(imagejobs.Dependencies{
 		CfgStore:      cfgStore,
+		PollCtxFn:     pollCtx.get,
 		DB:            database,
 		Store:         ijStore,
 		Gallery:       galStore,
@@ -267,6 +294,7 @@ func New(ctx context.Context, cfgStore *config.Store, logger *slog.Logger, opts 
 		AgentSvc:       agentService,
 		AccessSvc:      accessService,
 		ownsDB:         ownsDB,
+		pollCtx:        pollCtx,
 	}, nil
 }
 
@@ -309,6 +337,9 @@ func (c *Container) StartWorkers() {
 	}
 	bgCtx, cancel := context.WithCancel(context.Background())
 	c.bgCancel = cancel
+	if c.pollCtx != nil {
+		c.pollCtx.set(bgCtx)
+	}
 
 	startWorker := func(name string, fn func(context.Context) error) {
 		c.bgWg.Add(1)
@@ -397,6 +428,19 @@ func (c *Container) Shutdown(ctx context.Context) {
 	case <-bgDone:
 	case <-ctx.Done():
 		c.Logger.Warn("Background workers did not drain within shutdown budget", slog.String("error", ctx.Err().Error()))
+	}
+	// SSE feed edge pollers are not part of bgWg; they observe the same
+	// cancellation, so bound their drain before the pool and DB close.
+	sseDone := make(chan struct{})
+	go func() {
+		c.ImageJobs.WaitSSEFeeds()
+		c.GalleryJobs.WaitSSEFeeds()
+		close(sseDone)
+	}()
+	select {
+	case <-sseDone:
+	case <-ctx.Done():
+		c.Logger.Warn("SSE feed pollers did not drain within shutdown budget", slog.String("error", ctx.Err().Error()))
 	}
 	c.AssistantSvc.Drain()
 	if err := c.VisionPreviews.Drain(ctx); err != nil {

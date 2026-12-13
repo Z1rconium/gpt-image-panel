@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/api/middleware"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/config"
@@ -22,6 +23,16 @@ import (
 )
 
 const exportFileStreamChunkSize = 1024 * 1024
+
+// exportChunkPool recycles the 1MB streaming buffer of export downloads:
+// these are low-concurrency long transactions, so a pool keeps concurrent
+// downloads from stacking multi-MB allocations.
+var exportChunkPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, exportFileStreamChunkSize)
+		return &b
+	},
+}
 
 // GalleryTasksHandler serves the 18 P3 gallery task, download-all, import, and SSE endpoints.
 type GalleryTasksHandler struct {
@@ -158,8 +169,9 @@ func (h *GalleryTasksHandler) DownloadExportJob(w http.ResponseWriter, r *http.R
 	w.Header().Set("Content-Length", strconv.FormatInt(info.Size(), 10))
 	w.WriteHeader(http.StatusOK)
 
-	buf := make([]byte, exportFileStreamChunkSize)
-	_, _ = io.CopyBuffer(w, f, buf)
+	bufPtr := exportChunkPool.Get().(*[]byte)
+	_, _ = io.CopyBuffer(w, f, *bufPtr)
+	exportChunkPool.Put(bufPtr)
 }
 
 // CreateSyncJob handles POST /api/gallery/sync-jobs (optional JSON body).

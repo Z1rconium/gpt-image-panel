@@ -476,3 +476,83 @@ func TestStaticBuildDirResolutionFollowsConfigSwap(t *testing.T) {
 		t.Fatalf("expected dir B page after config swap, got %s", got)
 	}
 }
+
+func TestHasDotDotSegment(t *testing.T) {
+	t.Parallel()
+
+	cases := map[string]bool{
+		"":                        false,
+		"..":                      true,
+		"../":                     true,
+		"a/../b":                  true,
+		"foo/..":                  true,
+		"/..":                     true,
+		"..foo":                   false,
+		"foo..bar":                false,
+		"a/...b":                  false,
+		"a/...":                   false,
+		"assets/_app/immutable/x": false,
+		"..a/..b/..c":             false,
+		"a/../../etc/passwd":      true,
+	}
+	for p, want := range cases {
+		if got := hasDotDotSegment(p); got != want {
+			t.Errorf("hasDotDotSegment(%q) = %v, want %v", p, got, want)
+		}
+	}
+}
+
+func TestResolveDiskAssetCachesAndRevalidates(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	asset := filepath.Join(tmp, "assets", "app.js")
+	if err := os.MkdirAll(filepath.Dir(asset), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(asset, []byte("console.log(1)"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	s := NewStaticHandler(config.NewStore(nil))
+
+	ent, status := s.resolveDiskAsset(tmp, "assets/app.js")
+	if status != diskAssetFile {
+		t.Fatalf("expected file status, got %v", status)
+	}
+	if ent.resolved != asset {
+		t.Fatalf("resolved = %q, want %q", ent.resolved, asset)
+	}
+	if ent.immutable {
+		t.Fatal("plain asset must not be marked immutable")
+	}
+
+	// Second resolution must come from the cache.
+	if _, ok := s.assetCache[tmp+"\x00assets/app.js"]; !ok {
+		t.Fatal("expected resolved path to be cached")
+	}
+	if _, status := s.resolveDiskAsset(tmp, "assets/app.js"); status != diskAssetFile {
+		t.Fatalf("cached resolution status = %v, want file", status)
+	}
+
+	// Deleting the file must fall back to missing despite the cached path.
+	if err := os.Remove(asset); err != nil {
+		t.Fatal(err)
+	}
+	if _, status := s.resolveDiskAsset(tmp, "assets/app.js"); status != diskAssetMissing {
+		t.Fatalf("deleted asset status = %v, want missing", status)
+	}
+
+	// Traversal attempts are rejected and never cached.
+	if _, status := s.resolveDiskAsset(tmp, "assets/../../etc/passwd"); status != diskAssetEscaped {
+		t.Fatalf("escaped traversal status = %v, want escaped", status)
+	}
+	if _, status := s.resolveDiskAsset(tmp, "missing.js"); status != diskAssetMissing {
+		t.Fatalf("missing asset status = %v, want missing", status)
+	}
+	for k := range s.assetCache {
+		if strings.Contains(k, "missing") || strings.Contains(k, "..") {
+			t.Fatalf("unexpected cached key %q", k)
+		}
+	}
+}

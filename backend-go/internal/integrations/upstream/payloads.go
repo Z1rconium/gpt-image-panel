@@ -434,14 +434,22 @@ func extractChatImageRefsFromText(text string) []map[string]string {
 		seen[k] = struct{}{}
 		out = append(out, img)
 	}
-	for _, m := range dataImageURLRe.FindAllStringSubmatch(text, -1) {
-		add(map[string]string{"b64_json": whitespaceRe.ReplaceAllString(m[1], "")})
+	// Plain text (the overwhelmingly common case) matches none of the three
+	// patterns: three cheap Contains probes skip the regex scans entirely.
+	if strings.Contains(text, "data:image") {
+		for _, m := range dataImageURLRe.FindAllStringSubmatch(text, -1) {
+			add(map[string]string{"b64_json": whitespaceRe.ReplaceAllString(m[1], "")})
+		}
 	}
-	for _, m := range markdownImageRe.FindAllStringSubmatch(text, -1) {
-		add(normalizeChatImageRef(m[1]))
+	if strings.Contains(text, "](http") || strings.Contains(text, "](https") {
+		for _, m := range markdownImageRe.FindAllStringSubmatch(text, -1) {
+			add(normalizeChatImageRef(m[1]))
+		}
 	}
-	for _, m := range httpImageURLRe.FindAllString(text, -1) {
-		add(normalizeChatImageRef(m))
+	if strings.Contains(text, "http") {
+		for _, m := range httpImageURLRe.FindAllString(text, -1) {
+			add(normalizeChatImageRef(m))
+		}
 	}
 	return out
 }

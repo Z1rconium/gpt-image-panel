@@ -463,7 +463,7 @@ func TestClientPoolDirectSSRFUnchangedWhenProxyActive(t *testing.T) {
 	pool := NewClientPool(cfg)
 	defer pool.Close()
 
-	if _, err := pool.Get(TimeoutUpstream, "socks5://127.0.0.1:1080", true); err != nil {
+	if _, err := pool.Get(TimeoutUpstream, "socks5://1.2.3.4:1080", true); err != nil {
 		t.Fatalf("get proxied client: %v", err)
 	}
 	direct, err := pool.Get(TimeoutUpstream, "", true)
@@ -497,9 +497,9 @@ func TestClientPoolConcurrentAlternatingAndClose(t *testing.T) {
 				case 1:
 					_, _ = pool.Get(TimeoutUpstream, "", false)
 				case 2:
-					_, _ = pool.Get(TimeoutUpstream, "socks5://127.0.0.1:1080", true)
+					_, _ = pool.Get(TimeoutUpstream, "socks5://1.2.3.4:1080", true)
 				case 3:
-					_, _ = pool.Get(TimeoutUpstream, "socks5://127.0.0.1:1081", true)
+					_, _ = pool.Get(TimeoutUpstream, "socks5://1.2.3.4:1081", true)
 				case 4:
 					_, _ = pool.Get(TimeoutUpstream, "http://127.0.0.1:1080", true)
 				case 5:
@@ -527,7 +527,7 @@ func BenchmarkClientPoolGetAlternating(b *testing.B) {
 		b.ReportAllocs()
 		b.ResetTimer()
 		for i := 0; i < b.N; i++ {
-			if _, err := pool.Get(TimeoutUpstream, "socks5://127.0.0.1:1080", true); err != nil {
+			if _, err := pool.Get(TimeoutUpstream, "socks5://1.2.3.4:1080", true); err != nil {
 				b.Fatalf("proxy Get: %v", err)
 			}
 			if _, err := pool.Get(TimeoutUpstream, "", true); err != nil {
@@ -543,7 +543,7 @@ func BenchmarkClientPoolGetAlternating(b *testing.B) {
 		b.ResetTimer()
 		b.RunParallel(func(pb *testing.PB) {
 			for pb.Next() {
-				if _, err := pool.Get(TimeoutUpstream, "socks5://127.0.0.1:1080", true); err != nil {
+				if _, err := pool.Get(TimeoutUpstream, "socks5://1.2.3.4:1080", true); err != nil {
 					b.Fatalf("proxy Get: %v", err)
 				}
 				if _, err := pool.Get(TimeoutUpstream, "", true); err != nil {

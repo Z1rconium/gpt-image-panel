@@ -89,10 +89,14 @@ func (s *Service) RunImageUnitDispatcher(ctx context.Context, workerID string) e
 		}
 	}
 
-	cfg := s.cfgStore.Load()
-	pollInterval := 350 * time.Millisecond
-	if cfg != nil && cfg.ImageJobUnitPollIntervalSeconds > 0 {
-		pollInterval = time.Duration(cfg.ImageJobUnitPollIntervalSeconds * float64(time.Second))
+	// Re-read the poll interval each cycle so hot reloads apply without
+	// restarting the dispatcher loop.
+	pollIntervalFn := func() time.Duration {
+		cfg := s.cfgStore.Load()
+		if cfg != nil && cfg.ImageJobUnitPollIntervalSeconds > 0 {
+			return time.Duration(cfg.ImageJobUnitPollIntervalSeconds * float64(time.Second))
+		}
+		return 350 * time.Millisecond
 	}
 
 	return claimloop.Run(ctx, claimloop.Config[ijstore.UnitRecord]{
@@ -104,9 +108,9 @@ func (s *Service) RunImageUnitDispatcher(ctx context.Context, workerID string) e
 			}
 			return c.PerWorkerGenerateLimit()
 		},
-		IdleInterval: pollInterval,
-		MaxBackoff:   imageDispatcherMaxIdleBackoff,
-		KickCh:       s.kickCh,
+		IdleIntervalFn: pollIntervalFn,
+		MaxBackoff:     imageDispatcherMaxIdleBackoff,
+		KickCh:         s.kickCh,
 		// Keep idle cycles read-only: the precheck decides whether a claim write
 		// transaction is worth opening at all.
 		PrecheckFn: func(pctx context.Context) (bool, error) {

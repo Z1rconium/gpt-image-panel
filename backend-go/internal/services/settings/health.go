@@ -316,7 +316,7 @@ func (s *Service) CheckR2Health(ctx context.Context, req *settingsschema.R2Backu
 	if s.s3ClientFactory != nil {
 		client = s.s3ClientFactory(eff, cfg.R2SyncConcurrency)
 	} else {
-		client = r2.NewHTTPS3Client(eff, cfg.R2SyncConcurrency, nil)
+		client = s.r2HealthClient(eff, cfg.R2SyncConcurrency)
 	}
 	if client == nil {
 		checks = append(checks, settingsschema.PresetHealthCheck{

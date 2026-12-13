@@ -19,6 +19,7 @@ import (
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/media"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/redaction"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/secrets"
+	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/utils"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/integrations/httpx"
 	settingsschema "github.com/Z1rconium/gpt-image-panel/backend-go/internal/schemas/settings"
 )
@@ -200,11 +201,13 @@ func extractErrorText(payload map[string]any, status int, apiKey string) string 
 		msg = strings.ReplaceAll(msg, apiKey, "[REDACTED]")
 	}
 	msg = redaction.RedactSensitiveText(msg, apiKey)
-	if len(msg) > 500 {
-		msg = msg[:500]
-	}
+	msg = utils.ClipRunes(msg, 500)
 	return msg
 }
+
+// filenameEscapeReplacer escapes Content-Disposition filename quoting; a
+// package-level replacer avoids rebuilding it per upload.
+var filenameEscapeReplacer = strings.NewReplacer(`\`, `\\`, `"`, `\"`)
 
 func (c *Client) uploadOnce(ctx context.Context, filePath, safeFilename string, eff EffectiveSettings) (UploadResult, error) {
 	f, err := os.Open(filePath)
@@ -229,7 +232,7 @@ func (c *Client) uploadOnce(ctx context.Context, filePath, safeFilename string, 
 			errCh <- writeErr
 		}()
 		h := make(textproto.MIMEHeader)
-		escapedName := strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(safeFilename)
+		escapedName := filenameEscapeReplacer.Replace(safeFilename)
 		h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="image"; filename="%s"`, escapedName))
 		h.Set("Content-Type", media.ImageContentTypeForFilename(safeFilename))
 		part, err := mw.CreatePart(h)

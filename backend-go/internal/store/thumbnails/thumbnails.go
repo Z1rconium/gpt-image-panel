@@ -58,8 +58,10 @@ const enqueueThumbnailJobSQL = `INSERT INTO thumbnail_jobs (filename, status, at
 			   updated_at = excluded.updated_at,
 			   error = NULL`
 
-// EnqueueOnConn enqueues thumbnail_jobs rows for all existing safe image filenames on an open write tx conn.
-func EnqueueOnConn(ctx context.Context, conn *sql.Conn, imagesDir string, filenames []string, now time.Time) error {
+// FilterExistingImageFiles returns the deduplicated subset of filenames that
+// exist as regular image files under imagesDir. It performs the per-file
+// filesystem stats so callers can run it BEFORE opening a write transaction.
+func FilterExistingImageFiles(imagesDir string, filenames []string) []string {
 	resolvedImagesDir, dirOK := media.ResolveSafeDir(imagesDir)
 	if !dirOK {
 		return nil
@@ -81,6 +83,19 @@ func EnqueueOnConn(ctx context.Context, conn *sql.Conn, imagesDir string, filena
 		seen[norm] = struct{}{}
 		candidates = append(candidates, norm)
 	}
+	return candidates
+}
+
+// EnqueueOnConn enqueues thumbnail jobs for every filename that exists as a
+// regular image file under imagesDir.
+func EnqueueOnConn(ctx context.Context, conn *sql.Conn, imagesDir string, filenames []string, now time.Time) error {
+	return EnqueuePreparedOnConn(ctx, conn, FilterExistingImageFiles(imagesDir, filenames), now)
+}
+
+// EnqueuePreparedOnConn enqueues thumbnail jobs for filenames already verified
+// on disk (see FilterExistingImageFiles); it performs no filesystem work.
+func EnqueuePreparedOnConn(ctx context.Context, conn *sql.Conn, filenames []string, now time.Time) error {
+	candidates := filenames
 	if len(candidates) == 0 {
 		return nil
 	}

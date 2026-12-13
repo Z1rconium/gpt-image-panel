@@ -240,7 +240,7 @@ static int img_vips_thumbnail_file(const char *path, int max_side, int64_t max_f
 }
 
 static int img_vips_inspect_raster(const void *buf, size_t len, int64_t max_pixels, int *out_w, int *out_h) {
-	VipsImage *probe = vips_image_new_from_buffer(buf, len, "", "access", VIPS_ACCESS_SEQUENTIAL, NULL);
+	VipsImage *probe = vips_image_new_from_buffer(buf, len, "", NULL);
 	if (probe == NULL) {
 		return -1;
 	}
@@ -251,14 +251,18 @@ static int img_vips_inspect_raster(const void *buf, size_t len, int64_t max_pixe
 		vips_error("imaging", "image exceeds pixel safety limit");
 		return -2;
 	}
-	double avg = 0.0;
-	if (vips_avg(probe, &avg, NULL) != 0) {
-		g_object_unref(probe);
+	// Force a full decode to verify integrity, but keep the raster in C
+	// memory: write_to_memory measures ~2x faster than a vips_avg walk on
+	// this build, and the transient buffer never reaches the Go heap.
+	size_t raster_len = 0;
+	void *raster = vips_image_write_to_memory(probe, &raster_len);
+	g_object_unref(probe);
+	if (raster == NULL) {
 		return -1;
 	}
+	g_free(raster);
 	*out_w = w;
 	*out_h = h;
-	g_object_unref(probe);
 	return 0;
 }
 
@@ -402,7 +406,53 @@ static int img_vips_decode_rgba_full(const void *buf, size_t len, int64_t max_pi
 	return 0;
 }
 
-static int img_vips_encode_raster(const void *pixels, size_t len, int w, int h, int bands, int fmt_code, int quality, const void *icc_ptr, size_t icc_len, void **out_buf, size_t *out_len) {
+// img_vips_decode_alpha decodes only the alpha band (the last band) of the
+// image, returning a single-channel w*h buffer instead of full RGBA pixels;
+// masks consume 4x less memory this way. Returns -3 when the image has no
+// alpha band.
+static int img_vips_decode_alpha(const void *buf, size_t len, int64_t max_pixels, int *out_w, int *out_h, void **out_mem, size_t *out_mem_len) {
+	VipsImage *img = vips_image_new_from_buffer(buf, len, "", NULL);
+	if (img == NULL) {
+		return -1;
+	}
+	int w = vips_image_get_width(img);
+	int h = vips_image_get_height(img);
+	if (w <= 0 || h <= 0 || (max_pixels > 0 && (int64_t)w * (int64_t)h > max_pixels)) {
+		g_object_unref(img);
+		vips_error("imaging", "image exceeds pixel safety limit");
+		return -2;
+	}
+	if (!vips_image_hasalpha(img)) {
+		g_object_unref(img);
+		return -3;
+	}
+	VipsImage *alpha = NULL;
+	if (vips_extract_band(img, &alpha, vips_image_get_bands(img) - 1, NULL) != 0) {
+		g_object_unref(img);
+		return -1;
+	}
+	g_object_unref(img);
+	img = alpha;
+	if (vips_image_get_format(img) != VIPS_FORMAT_UCHAR) {
+		VipsImage *casted = NULL;
+		if (vips_cast_uchar(img, &casted, NULL) != 0) {
+			g_object_unref(img);
+			return -1;
+		}
+		g_object_unref(img);
+		img = casted;
+	}
+	*out_w = vips_image_get_width(img);
+	*out_h = vips_image_get_height(img);
+	*out_mem = vips_image_write_to_memory(img, out_mem_len);
+	g_object_unref(img);
+	if (*out_mem == NULL) {
+		return -1;
+	}
+	return 0;
+}
+
+static int img_vips_encode_raster(const void *pixels, size_t len, int w, int h, int bands, int dst_bands, int fmt_code, int quality, const void *icc_ptr, size_t icc_len, void **out_buf, size_t *out_len) {
 	VipsInterpretation interp = (bands <= 2) ? VIPS_INTERPRETATION_B_W : VIPS_INTERPRETATION_sRGB;
 	VipsImage *img = vips_image_new_from_memory(pixels, len, w, h, bands, VIPS_FORMAT_UCHAR);
 	if (img == NULL) {
@@ -415,6 +465,18 @@ static int img_vips_encode_raster(const void *pixels, size_t len, int w, int h, 
 	}
 	g_object_unref(img);
 	img = copied;
+
+	// Optional prefix-band shrink (e.g. RGBA -> RGB) on the vips side,
+	// avoiding a full-pixel repack loop in Go.
+	if (dst_bands > 0 && dst_bands < bands) {
+		VipsImage *shrunk = NULL;
+		if (vips_extract_band(img, &shrunk, 0, "n", dst_bands, NULL) != 0) {
+			g_object_unref(img);
+			return -1;
+		}
+		g_object_unref(img);
+		img = shrunk;
+	}
 
 	if (icc_ptr != NULL && icc_len > 0) {
 		void *icc_copy = g_malloc(icc_len);
@@ -527,7 +589,9 @@ static void img_vips_clear_error() {
 */
 import "C"
 import (
+	"errors"
 	"fmt"
+	"math"
 	"os"
 	"sync"
 	"unsafe"
@@ -547,6 +611,21 @@ func InitVips() error {
 		}
 	})
 	return vipsInitErr
+}
+
+// goBytes copies length bytes from a C allocation into a Go-owned slice.
+// C.GoBytes takes a C.int length, which would silently truncate a size_t
+// larger than MaxInt32; outputs are bounded well below that by maxPixels
+// limits, but guard the conversion so a future bound change cannot corrupt
+// data silently.
+func goBytes(ptr unsafe.Pointer, length C.size_t) ([]byte, error) {
+	if uint64(length) > math.MaxInt32 {
+		return nil, errors.New("vips output exceeds GoBytes length limit")
+	}
+	if length == 0 {
+		return nil, nil
+	}
+	return C.GoBytes(ptr, C.int(length)), nil
 }
 
 // DecodedImage holds uncompressed RGBA pixel data decoded by libvips.
@@ -587,7 +666,11 @@ func RenderThumbnailWebP(src []byte, maxSide int, maxPixels int64) (webpBytes []
 		return nil, 0, 0, false, fmt.Errorf("thumbnail failed (%d): %s", int(rc), msg)
 	}
 	defer C.img_g_free(outBuf)
-	return C.GoBytes(outBuf, C.int(outLen)), int(outW), int(outH), outAlpha != 0, nil
+	dst, gbErr := goBytes(outBuf, outLen)
+	if gbErr != nil {
+		return nil, 0, 0, false, gbErr
+	}
+	return dst, int(outW), int(outH), outAlpha != 0, nil
 }
 
 // RenderThumbnailWebPFromFile reads path (bounded by maxFileBytes if > 0) and renders a WebP thumbnail.
@@ -631,7 +714,11 @@ func RenderThumbnailWebPFromFile(path string, maxSide int, maxFileBytes int64, m
 		return nil, 0, 0, false, fmt.Errorf("thumbnail failed (%d): %s", int(rc), msg)
 	}
 	defer C.img_g_free(outBuf)
-	return C.GoBytes(outBuf, C.int(outLen)), int(outW), int(outH), outAlpha != 0, nil
+	dst, gbErr := goBytes(outBuf, outLen)
+	if gbErr != nil {
+		return nil, 0, 0, false, gbErr
+	}
+	return dst, int(outW), int(outH), outAlpha != 0, nil
 }
 
 // InspectRaster forces full pixel decoding via libvips to verify integrity and return dimensions.
@@ -682,7 +769,11 @@ func RenderSVGRasterToWebP(svgData []byte, targetW, targetH int) ([]byte, error)
 		return nil, fmt.Errorf("svg render failed (%d): %s", int(rc), msg)
 	}
 	defer C.img_g_free(outBuf)
-	return C.GoBytes(outBuf, C.int(outLen)), nil
+	dst, gbErr := goBytes(outBuf, outLen)
+	if gbErr != nil {
+		return nil, gbErr
+	}
+	return dst, nil
 }
 
 func decodeRGBAWithOpts(src []byte, maxPixels int64, autorot bool) (DecodedImage, error) {
@@ -731,7 +822,15 @@ func DecodeRGBAScaled(src []byte, maxPixels int64, targetW, targetH int, autorot
 	defer C.img_g_free(outMem)
 	var icc []byte
 	if outICC != nil && outICCLen > 0 {
-		icc = C.GoBytes(outICC, C.int(outICCLen))
+		iccBuf, iccErr := goBytes(outICC, outICCLen)
+		if iccErr != nil {
+			return DecodedImage{}, iccErr
+		}
+		icc = iccBuf
+	}
+	rgba, gbErr := goBytes(outMem, outLen)
+	if gbErr != nil {
+		return DecodedImage{}, gbErr
 	}
 	return DecodedImage{
 		W:           int(outW),
@@ -739,17 +838,30 @@ func DecodeRGBAScaled(src []byte, maxPixels int64, targetW, targetH int, autorot
 		HasAlpha:    outAlpha != 0,
 		Orientation: int(outOrient),
 		ICCProfile:  icc,
-		RGBA:        C.GoBytes(outMem, C.int(outLen)),
+		RGBA:        rgba,
 	}, nil
 }
 
 // EncodeRaster encodes raw UCHAR pixel memory (2=LA, 3=RGB, 4=RGBA bands) into PNG, JPEG, WebP, or TIFF.
 func EncodeRaster(pixels []byte, w, h, bands int, format string, quality int, lossless bool, iccProfile []byte) ([]byte, error) {
+	return encodeRasterBands(pixels, w, h, bands, bands, format, quality, lossless, iccProfile)
+}
+
+// EncodeRasterBandSelect encodes pixels laid out with srcBands bands per pixel, shrinking to
+// dstBands (a band-count prefix, e.g. 4->3 for RGBA->RGB) on the libvips side before saving.
+func EncodeRasterBandSelect(pixels []byte, w, h, srcBands, dstBands int, format string, quality int, lossless bool, iccProfile []byte) ([]byte, error) {
+	if dstBands <= 0 || dstBands > srcBands {
+		return nil, fmt.Errorf("invalid band selection %d->%d", srcBands, dstBands)
+	}
+	return encodeRasterBands(pixels, w, h, srcBands, dstBands, format, quality, lossless, iccProfile)
+}
+
+func encodeRasterBands(pixels []byte, w, h, srcBands, dstBands int, format string, quality int, lossless bool, iccProfile []byte) ([]byte, error) {
 	if err := InitVips(); err != nil {
 		return nil, err
 	}
-	if len(pixels) == 0 || len(pixels) != w*h*bands {
-		return nil, fmt.Errorf("pixel buffer size mismatch (%d != %dx%dx%d)", len(pixels), w, h, bands)
+	if len(pixels) == 0 || len(pixels) != w*h*srcBands {
+		return nil, fmt.Errorf("pixel buffer size mismatch (%d != %dx%dx%d)", len(pixels), w, h, srcBands)
 	}
 	var fmtCode C.int
 	switch format {
@@ -791,7 +903,8 @@ func EncodeRaster(pixels []byte, w, h, bands int, format string, quality int, lo
 		C.size_t(len(pixels)),
 		C.int(w),
 		C.int(h),
-		C.int(bands),
+		C.int(srcBands),
+		C.int(dstBands),
 		fmtCode,
 		C.int(quality),
 		iccPtr,
@@ -805,7 +918,11 @@ func EncodeRaster(pixels []byte, w, h, bands int, format string, quality int, lo
 		return nil, fmt.Errorf("encode %s failed (%d): %s", format, int(rc), msg)
 	}
 	defer C.img_g_free(outBuf)
-	return C.GoBytes(outBuf, C.int(outLen)), nil
+	dst, gbErr := goBytes(outBuf, outLen)
+	if gbErr != nil {
+		return nil, gbErr
+	}
+	return dst, nil
 }
 
 // DecodeRGBA decodes src into uncompressed RGBA bytes (mainly for test assertions).
@@ -816,6 +933,47 @@ func DecodeRGBA(src []byte, maxPixels int64) (DecodedImage, error) {
 // AutorotateDecodeRGBA decodes src, applies EXIF orientation transpose, and returns upright RGBA bytes.
 func AutorotateDecodeRGBA(src []byte, maxPixels int64) (DecodedImage, error) {
 	return decodeRGBAWithOpts(src, maxPixels, true)
+}
+
+// ErrNoAlpha reports that the decoded image carries no alpha band.
+var ErrNoAlpha = errors.New("image has no alpha channel")
+
+// DecodeAlpha decodes only the alpha band of src into a w*h single-channel
+// buffer. Masks only ever consume alpha, so this avoids materializing the 4x
+// larger RGBA pixel plane for them.
+func DecodeAlpha(src []byte, maxPixels int64) (alpha []byte, w, h int, err error) {
+	if err := InitVips(); err != nil {
+		return nil, 0, 0, err
+	}
+	if len(src) == 0 {
+		return nil, 0, 0, fmt.Errorf("empty image buffer")
+	}
+	var outW, outH C.int
+	var outMem unsafe.Pointer
+	var outLen C.size_t
+	rc := C.img_vips_decode_alpha(
+		unsafe.Pointer(&src[0]),
+		C.size_t(len(src)),
+		C.int64_t(maxPixels),
+		&outW,
+		&outH,
+		&outMem,
+		&outLen,
+	)
+	if rc == -3 {
+		return nil, 0, 0, ErrNoAlpha
+	}
+	if rc != 0 {
+		msg := C.GoString(C.img_vips_last_error())
+		C.img_vips_clear_error()
+		return nil, 0, 0, fmt.Errorf("alpha decode failed (%d): %s", int(rc), msg)
+	}
+	defer C.img_g_free(outMem)
+	dst, gbErr := goBytes(outMem, outLen)
+	if gbErr != nil {
+		return nil, 0, 0, gbErr
+	}
+	return dst, int(outW), int(outH), nil
 }
 
 // HeaderInfo describes image metadata read from the container header, without decoding pixels.
@@ -898,5 +1056,9 @@ func ResizeRGBA(pixels []byte, srcW, srcH, dstW, dstH int) ([]byte, error) {
 		return nil, fmt.Errorf("resize failed (%d): %s", int(rc), msg)
 	}
 	defer C.img_g_free(outMem)
-	return C.GoBytes(outMem, C.int(outLen)), nil
+	dst, gbErr := goBytes(outMem, outLen)
+	if gbErr != nil {
+		return nil, gbErr
+	}
+	return dst, nil
 }

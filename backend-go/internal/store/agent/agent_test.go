@@ -70,7 +70,7 @@ func TestAgentStoreConversationTurnBranchEventsAndLeases(t *testing.T) {
 	if err != nil {
 		t.Fatalf("CreateGalleryCollection: %v", err)
 	}
-	if _, err := gal.AddGalleryCollectionItems(ctx, col.ID, []string{"img-a"}); err != nil {
+	if _, _, err := gal.AddGalleryCollectionItems(ctx, col.ID, []string{"img-a"}); err != nil {
 		t.Fatalf("AddGalleryCollectionItems: %v", err)
 	}
 

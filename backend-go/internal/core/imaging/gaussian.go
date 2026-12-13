@@ -89,9 +89,16 @@ func acquireGaussianHorizBuf(n int) ([]float32, bool) {
 
 func gaussianBlurGray(src []byte, w, h int, radius float64) []byte {
 	dst := make([]byte, len(src))
+	gaussianBlurGrayInto(src, dst, w, h, radius)
+	return dst
+}
+
+// gaussianBlurGrayInto blurs src into the caller-provided dst (len(dst) must
+// equal len(src)), letting hot callers pool the 4MB-per-2048^2 output buffer.
+func gaussianBlurGrayInto(src, dst []byte, w, h int, radius float64) {
 	if radius <= 0 || len(src) == 0 {
 		copy(dst, src)
-		return dst
+		return
 	}
 	kRadius := max(1, int(math.Ceil(radius*3)))
 	kernel := make([]float32, 2*kRadius+1)
@@ -125,5 +132,4 @@ func gaussianBlurGray(src []byte, w, h int, radius float64) []byte {
 		(*C.float)(unsafe.Pointer(&kernel[0])),
 		C.int(kRadius),
 	)
-	return dst
 }

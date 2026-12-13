@@ -1,19 +1,13 @@
 package agentclient
 
 import (
+	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/utils"
 	"net/url"
 	"strings"
 )
 
 func clipRunes(s string, maxRunes int) string {
-	if maxRunes <= 0 {
-		return ""
-	}
-	r := []rune(s)
-	if len(r) <= maxRunes {
-		return s
-	}
-	return string(r[:maxRunes])
+	return utils.ClipRunes(s, maxRunes)
 }
 
 // SafeSourceURL validates http/https source URLs without credentials or control characters.

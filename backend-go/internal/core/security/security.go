@@ -150,10 +150,39 @@ func ResolveClientIP(directIP, xForwardedFor, xRealIP string, trustProxyHeaders 
 	return directIP
 }
 
-// IsIPAllowed checks whether ipText is permitted by IP_ALLOWLIST.
-func IsIPAllowed(ipText, allowlist string) bool {
+// IPAllowlistRule is one parsed IP_ALLOWLIST entry: either a prefix or a
+// single (unmapped) address.
+type IPAllowlistRule struct {
+	Prefix netip.Prefix
+	Addr   netip.Addr
+}
+
+// ParseIPAllowlist parses IP_ALLOWLIST once so per-request checks do not
+// re-split and re-parse the raw string. A nil result means "no allowlist"
+// (everything allowed); a non-nil empty result means entries existed but none
+// parsed, which denies everything like the raw-string implementation.
+func ParseIPAllowlist(allowlist string) []IPAllowlistRule {
 	entries := validators.SplitAllowlist(allowlist, ",;")
 	if len(entries) == 0 {
+		return nil
+	}
+	rules := make([]IPAllowlistRule, 0, len(entries))
+	for _, entry := range entries {
+		if strings.Contains(entry, "/") {
+			if p, err := netip.ParsePrefix(entry); err == nil {
+				rules = append(rules, IPAllowlistRule{Prefix: p})
+			}
+		} else if addr, err := netip.ParseAddr(entry); err == nil {
+			rules = append(rules, IPAllowlistRule{Addr: addr.Unmap()})
+		}
+	}
+	return rules
+}
+
+// IPAllowedByRules checks whether ipText is permitted by parsed allowlist
+// rules; nil rules (no allowlist) allow every address.
+func IPAllowedByRules(ipText string, rules []IPAllowlistRule) bool {
+	if rules == nil {
 		return true
 	}
 	clientIP, err := netip.ParseAddr(strings.TrimSpace(ipText))
@@ -161,16 +190,21 @@ func IsIPAllowed(ipText, allowlist string) bool {
 		return false
 	}
 	clientIP = clientIP.Unmap()
-	for _, entry := range entries {
-		if strings.Contains(entry, "/") {
-			if p, err := netip.ParsePrefix(entry); err == nil && p.Contains(clientIP) {
+	for _, rule := range rules {
+		if rule.Prefix != (netip.Prefix{}) {
+			if rule.Prefix.Contains(clientIP) {
 				return true
 			}
-		} else if allowedIP, err := netip.ParseAddr(entry); err == nil && clientIP == allowedIP.Unmap() {
+		} else if rule.Addr != (netip.Addr{}) && clientIP == rule.Addr {
 			return true
 		}
 	}
 	return false
+}
+
+// IsIPAllowed checks whether ipText is permitted by IP_ALLOWLIST.
+func IsIPAllowed(ipText, allowlist string) bool {
+	return IPAllowedByRules(ipText, ParseIPAllowlist(allowlist))
 }
 
 // ExtractRemoteIP extracts the IP string from an http.Request.RemoteAddr.

@@ -57,11 +57,11 @@ func IsAnimatedPNG(data []byte) bool {
 	pos := 8
 	for pos+12 <= len(data) {
 		chunkLen := int(binary.BigEndian.Uint32(data[pos : pos+4]))
-		chunkType := string(data[pos+4 : pos+8])
-		if chunkType == "acTL" {
+		// Compare chunk types as bytes; no need to allocate a string per chunk.
+		if bytes.Equal(data[pos+4:pos+8], []byte("acTL")) {
 			return true
 		}
-		if chunkType == "IDAT" || chunkType == "IEND" {
+		if bytes.Equal(data[pos+4:pos+8], []byte("IDAT")) || bytes.Equal(data[pos+4:pos+8], []byte("IEND")) {
 			return false
 		}
 		if chunkLen < 0 || pos+12+chunkLen > len(data) {

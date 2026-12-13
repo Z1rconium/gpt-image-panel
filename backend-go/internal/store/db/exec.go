@@ -58,7 +58,13 @@ func IsSQLiteBusy(err error) bool {
 		}
 	}
 	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "locked") || strings.Contains(msg, "busy")
+	// Restrict the string fallback to the canonical SQLite lock/busy
+	// phrases: unrelated "resource busy" errors (network, fs layers) must
+	// not be classified as transient SQLite contention and retried.
+	return strings.Contains(msg, "sqlite_busy") ||
+		strings.Contains(msg, "sqlite_locked") ||
+		strings.Contains(msg, "database is locked") ||
+		strings.Contains(msg, "database table is locked")
 }
 
 func resolveBusyPolicy(cfg *config.Config, critical, noRetry bool) (int, int) {
@@ -218,11 +224,15 @@ func (d *DB) writeTxOnce(
 	}
 	defer func() { _ = conn.Close() }()
 
-	if d.lastWriteBusyMs != busyMs {
+	// busy_timeout is per physical connection. The connector's generation
+	// counter detects pool rebuilds (the old flag-less cache assumed the
+	// write connection was never recreated), so the PRAGMA only runs when
+	// the physical connection or the target value actually changed.
+	if gen := d.writeConnector.currentGeneration(); gen != d.lastWriteGen || busyMs != d.lastWriteBusyMs {
 		if _, err := conn.ExecContext(ctx, fmt.Sprintf("PRAGMA busy_timeout = %d", busyMs)); err != nil {
 			return err
 		}
-		d.lastWriteBusyMs = busyMs
+		d.lastWriteGen, d.lastWriteBusyMs = gen, busyMs
 	}
 
 	beginStarted := time.Now()
@@ -307,11 +317,14 @@ func (d *DB) BestEffortWriteTx(ctx context.Context, fn func(conn *sql.Conn) erro
 	}
 	defer func() { _ = conn.Close() }()
 
-	if d.lastWriteBusyMs != 0 {
+	// Same per-connection caveat as writeTxOnce: reset busy_timeout only
+	// when the cached (generation, value) pair does not already describe
+	// this connection.
+	if gen := d.writeConnector.currentGeneration(); gen != d.lastWriteGen || d.lastWriteBusyMs != 0 {
 		if _, err := conn.ExecContext(ctx, "PRAGMA busy_timeout = 0"); err != nil {
 			return nil
 		}
-		d.lastWriteBusyMs = 0
+		d.lastWriteGen, d.lastWriteBusyMs = gen, 0
 	}
 
 	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {

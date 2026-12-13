@@ -26,9 +26,12 @@ func NewStore(database *db.DB) *Store {
 	return &Store{db: database}
 }
 
+// likeEscaper escapes SQL LIKE wildcards; package-level so the (immutable)
+// Replacer is built once instead of per call.
+var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
+
 func likeContainsParam(value string) string {
-	r := strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
-	return "%" + r.Replace(value) + "%"
+	return "%" + likeEscaper.Replace(value) + "%"
 }
 
 func generateSnippetID() string {

@@ -34,7 +34,7 @@ func newTestService(t *testing.T, handler http.HandlerFunc) (*Service, *httptest
 	}
 	pool := httpx.NewClientPool(cfg, httpx.WithTestOrigins(srv.URL, srv.URL))
 	t.Cleanup(pool.Close)
-	return NewService(cfg, pool, nil), srv
+	return NewService(config.NewStore(cfg), pool, nil), srv
 }
 
 func TestOpenAIGenerationsResponsesEditsAndChatHTTP(t *testing.T) {

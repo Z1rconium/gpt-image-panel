@@ -550,6 +550,15 @@ func (te *ToolExecutor) awaitImageJob(
 	delay := ImagePollMinInterval
 	lastStage, _ := block["stage"].(string)
 
+	// Wait on job events instead of polling per image: batch generation used
+	// to run one polling goroutine per image (12 images x 4 turns could hold
+	// dozens of goroutines re-reading the same SQLite rows), while the keyed
+	// feed wakes every waiter with one in-process publish. The timed backoff
+	// below stays as the fallback for missed events (e.g. cross-instance
+	// transitions observed only through the feed poller).
+	wakeCh, unsubscribe := te.run.imageJobs.SubscribeJobEvents(ctx, jobID)
+	defer unsubscribe()
+
 	for {
 		if err := te.run.checkCancel(ctx); err != nil {
 			return nil, nil, nil, err
@@ -600,6 +609,17 @@ func (te *ToolExecutor) awaitImageJob(
 		case <-te.run.cancelCh:
 			timer.Stop()
 			return nil, nil, nil, &TurnCancelled{}
+		case <-wakeCh:
+			timer.Stop()
+			// Coalesce any queued burst into one confirmation read.
+			for {
+				select {
+				case <-wakeCh:
+					continue
+				default:
+				}
+				break
+			}
 		case <-timer.C:
 		}
 		delay = min(ImagePollMaxInterval, time.Duration(float64(delay)*1.5))

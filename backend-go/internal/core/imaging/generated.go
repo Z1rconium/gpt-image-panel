@@ -29,22 +29,33 @@ func ValidateGeneratedImageHeaderBytes(data []byte, filename, contentType string
 
 // ValidateGeneratedImageBytes performs complete raster or SVG validation matching backend/app/core/generated_media.py.
 func ValidateGeneratedImageBytes(data []byte, filename, contentType string, maxSVGFileBytes int, maxPixels int64) (string, int, int, error) {
-	detected, err := ValidateGeneratedImageHeaderBytes(data, filename, contentType, maxSVGFileBytes, maxPixels)
-	if err != nil {
-		return "", 0, 0, err
-	}
-	if detected == "svg" {
-		w, h, err := svgvalidation.ValidateSVGBytes(data, maxSVGFileBytes, maxPixels)
+	if DetectImageFormat(data) != "" {
+		detected, err := ValidateImageHeaderBytes(data, filename, contentType)
 		if err != nil {
 			return "", 0, 0, err
 		}
-		return "svg", w, h, nil
+		w, h, err := InspectRasterWithFallback(data, detected, maxPixels)
+		if err != nil {
+			return "", 0, 0, errors.New("Image data must be a fully decodable supported raster image")
+		}
+		return detected, w, h, nil
 	}
-	w, h, err := InspectRasterWithFallback(data, detected, maxPixels)
+	// SVG path: parse once and organize the extension/MIME checks around the
+	// result instead of validating the header (one parse) and re-parsing for
+	// dimensions (a second identical parse).
+	w, h, err := svgvalidation.ValidateSVGBytes(data, maxSVGFileBytes, maxPixels)
 	if err != nil {
-		return "", 0, 0, errors.New("Image data must be a fully decodable supported raster image")
+		return "", 0, 0, err
 	}
-	return detected, w, h, nil
+	if filename != "" && !strings.HasSuffix(strings.ToLower(filename), ".svg") {
+		return "", 0, 0, errors.New("Image extension mismatch")
+	}
+	ct, _, _ := strings.Cut(contentType, ";")
+	ct = strings.ToLower(strings.TrimSpace(ct))
+	if ct != "" && ct != "image/svg+xml" {
+		return "", 0, 0, errors.New("Image content type mismatch")
+	}
+	return "svg", w, h, nil
 }
 
 // ImageDimensionMetadata computes image_width, image_height, output_format from validated image bytes.

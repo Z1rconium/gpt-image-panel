@@ -38,6 +38,7 @@ type KeyedFeed struct {
 	logger         *slog.Logger
 	pollMetricName string
 	baseInterval   time.Duration
+	baseIntervalFn func() time.Duration
 	readEdges      func(ctx context.Context, keys []string) (map[string]string, error)
 	readEvent      func(ctx context.Context, key string) (Event, error)
 
@@ -47,6 +48,11 @@ type KeyedFeed struct {
 	pollerRunning bool
 	pollerWg      sync.WaitGroup
 	version       atomic.Uint64
+
+	// pollCtxFn supplies the context for the cross-worker edge poller.
+	// Wired to the app's background-worker context so pollers stop during
+	// container shutdown instead of outliving the DB they query.
+	pollCtxFn func() context.Context
 }
 
 // SetTopology attaches an InstanceTopology tracker to switch between in-process bus and SQLite polling.
@@ -81,8 +87,9 @@ func NewKeyedFeed(
 	baseInterval time.Duration,
 	readEdges func(ctx context.Context, keys []string) (map[string]string, error),
 	readEvent func(ctx context.Context, key string) (Event, error),
+	opts ...Option,
 ) *KeyedFeed {
-	return &KeyedFeed{
+	f := &KeyedFeed{
 		name:           name,
 		cfgStore:       cfgStore,
 		metrics:        metrics,
@@ -93,6 +100,43 @@ func NewKeyedFeed(
 		readEvent:      readEvent,
 		subscribers:    make(map[string]map[chan Event]struct{}),
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(f)
+		}
+	}
+	return f
+}
+
+// Option customizes a KeyedFeed.
+type Option func(*KeyedFeed)
+
+// WithBaseIntervalFn overrides the poller base interval dynamically (re-read
+// every poll round) so hot-reloaded interval settings apply without
+// recreating the feed.
+func WithBaseIntervalFn(fn func() time.Duration) Option {
+	return func(f *KeyedFeed) {
+		f.baseIntervalFn = fn
+	}
+}
+
+// WithPollContext provides the parent context for the edge poller, replacing
+// the default (the first subscriber's request context detached from
+// cancellation). The function is evaluated when a poller starts.
+func WithPollContext(fn func() context.Context) Option {
+	return func(f *KeyedFeed) {
+		f.pollCtxFn = fn
+	}
+}
+
+// currentBaseInterval returns the effective poller base interval.
+func (f *KeyedFeed) currentBaseInterval() time.Duration {
+	if f.baseIntervalFn != nil {
+		if d := f.baseIntervalFn(); d > 0 {
+			return max(50*time.Millisecond, d)
+		}
+	}
+	return f.baseInterval
 }
 
 func publishChan(ch chan Event, ev Event) {
@@ -130,7 +174,15 @@ func (f *KeyedFeed) Subscribe(ctx context.Context, key string) (ch chan Event, u
 
 	if needPoller {
 		// Poller self-terminates once subscribers empty or ctx cancels.
+		// Prefer the app-managed poll context (tied to shutdown) over the
+		// first subscriber's request context, which says nothing about the
+		// process lifetime.
 		pollCtx := context.WithoutCancel(ctx)
+		if f.pollCtxFn != nil {
+			if base := f.pollCtxFn(); base != nil {
+				pollCtx = base
+			}
+		}
 		go f.runPoller(pollCtx)
 	}
 
@@ -221,7 +273,7 @@ func (f *KeyedFeed) runPoller(ctx context.Context) {
 	}()
 
 	lastEdges := make(map[string]string)
-	delay := f.baseInterval.Seconds()
+	delay := f.currentBaseInterval().Seconds()
 
 	f.mu.Lock()
 	topo := f.topology
@@ -237,7 +289,7 @@ func (f *KeyedFeed) runPoller(ctx context.Context) {
 		defer unsubTopo()
 	}
 
-	timer := time.NewTimer(f.baseInterval)
+	timer := time.NewTimer(f.currentBaseInterval())
 	defer timer.Stop()
 	resetTimer := func(d time.Duration) {
 		timer.Stop()
@@ -289,7 +341,7 @@ func (f *KeyedFeed) runPoller(ctx context.Context) {
 			if cfg := f.cfgStore.Load(); cfg != nil && cfg.SSEIdleBackoffMaxSeconds > 0 {
 				maxBackoff = cfg.SSEIdleBackoffMaxSeconds
 			}
-			delay = NextPollDelay(f.baseInterval.Seconds(), delay, false, maxBackoff)
+			delay = NextPollDelay(f.currentBaseInterval().Seconds(), delay, false, maxBackoff)
 			resetTimer(time.Duration(delay * float64(time.Second)))
 			select {
 			case <-ctx.Done():
@@ -335,7 +387,7 @@ func (f *KeyedFeed) runPoller(ctx context.Context) {
 		if cfg := f.cfgStore.Load(); cfg != nil && cfg.SSEIdleBackoffMaxSeconds > 0 {
 			maxBackoff = cfg.SSEIdleBackoffMaxSeconds
 		}
-		baseSec := f.baseInterval.Seconds()
+		baseSec := f.currentBaseInterval().Seconds()
 		delay = NextPollDelay(baseSec, delay, changed, maxBackoff)
 		if delay > baseSec && f.metrics != nil {
 			f.metrics.Increment("sse.poll_idle_backoff", 1)

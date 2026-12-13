@@ -164,6 +164,29 @@ func New(container *app.Container, opts ...GatewayOption) *Gateway {
 		mux.HandleFunc("PUT /api/gallery/collections/order", collectionsHandler.ReorderCollections)
 		// 4-segment /api/gallery/{seg1}/{seg2} routes avoid Go 1.22 ServeMux specificity collisions
 		// between /collections/{collection_id} and /{image_id}/(collections|favorite|nodeimage-upload).
+		// The method dispatch is table-driven so every segment pair's allowed
+		// methods (and its Allow header) stay visible in one place.
+		type segMethodHandler struct {
+			method  string
+			handler http.HandlerFunc
+		}
+		type segRoute struct {
+			seg2     string
+			allow    string
+			handlers []segMethodHandler
+		}
+		galleryImageSegRoutes := []segRoute{
+			{seg2: "collections", allow: "GET, HEAD", handlers: []segMethodHandler{
+				{http.MethodGet, galleryHandler.ImageCollections},
+				{http.MethodHead, galleryHandler.ImageCollections},
+			}},
+			{seg2: "favorite", allow: http.MethodPatch, handlers: []segMethodHandler{
+				{http.MethodPatch, galleryHandler.UpdateFavorite},
+			}},
+			{seg2: "nodeimage-upload", allow: http.MethodPost, handlers: []segMethodHandler{
+				{http.MethodPost, galleryHandler.UploadNodeImage},
+			}},
+		}
 		mux.HandleFunc("/api/gallery/{seg1}/{seg2}", func(w http.ResponseWriter, r *http.Request) {
 			seg1 := r.PathValue("seg1")
 			seg2 := r.PathValue("seg2")
@@ -175,27 +198,23 @@ func New(container *app.Container, opts ...GatewayOption) *Gateway {
 				case http.MethodDelete:
 					collectionsHandler.DeleteCollection(w, r)
 				default:
-					notFound(w, r)
+					methodNotAllowed(w, r, "PATCH, DELETE")
 				}
 				return
 			}
 			r.SetPathValue("image_id", seg1)
-			switch seg2 {
-			case "collections":
-				if r.Method == http.MethodGet || r.Method == http.MethodHead {
-					galleryHandler.ImageCollections(w, r)
-					return
+			for _, route := range galleryImageSegRoutes {
+				if route.seg2 != seg2 {
+					continue
 				}
-			case "favorite":
-				if r.Method == http.MethodPatch {
-					galleryHandler.UpdateFavorite(w, r)
-					return
+				for _, mh := range route.handlers {
+					if r.Method == mh.method {
+						mh.handler(w, r)
+						return
+					}
 				}
-			case "nodeimage-upload":
-				if r.Method == http.MethodPost {
-					galleryHandler.UploadNodeImage(w, r)
-					return
-				}
+				methodNotAllowed(w, r, route.allow)
+				return
 			}
 			notFound(w, r)
 		})

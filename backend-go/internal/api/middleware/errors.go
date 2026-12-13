@@ -18,13 +18,16 @@ const (
 type requestMeta struct {
 	correlationID string
 	clientIP      string
+	access        *requestAccessState
 }
 
-// WithRequestMeta stores correlationID and clientIP in a single context value.
-func WithRequestMeta(ctx context.Context, corrID, clientIP string) context.Context {
+// WithRequestMeta stores correlationID, clientIP, and the one-pass access
+// resolution (host/origin/HTTPS) in a single context value.
+func WithRequestMeta(ctx context.Context, corrID, clientIP string, access *requestAccessState) context.Context {
 	return context.WithValue(ctx, ctxKeyRequestMeta, requestMeta{
 		correlationID: corrID,
 		clientIP:      clientIP,
+		access:        access,
 	})
 }
 
@@ -42,6 +45,15 @@ func ClientIPFromContext(ctx context.Context) string {
 		return meta.clientIP
 	}
 	return ""
+}
+
+// AccessStateFromContext returns the per-request host/origin resolution cached
+// by the AccessControl middleware, or nil when the request bypassed it.
+func AccessStateFromContext(ctx context.Context) *requestAccessState {
+	if meta, ok := ctx.Value(ctxKeyRequestMeta).(requestMeta); ok {
+		return meta.access
+	}
+	return nil
 }
 
 // ErrorEnvelope matches backend/app/api/errors.py error_response JSON shape.

@@ -142,15 +142,6 @@ func (h *CollectionsHandler) ReorderCollectionItems(w http.ResponseWriter, r *ht
 
 func (h *CollectionsHandler) changeCollectionItems(w http.ResponseWriter, r *http.Request, add bool) {
 	collectionID := r.PathValue("collection_id")
-	existing, err := h.gallery.GetGalleryCollection(r.Context(), collectionID)
-	if err != nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusInternalServerError, "internal_error", "Internal Server Error", nil)
-		return
-	}
-	if existing == nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusNotFound, "", "Collection not found", nil)
-		return
-	}
 	raw, ok := readJSONBody(w, r, h.cfgStore)
 	if !ok {
 		return
@@ -161,35 +152,32 @@ func (h *CollectionsHandler) changeCollectionItems(w http.ResponseWriter, r *htt
 		return
 	}
 
-	var changed int
+	// The store returns the post-change collection from the same transaction,
+	// saving the extra GetGalleryCollection round-trips this handler used to
+	// make before and after the mutation.
+	var (
+		changed int
+		updated *galleryschema.GalleryCollection
+		err     error
+	)
 	if req.SelectionToken != nil && *req.SelectionToken != "" {
-		filters, _, err := h.jobs.ResolveSelectionToken(r.Context(), *req.SelectionToken)
-		if err != nil {
-			writeServiceError(w, r, h.cfgStore, err)
+		filters, _, terr := h.jobs.ResolveSelectionToken(r.Context(), *req.SelectionToken)
+		if terr != nil {
+			writeServiceError(w, r, h.cfgStore, terr)
 			return
 		}
 		if add {
-			changed, err = h.gallery.AddGalleryCollectionItemsByFilters(r.Context(), collectionID, filters)
+			changed, updated, err = h.gallery.AddGalleryCollectionItemsByFilters(r.Context(), collectionID, filters)
 		} else {
-			changed, err = h.gallery.RemoveGalleryCollectionItemsByFilters(r.Context(), collectionID, filters)
-		}
-		if err != nil {
-			writeRouteError(w, r, h.cfgStore, http.StatusInternalServerError, "internal_error", "Internal Server Error", nil)
-			return
+			changed, updated, err = h.gallery.RemoveGalleryCollectionItemsByFilters(r.Context(), collectionID, filters)
 		}
 	} else {
 		if add {
-			changed, err = h.gallery.AddGalleryCollectionItems(r.Context(), collectionID, req.IDs)
+			changed, updated, err = h.gallery.AddGalleryCollectionItems(r.Context(), collectionID, req.IDs)
 		} else {
-			changed, err = h.gallery.RemoveGalleryCollectionItems(r.Context(), collectionID, req.IDs)
-		}
-		if err != nil {
-			writeRouteError(w, r, h.cfgStore, http.StatusInternalServerError, "internal_error", "Internal Server Error", nil)
-			return
+			changed, updated, err = h.gallery.RemoveGalleryCollectionItems(r.Context(), collectionID, req.IDs)
 		}
 	}
-
-	updated, err := h.gallery.GetGalleryCollection(r.Context(), collectionID)
 	if err != nil {
 		writeRouteError(w, r, h.cfgStore, http.StatusInternalServerError, "internal_error", "Internal Server Error", nil)
 		return

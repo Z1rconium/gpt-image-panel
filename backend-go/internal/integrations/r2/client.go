@@ -254,18 +254,28 @@ func s3StatusError(action string, resp *http.Response) error {
 	return fmt.Errorf("%s failed: HTTP %d %s", action, resp.StatusCode, strings.TrimSpace(string(body)))
 }
 
+// drainAndClose drains the remaining response body (bounded, so an oversized
+// error stream cannot stall the caller) and closes it, keeping the pooled
+// connection reusable. Callers must read any error body BEFORE draining:
+// once drained, s3StatusError would only see an empty body.
+func drainAndClose(body io.ReadCloser) {
+	_, _ = io.Copy(io.Discard, io.LimitReader(body, 1<<20))
+	_ = body.Close()
+}
+
 // HeadBucket implements S3Client.HeadBucket.
 func (c *HTTPS3Client) HeadBucket(ctx context.Context, bucket string) error {
 	resp, err := c.signAndDo(ctx, http.MethodHead, bucket, "", nil, nil, nil)
 	if err != nil {
 		return err
 	}
-	defer func() { _ = resp.Body.Close() }()
-	_, _ = io.Copy(io.Discard, resp.Body)
 	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		drainAndClose(resp.Body)
 		return nil
 	}
-	return s3StatusError("HeadBucket", resp)
+	statusErr := s3StatusError("HeadBucket", resp)
+	drainAndClose(resp.Body)
+	return statusErr
 }
 
 type listBucketResultXML struct {
@@ -327,15 +337,18 @@ func (c *HTTPS3Client) HeadObject(ctx context.Context, bucket, key string) (stri
 	if err != nil {
 		return "", err
 	}
-	defer func() { _ = resp.Body.Close() }()
-	_, _ = io.Copy(io.Discard, resp.Body)
 	if resp.StatusCode == http.StatusNotFound {
+		drainAndClose(resp.Body)
 		return "", ErrObjectNotFound
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", s3StatusError("HeadObject", resp)
+		err := s3StatusError("HeadObject", resp)
+		drainAndClose(resp.Body)
+		return "", err
 	}
-	return strings.Trim(strings.TrimSpace(resp.Header.Get("ETag")), `"`), nil
+	etag := strings.Trim(strings.TrimSpace(resp.Header.Get("ETag")), `"`)
+	drainAndClose(resp.Body)
+	return etag, nil
 }
 
 // PutObjectFile uploads filePath streaming from disk using AWS SigV4 UNSIGNED-PAYLOAD.
@@ -363,11 +376,12 @@ func (c *HTTPS3Client) PutObjectFile(ctx context.Context, bucket, key, filePath,
 	if err != nil {
 		return err
 	}
-	defer func() { _ = resp.Body.Close() }()
-	_, _ = io.Copy(io.Discard, resp.Body)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return s3StatusError("PutObject", resp)
+		err := s3StatusError("PutObject", resp)
+		drainAndClose(resp.Body)
+		return err
 	}
+	drainAndClose(resp.Body)
 	return nil
 }
 
@@ -388,11 +402,12 @@ func (c *HTTPS3Client) PutObjectBytes(ctx context.Context, bucket, key string, b
 	if err != nil {
 		return err
 	}
-	defer func() { _ = resp.Body.Close() }()
-	_, _ = io.Copy(io.Discard, resp.Body)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return s3StatusError("PutObject", resp)
+		err := s3StatusError("PutObject", resp)
+		drainAndClose(resp.Body)
+		return err
 	}
+	drainAndClose(resp.Body)
 	return nil
 }
 
@@ -402,10 +417,11 @@ func (c *HTTPS3Client) DeleteObject(ctx context.Context, bucket, key string) err
 	if err != nil {
 		return err
 	}
-	defer func() { _ = resp.Body.Close() }()
-	_, _ = io.Copy(io.Discard, resp.Body)
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return s3StatusError("DeleteObject", resp)
+		err := s3StatusError("DeleteObject", resp)
+		drainAndClose(resp.Body)
+		return err
 	}
+	drainAndClose(resp.Body)
 	return nil
 }

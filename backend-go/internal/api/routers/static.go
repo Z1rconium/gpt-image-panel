@@ -64,15 +64,35 @@ type StaticHandler struct {
 	cacheMu      sync.Mutex
 	latestCache  map[string]versionCacheEntry
 	latestFlight singleflight.Group
+	// versionClientMu guards versionClients: one http.Client per
+	// (repo, proxy) so version-check misses stop rebuilding a Transport
+	// (fresh TLS state) on every request.
+	versionClientMu sync.Mutex
+	versionClients  map[string]*http.Client
 
 	indexMu      sync.Mutex
 	indexCache   map[string]indexCacheEntry
 	buildDirMu   sync.Mutex
 	buildDirMap  map[string]string
+	assetMu      sync.Mutex
+	assetCache   map[string]assetCacheEntry
+	assetKeys    []string
 	embedIdxOnce sync.Once
 	embedIdx     []byte
 	embedIdxErr  error
 }
+
+// assetCacheEntry caches the symlink-resolved disk path of a static asset so
+// per-request EvalSymlinks walks (several syscalls on deep paths) are paid
+// once per unique path instead of once per hit.
+type assetCacheEntry struct {
+	resolved  string
+	immutable bool
+}
+
+// maxResolvedAssetCache bounds the resolved-path cache; on overflow the oldest
+// half is evicted so probing bursts cannot pin memory.
+const maxResolvedAssetCache = 1024
 
 // indexCacheEntry keeps a parsed frontend index.html alongside the file
 // identity it was read from.
@@ -114,19 +134,42 @@ func WithVersionFetchURLs(releaseFmt, rawFmt string) StaticOption {
 // NewStaticHandler constructs a StaticHandler.
 func NewStaticHandler(cfgStore *config.Store, opts ...StaticOption) *StaticHandler {
 	s := &StaticHandler{
-		cfgStore:      cfgStore,
-		getenv:        os.Getenv,
-		nowFn:         time.Now,
-		releaseURLFmt: "https://api.github.com/repos/%s/releases/latest",
-		rawVersionFmt: "https://raw.githubusercontent.com/%s/%s/VERSION",
-		latestCache:   make(map[string]versionCacheEntry),
-		indexCache:    make(map[string]indexCacheEntry),
-		buildDirMap:   make(map[string]string),
+		cfgStore:       cfgStore,
+		getenv:         os.Getenv,
+		nowFn:          time.Now,
+		releaseURLFmt:  "https://api.github.com/repos/%s/releases/latest",
+		rawVersionFmt:  "https://raw.githubusercontent.com/%s/%s/VERSION",
+		latestCache:    make(map[string]versionCacheEntry),
+		versionClients: make(map[string]*http.Client),
+		indexCache:     make(map[string]indexCacheEntry),
+		buildDirMap:    make(map[string]string),
+		assetCache:     make(map[string]assetCacheEntry),
 	}
 	for _, opt := range opts {
 		opt(s)
 	}
 	return s
+}
+
+// versionHTTPClient returns the per-(repo, proxy) version-check client,
+// building it once instead of per request.
+func (s *StaticHandler) versionHTTPClient(cfg *config.Config, repo string) *http.Client {
+	proxyURL := strings.TrimSpace(cfg.DefaultUpstreamSocks5Proxy)
+	key := repo + "\x00" + proxyURL
+	s.versionClientMu.Lock()
+	if c, ok := s.versionClients[key]; ok {
+		s.versionClientMu.Unlock()
+		return c
+	}
+	s.versionClientMu.Unlock()
+	c := s.defaultHTTPClient(cfg)
+	s.versionClientMu.Lock()
+	if s.versionClients == nil {
+		s.versionClients = make(map[string]*http.Client)
+	}
+	s.versionClients[key] = c
+	s.versionClientMu.Unlock()
+	return c
 }
 
 func (s *StaticHandler) defaultHTTPClient(cfg *config.Config) *http.Client {
@@ -305,7 +348,7 @@ func (s *StaticHandler) LatestVersion(w http.ResponseWriter, r *http.Request) {
 		if entry, ok := s.cachedLatest(repo, cacheTTL); ok {
 			return entry, nil
 		}
-		client := s.defaultHTTPClient(cfg)
+		client := s.versionHTTPClient(cfg, repo)
 		latest := s.fetchLatestReleaseVersion(fetchCtx, cfg, client, repo)
 		if latest == "" {
 			latest = s.fetchBranchVersionText(fetchCtx, cfg, client, repo)
@@ -575,43 +618,69 @@ func (s *StaticHandler) resolvedBuildDir(rawDir string) (string, bool) {
 	return abs, true
 }
 
+// precompressedVariants are the br/gz negotiation candidates, kept as a
+// package-level stack array instead of a per-request slice.
+var precompressedVariants = [...]struct {
+	suffix string
+	enc    string
+}{
+	{suffix: ".br", enc: "br"},
+	{suffix: ".gz", enc: "gzip"},
+}
+
+// tryServePrecompressed is the shared br/gz negotiation for disk and embedded
+// assets. opener probes one candidate suffix and returns its seekable body,
+// closer, and mod time; the closer is released after the response is served.
+func tryServePrecompressed(
+	w http.ResponseWriter,
+	r *http.Request,
+	acceptEncoding string,
+	origName, contentType string,
+	opener func(suffix string) (rs io.ReadSeeker, closer io.Closer, modTime time.Time, ok bool),
+) bool {
+	br, gz := parseAcceptedEncodings(acceptEncoding)
+	if !br && !gz {
+		return false
+	}
+	for _, v := range precompressedVariants {
+		if !br && v.enc == "br" {
+			continue
+		}
+		if !gz && v.enc == "gzip" {
+			continue
+		}
+		rs, closer, modTime, ok := opener(v.suffix)
+		if !ok {
+			continue
+		}
+		h := w.Header()
+		h.Set("Content-Type", contentType)
+		h.Set("Content-Encoding", v.enc)
+		appendVaryHeader(h, "Accept-Encoding")
+		http.ServeContent(w, r, origName, modTime, rs)
+		_ = closer.Close()
+		return true
+	}
+	return false
+}
+
 func serveDiskFile(w http.ResponseWriter, r *http.Request, cfg *config.Config, filePath string) {
 	origName := filepath.Base(filePath)
 	if cfg != nil && cfg.GoStaticPrecompressed && r.Header.Get("Range") == "" && !strings.EqualFold(origName, "index.html") {
 		if ct := assetContentType(origName); ct != "" {
-			br, gz := parseAcceptedEncodings(r.Header.Get("Accept-Encoding"))
-			candidates := make([]struct {
-				path string
-				enc  string
-			}, 0, 2)
-			if br {
-				candidates = append(candidates, struct {
-					path string
-					enc  string
-				}{filePath + ".br", "br"})
-			}
-			if gz {
-				candidates = append(candidates, struct {
-					path string
-					enc  string
-				}{filePath + ".gz", "gzip"})
-			}
-			for _, cand := range candidates {
-				f, err := os.Open(cand.path)
+			if tryServePrecompressed(w, r, r.Header.Get("Accept-Encoding"), origName, ct, func(suffix string) (io.ReadSeeker, io.Closer, time.Time, bool) {
+				f, err := os.Open(filePath + suffix)
 				if err != nil {
-					continue
+					return nil, nil, time.Time{}, false
 				}
 				info, serr := f.Stat()
-				if serr == nil && !info.IsDir() {
-					h := w.Header()
-					h.Set("Content-Type", ct)
-					h.Set("Content-Encoding", cand.enc)
-					appendVaryHeader(h, "Accept-Encoding")
-					http.ServeContent(w, r, origName, info.ModTime(), f)
+				if serr != nil || info.IsDir() {
 					_ = f.Close()
-					return
+					return nil, nil, time.Time{}, false
 				}
-				_ = f.Close()
+				return f, f, info.ModTime(), true
+			}) {
+				return
 			}
 		}
 	}
@@ -634,41 +703,24 @@ func serveEmbeddedFile(w http.ResponseWriter, r *http.Request, cfg *config.Confi
 	origName := path.Base(relPath)
 	if cfg != nil && cfg.GoStaticPrecompressed && r.Header.Get("Range") == "" && !strings.EqualFold(origName, "index.html") {
 		if ct := assetContentType(origName); ct != "" {
-			br, gz := parseAcceptedEncodings(r.Header.Get("Accept-Encoding"))
-			candidates := make([]struct {
-				path string
-				enc  string
-			}, 0, 2)
-			if br {
-				candidates = append(candidates, struct {
-					path string
-					enc  string
-				}{relPath + ".br", "br"})
-			}
-			if gz {
-				candidates = append(candidates, struct {
-					path string
-					enc  string
-				}{relPath + ".gz", "gzip"})
-			}
-			for _, cand := range candidates {
-				f, err := fsys.Open(cand.path)
+			if tryServePrecompressed(w, r, r.Header.Get("Accept-Encoding"), origName, ct, func(suffix string) (io.ReadSeeker, io.Closer, time.Time, bool) {
+				f, err := fsys.Open(relPath + suffix)
 				if err != nil {
-					continue
+					return nil, nil, time.Time{}, false
 				}
 				info, serr := f.Stat()
-				if serr == nil && !info.IsDir() {
-					if rs, ok := f.(io.ReadSeeker); ok {
-						h := w.Header()
-						h.Set("Content-Type", ct)
-						h.Set("Content-Encoding", cand.enc)
-						appendVaryHeader(h, "Accept-Encoding")
-						http.ServeContent(w, r, origName, info.ModTime(), rs)
-						_ = f.Close()
-						return true
-					}
+				if serr != nil || info.IsDir() {
+					_ = f.Close()
+					return nil, nil, time.Time{}, false
 				}
-				_ = f.Close()
+				rs, ok := f.(io.ReadSeeker)
+				if !ok {
+					_ = f.Close()
+					return nil, nil, time.Time{}, false
+				}
+				return rs, f, info.ModTime(), true
+			}) {
+				return true
 			}
 		}
 	}
@@ -758,11 +810,9 @@ func (s *StaticHandler) ServePath(w http.ResponseWriter, r *http.Request, fullPa
 		writeNotFound(w, r, "Not found")
 		return
 	}
-	for _, seg := range strings.Split(fullPath, "/") {
-		if seg == ".." {
-			writeNotFound(w, r, "Not found")
-			return
-		}
+	if hasDotDotSegment(fullPath) {
+		writeNotFound(w, r, "Not found")
+		return
 	}
 
 	cfg := s.cfgStore.Load()
@@ -786,29 +836,16 @@ func (s *StaticHandler) ServePath(w http.ResponseWriter, r *http.Request, fullPa
 	}
 
 	if buildDir, ok := s.resolvedBuildDir(cfg.FrontendBuildDir); ok {
-		candidate := filepath.Join(buildDir, filepath.FromSlash(fullPath))
-		resolved, rerr := filepath.EvalSymlinks(candidate)
-		if rerr == nil {
-			rel, relErr := filepath.Rel(buildDir, resolved)
-			if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-				writeNotFound(w, r, "Not found")
-				return
+		switch ent, status := s.resolveDiskAsset(buildDir, fullPath); status {
+		case diskAssetEscaped:
+			writeNotFound(w, r, "Not found")
+			return
+		case diskAssetFile:
+			if ent.immutable {
+				w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
 			}
-			if finfo, ferr := os.Stat(resolved); ferr == nil && !finfo.IsDir() {
-				if strings.HasPrefix(filepath.ToSlash(rel), "_app/immutable/") {
-					w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
-				}
-				serveDiskFile(w, r, cfg, resolved)
-				return
-			}
-		} else {
-			// Reject explicit path traversal even if target doesn't exist
-			cleaned := filepath.Clean(candidate)
-			rel, relErr := filepath.Rel(buildDir, cleaned)
-			if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-				writeNotFound(w, r, "Not found")
-				return
-			}
+			serveDiskFile(w, r, cfg, ent.resolved)
+			return
 		}
 
 		indexPath := filepath.Join(buildDir, "index.html")
@@ -818,4 +855,97 @@ func (s *StaticHandler) ServePath(w http.ResponseWriter, r *http.Request, fullPa
 	}
 
 	writeNotFound(w, r, "Not found")
+}
+
+// hasDotDotSegment reports whether p contains ".." as a complete path segment,
+// scanning in place instead of allocating a Split slice per request.
+func hasDotDotSegment(p string) bool {
+	start := 0
+	for start <= len(p) {
+		var end int
+		if i := strings.IndexByte(p[start:], '/'); i >= 0 {
+			end = start + i
+		} else {
+			end = len(p)
+		}
+		if p[start:end] == ".." {
+			return true
+		}
+		if end == len(p) {
+			return false
+		}
+		start = end + 1
+	}
+	return false
+}
+
+type diskAssetStatus int
+
+const (
+	diskAssetMissing diskAssetStatus = iota
+	diskAssetEscaped
+	diskAssetFile
+)
+
+// resolveDiskAsset resolves one static asset below buildDir, caching the
+// symlink resolution per unique path. Successful hits revalidate existence
+// with a single Stat so files deleted after caching still fall back to the
+// SPA index, while escaped symlink targets and missing paths are never cached.
+func (s *StaticHandler) resolveDiskAsset(buildDir, fullPath string) (assetCacheEntry, diskAssetStatus) {
+	key := buildDir + "\x00" + fullPath
+	s.assetMu.Lock()
+	ent, cached := s.assetCache[key]
+	s.assetMu.Unlock()
+	if !cached {
+		candidate := filepath.Join(buildDir, filepath.FromSlash(fullPath))
+		resolved, rerr := filepath.EvalSymlinks(candidate)
+		if rerr != nil {
+			// Reject explicit path traversal even if target doesn't exist
+			cleaned := filepath.Clean(candidate)
+			rel, relErr := filepath.Rel(buildDir, cleaned)
+			if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				return assetCacheEntry{}, diskAssetEscaped
+			}
+			return assetCacheEntry{}, diskAssetMissing
+		}
+		rel, relErr := filepath.Rel(buildDir, resolved)
+		if relErr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return assetCacheEntry{}, diskAssetEscaped
+		}
+		finfo, ferr := os.Stat(resolved)
+		if ferr != nil || finfo.IsDir() {
+			return assetCacheEntry{}, diskAssetMissing
+		}
+		ent = assetCacheEntry{
+			resolved:  resolved,
+			immutable: strings.HasPrefix(filepath.ToSlash(rel), "_app/immutable/"),
+		}
+		s.cacheResolvedAsset(key, ent)
+	}
+	// Cheap revalidation: deleted or swapped-to-directory assets fall back to
+	// the SPA index exactly like the uncached path.
+	if finfo, ferr := os.Stat(ent.resolved); ferr != nil || finfo.IsDir() {
+		return assetCacheEntry{}, diskAssetMissing
+	}
+	return ent, diskAssetFile
+}
+
+func (s *StaticHandler) cacheResolvedAsset(key string, ent assetCacheEntry) {
+	s.assetMu.Lock()
+	if s.assetCache == nil {
+		s.assetCache = make(map[string]assetCacheEntry)
+		s.assetKeys = nil
+	}
+	if _, exists := s.assetCache[key]; !exists {
+		s.assetKeys = append(s.assetKeys, key)
+	}
+	s.assetCache[key] = ent
+	if len(s.assetCache) > maxResolvedAssetCache {
+		drop := len(s.assetKeys) / 2
+		for _, k := range s.assetKeys[:drop] {
+			delete(s.assetCache, k)
+		}
+		s.assetKeys = append(s.assetKeys[:0], s.assetKeys[drop:]...)
+	}
+	s.assetMu.Unlock()
 }

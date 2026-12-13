@@ -3,16 +3,10 @@ package middleware
 import (
 	"crypto/rand"
 	"encoding/base64"
-	"regexp"
 	"strings"
 )
 
 const turnstileOrigin = "https://challenges.cloudflare.com"
-
-var (
-	scriptTagRe = regexp.MustCompile(`(?i)<script(?P<attrs>[^>]*)>`)
-	nonceAttrRe = regexp.MustCompile(`(?i)\snonce\s*=`)
-)
 
 // ContentSecurityPolicy is the default CSP without a script nonce.
 var ContentSecurityPolicy = BuildContentSecurityPolicy("")
@@ -57,38 +51,92 @@ func NewScriptNonce() (string, error) {
 	return base64.RawURLEncoding.EncodeToString(b[:]), nil
 }
 
-// AddScriptNonceBytes is AddScriptNonce over bytes: it avoids copying the whole
-// page into a string and back on every SPA navigation.
+// AddScriptNonceBytes injects nonce="<nonce>" into <script> tags lacking a
+// nonce attribute, in one byte scan (the old implementation ran two regex
+// passes per tag on every SPA navigation) and without copying the whole page
+// into a string and back.
 func AddScriptNonceBytes(html []byte, nonce string) []byte {
 	nonceAttr := []byte(` nonce="` + nonce + `"`)
-	return scriptTagRe.ReplaceAllFunc(html, func(full []byte) []byte {
-		sub := scriptTagRe.FindSubmatch(full)
-		if len(sub) < 2 {
-			return full
+	last := 0
+	var out []byte
+	for i := 0; i+7 < len(html); i++ {
+		if html[i] != '<' || !asciiEqualFold(html[i+1:i+7], "script") {
+			continue
 		}
-		attrs := sub[1]
-		if nonceAttrRe.Match(attrs) {
-			return full
+		j := i + 7
+		for j < len(html) && html[j] != '>' {
+			j++
 		}
-		out := make([]byte, 0, len(full)+len(nonceAttr))
-		out = append(out, `<script`...)
+		if j >= len(html) {
+			continue
+		}
+		attrs := html[i+7 : j]
+		if hasNonceAttrFold(attrs) {
+			i = j
+			continue
+		}
+		if out == nil {
+			out = make([]byte, 0, len(html)+4*len(nonceAttr))
+		}
+		out = append(out, html[last:i+7]...)
 		out = append(out, nonceAttr...)
 		out = append(out, attrs...)
-		return append(out, '>')
-	})
+		out = append(out, '>')
+		last = j + 1
+		i = j
+	}
+	if out == nil {
+		return html
+	}
+	return append(out, html[last:]...)
 }
 
 // AddScriptNonce injects nonce="<nonce>" into <script> tags lacking a nonce attribute.
 func AddScriptNonce(html, nonce string) string {
-	return scriptTagRe.ReplaceAllStringFunc(html, func(full string) string {
-		sub := scriptTagRe.FindStringSubmatch(full)
-		if len(sub) < 2 {
-			return full
+	return string(AddScriptNonceBytes([]byte(html), nonce))
+}
+
+func asciiEqualFold(b []byte, lower string) bool {
+	if len(b) != len(lower) {
+		return false
+	}
+	for i := 0; i < len(lower); i++ {
+		c := b[i]
+		if c >= 'A' && c <= 'Z' {
+			c += 'a' - 'A'
 		}
-		attrs := sub[1]
-		if nonceAttrRe.MatchString(attrs) {
-			return full
+		if c != lower[i] {
+			return false
 		}
-		return `<script nonce="` + nonce + `"` + attrs + `>`
-	})
+	}
+	return true
+}
+
+func isRegexSpaceByte(c byte) bool {
+	switch c {
+	case ' ', '\t', '\n', '\f', '\r':
+		return true
+	}
+	return false
+}
+
+// hasNonceAttrFold reports whether attrs contains a nonce attribute
+// (case-insensitive "\snonce\s*=" like the historical regex).
+func hasNonceAttrFold(attrs []byte) bool {
+	for i := 0; i+6 <= len(attrs); i++ {
+		if !isRegexSpaceByte(attrs[i]) {
+			continue
+		}
+		if !asciiEqualFold(attrs[i+1:i+6], "nonce") {
+			continue
+		}
+		k := i + 6
+		for k < len(attrs) && isRegexSpaceByte(attrs[k]) {
+			k++
+		}
+		if k < len(attrs) && attrs[k] == '=' {
+			return true
+		}
+	}
+	return false
 }
