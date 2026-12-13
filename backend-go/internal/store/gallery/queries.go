@@ -31,10 +31,17 @@ const (
 		background, response_format, n, api_path, api_preset_name, duration, favorite,
 		bytes, sha256, sort_seq, mask_coverage, paste_back, paste_back_scale, safety_identifier`
 
-	galleryCountCacheSeconds          = 2 * time.Second
-	galleryCountCacheMaxSize          = 512
-	galleryTotalBytesCacheSeconds     = 2 * time.Second
-	galleryTotalBytesCacheMaxSize     = 512
+	galleryCountCacheSeconds      = 2 * time.Second
+	galleryCountCacheMaxSize      = 512
+	galleryTotalBytesCacheSeconds = 2 * time.Second
+	galleryTotalBytesCacheMaxSize = 512
+	galleryBothStatsCacheSeconds  = 2 * time.Second
+	galleryBothStatsCacheMaxSize  = 512
+	galleryNoMatchCacheSeconds    = 2 * time.Second
+	galleryNoMatchCacheMaxSize    = 512
+	// galleryStatsLoadTimeout bounds one merged stats load independently of any
+	// single waiter: waiters may cancel while the load finishes for the others.
+	galleryStatsLoadTimeout           = 5 * time.Second
 	galleryPageAnchorIntervalPages    = 100
 	galleryPageAnchorSmallOffsetLimit = 10000
 	galleryPageAnchorMaxPerQuery      = 256
@@ -51,6 +58,50 @@ var (
 	ErrInvalidCursor = errors.New("Invalid gallery cursor")
 )
 
+// errGalleryStatsMiss is an internal sentinel: the page read bails with it so
+// a stats miss can be loaded merged across concurrent misses without holding
+// the read connection.
+var errGalleryStatsMiss = errors.New("gallery stats cache miss")
+
+// galleryStatsKindFor maps the requested response fields onto a stats kind;
+// both requested together use the single grouped pass.
+func galleryStatsKindFor(includeCounts, includeTotalBytes bool) galleryStatsKind {
+	switch {
+	case includeCounts && includeTotalBytes:
+		return statsKindBoth
+	case includeTotalBytes:
+		return statsKindTotalBytes
+	default:
+		return statsKindCount
+	}
+}
+
+// cachedGalleryStats returns fresh cached stats for the versioned key.
+func (s *Store) cachedGalleryStats(dbFile string, galleryVersion int64, kind galleryStatsKind, queryKey string) (galleryStatsValues, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.cachedGalleryStatsLocked(dbFile, galleryVersion, kind, queryKey)
+}
+
+// cachedGalleryNoMatch reports whether a definitive no-match result is cached
+// for the filter under this gallery version.
+func (s *Store) cachedGalleryNoMatch(dbFile string, galleryVersion int64, queryKey string) bool {
+	ck := cacheKey(dbFile, galleryVersion, "no_match|"+queryKey)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	entry, ok := s.noMatchCache[ck]
+	return ok && time.Now().Before(entry.expiresAt)
+}
+
+// storeGalleryNoMatch caches a definitive no-match result for the filter under
+// this gallery version so repeated no-hit searches skip the expensive scan.
+func (s *Store) storeGalleryNoMatch(dbFile string, galleryVersion int64, queryKey string) {
+	ck := cacheKey(dbFile, galleryVersion, "no_match|"+queryKey)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	storeCachedInt64(s.noMatchCache, &s.noMatchCacheOrder, galleryNoMatchCacheMaxSize, ck, galleryNoMatchCacheSeconds, 1)
+}
+
 // Store provides gallery read, pagination, path resolution, and collection queries.
 type Store struct {
 	db *db.DB
@@ -60,14 +111,86 @@ type Store struct {
 	countCacheOrder      []string
 	totalBytesCache      map[string]cachedInt64
 	totalBytesCacheOrder []string
+	bothStatsCache       map[string]cachedBothStats
+	bothStatsCacheOrder  []string
+	statsInflight        map[string]*galleryStatsFlight
+	noMatchCache         map[string]cachedInt64
+	noMatchCacheOrder    []string
 	filterCacheVer       int64
 	filterCacheSet       bool
 	filterCacheOpts      galleryschema.GalleryFilterOptions
 }
 
+// cachedBothStats carries one merged count + total_bytes load.
+type cachedBothStats struct {
+	expiresAt  time.Time
+	count      int64
+	totalBytes int64
+}
+
 type cachedInt64 struct {
 	expiresAt time.Time
 	value     int64
+}
+
+// galleryStatsKind selects which stats a cache entry or merged load carries.
+// The kind is part of the cache key so count-only, total-bytes-only, and the
+// merged both pass never shadow each other.
+type galleryStatsKind int
+
+const (
+	statsKindCount galleryStatsKind = iota
+	statsKindTotalBytes
+	statsKindBoth
+)
+
+// galleryStatsValues is one resolved stats snapshot: count and/or total bytes.
+// version is the gallery version the values were measured (or cached) under;
+// it is galleryStatsVersionUnknown when a load straddled a version bump: the
+// values are still served to the waiting request but never cached.
+type galleryStatsValues struct {
+	count      int64
+	totalBytes int64
+	version    int64
+}
+
+// galleryStatsVersionUnknown marks stats that a version bump straddled; it can
+// never equal a real gallery_version, which starts at 0.
+const galleryStatsVersionUnknown = -1
+
+// galleryStatsFlight merges concurrent misses for one stats cache key: the
+// first miss loads, later arrivals wait on done instead of recomputing.
+type galleryStatsFlight struct {
+	done chan struct{}
+	vals galleryStatsValues
+	err  error
+}
+
+// galleryStatsCacheKey prefixes the stats kind into the versioned cache key.
+func galleryStatsCacheKey(dbFile string, galleryVersion int64, kind galleryStatsKind, queryKey string) string {
+	return fmt.Sprintf("%s|%d|%d|%s", dbFile, galleryVersion, int(kind), queryKey)
+}
+
+// cachedGalleryStatsLocked returns fresh cached stats for the versioned key,
+// stamping them with the version the caller checked against. Callers hold s.mu.
+func (s *Store) cachedGalleryStatsLocked(dbFile string, galleryVersion int64, kind galleryStatsKind, queryKey string) (galleryStatsValues, bool) {
+	ck := galleryStatsCacheKey(dbFile, galleryVersion, kind, queryKey)
+	now := time.Now()
+	switch kind {
+	case statsKindCount:
+		if entry, ok := s.countCache[ck]; ok && now.Before(entry.expiresAt) {
+			return galleryStatsValues{count: entry.value, version: galleryVersion}, true
+		}
+	case statsKindTotalBytes:
+		if entry, ok := s.totalBytesCache[ck]; ok && now.Before(entry.expiresAt) {
+			return galleryStatsValues{totalBytes: entry.value, version: galleryVersion}, true
+		}
+	case statsKindBoth:
+		if entry, ok := s.bothStatsCache[ck]; ok && now.Before(entry.expiresAt) {
+			return galleryStatsValues{count: entry.count, totalBytes: entry.totalBytes, version: galleryVersion}, true
+		}
+	}
+	return galleryStatsValues{}, false
 }
 
 // storeCachedInt64 inserts or refreshes an entry in an insertion-ordered
@@ -94,12 +217,39 @@ func storeCachedInt64(
 	}
 }
 
+// storeCachedBothStats inserts or refreshes an entry in the merged count +
+// total_bytes cache, evicting the oldest half once maxSize is exceeded.
+func storeCachedBothStats(
+	cache map[string]cachedBothStats,
+	order *[]string,
+	maxSize int,
+	key string,
+	ttl time.Duration,
+	count int64,
+	totalBytes int64,
+) {
+	if _, exists := cache[key]; !exists {
+		*order = append(*order, key)
+	}
+	cache[key] = cachedBothStats{expiresAt: time.Now().Add(ttl), count: count, totalBytes: totalBytes}
+	if len(cache) > maxSize {
+		drop := len(*order) / 2
+		for _, k := range (*order)[:drop] {
+			delete(cache, k)
+		}
+		*order = append((*order)[:0], (*order)[drop:]...)
+	}
+}
+
 // NewStore creates a gallery Store.
 func NewStore(database *db.DB) *Store {
 	return &Store{
 		db:              database,
 		countCache:      make(map[string]cachedInt64),
 		totalBytesCache: make(map[string]cachedInt64),
+		bothStatsCache:  make(map[string]cachedBothStats),
+		statsInflight:   make(map[string]*galleryStatsFlight),
+		noMatchCache:    make(map[string]cachedInt64),
 	}
 }
 
@@ -465,56 +615,74 @@ func (s *Store) getThumbnailStatusMapForFilenamesOnConn(ctx context.Context, con
 	return out, nil
 }
 
-func (s *Store) getGalleryCountOnConn(
+// loadGalleryStats computes the requested stats in one read, bracketed by
+// gallery-version reads so the result is stamped with the version it was
+// measured under. straddled reports a version bump between the bracketing
+// reads: the values are still handed to the waiting requests, but they must
+// not be cached. The load runs on its own connection under its own short
+// deadline; the calling request's cancellation does not abort it because
+// other waiters share the result.
+func (s *Store) loadGalleryStats(
 	ctx context.Context,
-	conn *sql.Conn,
-	dbFile string,
-	galleryVersion int64,
 	whereSQL string,
 	params []any,
-	queryKey string,
-) (int, error) {
-	ck := cacheKey(dbFile, galleryVersion, queryKey)
-	now := time.Now()
-	s.mu.Lock()
-	if entry, ok := s.countCache[ck]; ok && now.Before(entry.expiresAt) {
-		s.mu.Unlock()
-		return int(entry.value), nil
-	}
-	s.mu.Unlock()
+	kind galleryStatsKind,
+) (galleryStatsValues, int64, bool, error) {
+	loadCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), galleryStatsLoadTimeout)
+	defer cancel()
 
-	var total int64
-	if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM gallery_entries`+whereSQL, params...).Scan(&total); err != nil {
-		return 0, err
+	var vals galleryStatsValues
+	var versionBefore, versionAfter int64
+	err := s.db.Read(loadCtx, func(conn *sql.Conn) error {
+		ver, err := db.GetGalleryVersion(loadCtx, conn)
+		if err != nil {
+			return err
+		}
+		versionBefore = ver
+		switch kind {
+		case statsKindCount:
+			err = conn.QueryRowContext(loadCtx, `SELECT COUNT(*) FROM gallery_entries`+whereSQL, params...).Scan(&vals.count)
+		case statsKindTotalBytes:
+			err = scanGalleryTotalBytesRow(loadCtx, conn, whereSQL, params, &vals.totalBytes)
+		case statsKindBoth:
+			// One grouped pass: sum of per-filename counts plus SUM over
+			// MAX(bytes) per filename. NULL bytes only make MAX ignore them,
+			// preserving the bytes IS NOT NULL semantics of the split queries.
+			row := conn.QueryRowContext(loadCtx, `SELECT COALESCE(SUM(cnt), 0) AS total, COALESCE(SUM(mx), 0) AS total_bytes
+				 FROM (
+				   SELECT filename, COUNT(*) AS cnt, MAX(bytes) AS mx
+				   FROM gallery_entries
+				   `+whereSQL+`
+				   GROUP BY filename
+				 )`,
+				params...)
+			err = row.Scan(&vals.count, &vals.totalBytes)
+		}
+		if err != nil {
+			return err
+		}
+		versionAfter, err = db.GetGalleryVersion(loadCtx, conn)
+		return err
+	}, db.WithMetricName("get_gallery_stats"))
+	if err != nil {
+		return galleryStatsValues{}, 0, false, err
 	}
-
-	s.mu.Lock()
-	storeCachedInt64(s.countCache, &s.countCacheOrder, galleryCountCacheMaxSize, ck, galleryCountCacheSeconds, total)
-	s.mu.Unlock()
-	return int(total), nil
+	if versionBefore != versionAfter {
+		return vals, 0, true, nil
+	}
+	return vals, versionBefore, false, nil
 }
 
-func (s *Store) getGalleryTotalBytesOnConn(
+// scanGalleryTotalBytesRow runs the split total_bytes query on one conn.
+func scanGalleryTotalBytesRow(
 	ctx context.Context,
 	conn *sql.Conn,
-	dbFile string,
-	galleryVersion int64,
 	whereSQL string,
 	params []any,
-	queryKey string,
-) (int64, error) {
-	ck := cacheKey(dbFile, galleryVersion, queryKey)
-	now := time.Now()
-	s.mu.Lock()
-	if entry, ok := s.totalBytesCache[ck]; ok && now.Before(entry.expiresAt) {
-		s.mu.Unlock()
-		return entry.value, nil
-	}
-	s.mu.Unlock()
-
+	totalBytes *int64,
+) error {
 	innerWhere := combineWhere(whereSQL, "bytes IS NOT NULL")
-	var totalBytes int64
-	err := conn.QueryRowContext(
+	return conn.QueryRowContext(
 		ctx,
 		`SELECT COALESCE(SUM(bytes), 0) AS total_bytes
 		 FROM (
@@ -524,15 +692,164 @@ func (s *Store) getGalleryTotalBytesOnConn(
 		   GROUP BY filename
 		 )`,
 		params...,
-	).Scan(&totalBytes)
-	if err != nil {
-		return 0, err
-	}
+	).Scan(totalBytes)
+}
 
+// beginGalleryStatsFlight joins an in-flight stats load or starts one. It
+// re-checks the cache under s.mu so a backfill racing this call's earlier miss
+// still resolves to a hit instead of a duplicate load. Callers hold no read
+// connection across the returned wait.
+func (s *Store) beginGalleryStatsFlight(
+	dbFile string,
+	galleryVersion int64,
+	kind galleryStatsKind,
+	queryKey string,
+) (*galleryStatsFlight, galleryStatsValues, bool, bool) {
+	ck := galleryStatsCacheKey(dbFile, galleryVersion, kind, queryKey)
 	s.mu.Lock()
-	storeCachedInt64(s.totalBytesCache, &s.totalBytesCacheOrder, galleryTotalBytesCacheMaxSize, ck, galleryTotalBytesCacheSeconds, totalBytes)
+	defer s.mu.Unlock()
+	if vals, ok := s.cachedGalleryStatsLocked(dbFile, galleryVersion, kind, queryKey); ok {
+		return nil, vals, true, false
+	}
+	if flight, ok := s.statsInflight[ck]; ok {
+		return flight, galleryStatsValues{}, false, false
+	}
+	flight := &galleryStatsFlight{done: make(chan struct{})}
+	if s.statsInflight == nil {
+		s.statsInflight = make(map[string]*galleryStatsFlight)
+	}
+	s.statsInflight[ck] = flight
+	return flight, galleryStatsValues{}, false, true
+}
+
+// finishGalleryStatsFlight backfills the cache under the version the load
+// measured (never on failure), then releases the waiters.
+func (s *Store) finishGalleryStatsFlight(
+	dbFile string,
+	galleryVersion int64,
+	backfillVersion int64,
+	backfill bool,
+	kind galleryStatsKind,
+	queryKey string,
+	flight *galleryStatsFlight,
+	vals galleryStatsValues,
+	err error,
+) {
+	ck := galleryStatsCacheKey(dbFile, galleryVersion, kind, queryKey)
+	flight.vals = vals
+	flight.err = err
+	s.mu.Lock()
+	if err == nil && backfill {
+		switch kind {
+		case statsKindCount:
+			s.storeCachedStatsInt64(dbFile, backfillVersion, statsKindCount, queryKey, vals.count)
+		case statsKindTotalBytes:
+			s.storeCachedStatsInt64(dbFile, backfillVersion, statsKindTotalBytes, queryKey, vals.totalBytes)
+		case statsKindBoth:
+			bothKey := galleryStatsCacheKey(dbFile, backfillVersion, statsKindBoth, queryKey)
+			if s.bothStatsCache == nil {
+				s.bothStatsCache = make(map[string]cachedBothStats)
+			}
+			storeCachedBothStats(
+				s.bothStatsCache, &s.bothStatsCacheOrder, galleryBothStatsCacheMaxSize,
+				bothKey, galleryBothStatsCacheSeconds, vals.count, vals.totalBytes,
+			)
+		}
+	}
+	delete(s.statsInflight, ck)
 	s.mu.Unlock()
-	return totalBytes, nil
+	close(flight.done)
+}
+
+// storeCachedStatsInt64 backfills one of the single-value stats caches.
+func (s *Store) storeCachedStatsInt64(dbFile string, galleryVersion int64, kind galleryStatsKind, queryKey string, value int64) {
+	ck := galleryStatsCacheKey(dbFile, galleryVersion, kind, queryKey)
+	switch kind {
+	case statsKindCount:
+		storeCachedInt64(s.countCache, &s.countCacheOrder, galleryCountCacheMaxSize, ck, galleryCountCacheSeconds, value)
+	case statsKindTotalBytes:
+		storeCachedInt64(s.totalBytesCache, &s.totalBytesCacheOrder, galleryTotalBytesCacheMaxSize, ck, galleryTotalBytesCacheSeconds, value)
+	}
+}
+
+// markGalleryStatsTiming records the elapsed stats work per kind; cache hits
+// keep count_ms/total_bytes_ms at their zero initialization and set the hit
+// markers instead, so timings stay interpretable.
+func markGalleryStatsTiming(timingsMs map[string]float64, kind galleryStatsKind, elapsed time.Duration) {
+	elapsedMs := roundMs(elapsed)
+	switch kind {
+	case statsKindCount:
+		timingsMs["count_ms"] = elapsedMs
+	case statsKindTotalBytes:
+		timingsMs["total_bytes_ms"] = elapsedMs
+	case statsKindBoth:
+		timingsMs["count_ms"] = elapsedMs
+		timingsMs["total_bytes_ms"] = elapsedMs
+	}
+}
+
+func markGalleryStatsCacheHit(timingsMs map[string]float64, kind galleryStatsKind) {
+	switch kind {
+	case statsKindCount:
+		timingsMs["count_cache_hit"] = 1
+	case statsKindTotalBytes:
+		timingsMs["total_bytes_cache_hit"] = 1
+	case statsKindBoth:
+		timingsMs["count_cache_hit"] = 1
+		timingsMs["total_bytes_cache_hit"] = 1
+	}
+}
+
+// resolveGalleryStatsMiss merges concurrent misses for one stats key. It must
+// be called with no read connection held: waiters park on the loader's done
+// channel and each can cancel independently, while the loader finishes under
+// its own deadline and backfills the shared result. Failures are never cached.
+func (s *Store) resolveGalleryStatsMiss(
+	ctx context.Context,
+	dbFile string,
+	galleryVersion int64,
+	whereSQL string,
+	params []any,
+	kind galleryStatsKind,
+	queryKey string,
+	timingsMs map[string]float64,
+) (galleryStatsValues, error) {
+	for {
+		flight, cached, hit, leader := s.beginGalleryStatsFlight(dbFile, galleryVersion, kind, queryKey)
+		if hit {
+			markGalleryStatsCacheHit(timingsMs, kind)
+			return cached, nil
+		}
+		if !leader {
+			waitStart := time.Now()
+			select {
+			case <-flight.done:
+				if flight.err != nil {
+					return galleryStatsValues{}, flight.err
+				}
+				markGalleryStatsTiming(timingsMs, kind, time.Since(waitStart))
+				return flight.vals, nil
+			case <-ctx.Done():
+				return galleryStatsValues{}, ctx.Err()
+			}
+		}
+
+		started := time.Now()
+		vals, measured, straddled, loadErr := s.loadGalleryStats(ctx, whereSQL, params, kind)
+		s.finishGalleryStatsFlight(dbFile, galleryVersion, measured, !straddled, kind, queryKey, flight, vals, loadErr)
+		if loadErr != nil {
+			return galleryStatsValues{}, loadErr
+		}
+		markGalleryStatsTiming(timingsMs, kind, time.Since(started))
+		if straddled {
+			// Hand the values to this request's waiters but keep them out of
+			// the cache: they do not belong to either bracketing version.
+			vals.version = galleryStatsVersionUnknown
+		} else {
+			vals.version = measured
+		}
+		return vals, nil
+	}
 }
 
 func (s *Store) getFilterOptionsOnConn(
@@ -732,25 +1049,95 @@ func queryPromptBoundedWindowOnConn(
 	args = append(args, extraArgs...)
 	args = append(args, windowLimit, plan.promptLikeParam, need)
 
+	// Narrow window projection: the 800-row window only needs id, sort key
+	// and prompt to resolve which rows survive the prompt LIKE filter and in
+	// which order; full rows are then fetched just for the page's hits.
 	sqlStr := `WITH w AS (
-		SELECT ` + galleryColumnsSQL + `
+		SELECT id, sort_seq, prompt
 		FROM gallery_entries ` + windowWhere + `
 		ORDER BY ` + orderBySQL + `
 		LIMIT ?
 	)
-	SELECT ` + galleryColumnsSQL + `
-	FROM w
+	SELECT id, sort_seq FROM w
 	WHERE prompt COLLATE NOCASE LIKE ? ESCAPE '\'
 	LIMIT ?`
 
-	rows, err := queryGalleryRowsOnConn(ctx, conn, sqlStr, args, need)
+	rows, err := conn.QueryContext(ctx, sqlStr, args...)
 	if err != nil {
 		return nil, false, err
 	}
-	if len(rows) < need {
+	var hits []struct {
+		id      string
+		sortSeq sql.NullInt64
+	}
+	for rows.Next() {
+		var hit struct {
+			id      string
+			sortSeq sql.NullInt64
+		}
+		if err := rows.Scan(&hit.id, &hit.sortSeq); err != nil {
+			_ = rows.Close()
+			return nil, false, err
+		}
+		hits = append(hits, hit)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, false, err
+	}
+	_ = rows.Close()
+	if len(hits) < need {
 		return nil, false, nil
 	}
-	return rows, true, nil
+
+	ids := make([]string, len(hits))
+	for i, hit := range hits {
+		ids[i] = hit.id
+	}
+	fullRows, err := queryGalleryRowsByIDsOnConn(ctx, conn, ids)
+	if err != nil {
+		return nil, false, err
+	}
+	// A row vanishing between the two statements (autocommit snapshots) falls
+	// back to the caller's unbounded query instead of returning a short page.
+	byID := make(map[string]galleryRow, len(fullRows))
+	for _, r := range fullRows {
+		byID[r.entry.ID] = r
+	}
+	out := make([]galleryRow, 0, len(hits))
+	for _, hit := range hits {
+		row, ok := byID[hit.id]
+		if !ok {
+			return nil, false, nil
+		}
+		out = append(out, row)
+	}
+	return out, true, nil
+}
+
+// queryGalleryRowsByIDsOnConn fetches full gallery rows for the given IDs;
+// order is the caller's concern (the window query already ordered the IDs).
+func queryGalleryRowsByIDsOnConn(ctx context.Context, conn *sql.Conn, ids []string) ([]galleryRow, error) {
+	out := make([]galleryRow, 0, len(ids))
+	for _, chunk := range db.IterSQLiteInChunks(ids, db.DefaultInClauseChunkSize) {
+		placeholders := strings.Repeat("?, ", len(chunk)-1) + "?"
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		rows, err := queryGalleryRowsOnConn(
+			ctx,
+			conn,
+			`SELECT `+galleryColumnsSQL+` FROM gallery_entries WHERE id IN (`+placeholders+`)`,
+			args,
+			len(chunk),
+		)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rows...)
+	}
+	return out, nil
 }
 
 func (s *Store) getGalleryPageRowsByAnchorOnConn(
@@ -973,263 +1360,322 @@ func (s *Store) GetGalleryPage(ctx context.Context, opts PageOptions) (*PageResu
 	cfg := s.db.Config()
 	resolvedImagesDir, resolvedThumbsDir := media.ResolvedMediaDirs(cfg)
 
+	// Stats (count / total_bytes) resolve through version-keyed caches merged
+	// across concurrent misses. A miss must not be waited out while holding a
+	// read connection, so the read below bails with errGalleryStatsMiss and the
+	// load runs outside before a single retry pass.
+	statsKind := galleryStatsKindFor(opts.IncludeCounts, opts.IncludeTotalBytes)
+	var (
+		stats      galleryStatsValues
+		statsReady bool
+		missVer    int64
+	)
+	statsNeeded := opts.IncludeCounts || opts.IncludeTotalBytes
+
 	var (
 		rows   []galleryRow
 		result *PageResult
 	)
-	err := s.db.Read(ctx, func(conn *sql.Conn) error {
-		galleryVersion, err := db.GetGalleryVersion(ctx, conn)
-		if err != nil {
-			return err
-		}
-
-		effectivePage := reqPage
-		total := 0
-		totalPages := 1
-		pageHasSentinel := false
-
-		if opts.IncludeCounts {
-			cStart := time.Now()
-			total, err = s.getGalleryCountOnConn(ctx, conn, dbFile, galleryVersion, plan.execWhereSQL, plan.execParams, queryKey)
+	runPageRead := func() error {
+		return s.db.Read(ctx, func(conn *sql.Conn) error {
+			galleryVersion, err := db.GetGalleryVersion(ctx, conn)
 			if err != nil {
 				return err
 			}
-			timingsMs["count_ms"] = roundMs(time.Since(cStart))
-			totalPages = max((total+pageSize-1)/pageSize, 1)
-			effectivePage = min(reqPage, totalPages)
-		}
 
-		rows = nil
-		var hasPrev, hasNext bool
+			effectivePage := reqPage
+			total := 0
+			totalPages := 1
+			pageHasSentinel := false
 
-		if opts.IncludeCounts && total == 0 {
-			hasPrev = false
-			hasNext = false
-		} else {
-			rStart := time.Now()
-			if !hasCursor {
-				offset := (effectivePage - 1) * pageSize
-				if effectivePage > 1 && offset > galleryPageAnchorSmallOffsetLimit {
-					rows, err = s.getGalleryPageRowsByAnchorOnConn(
-						ctx, conn, plan, opts.IncludeCounts, total, queryKey,
-						effectivePage, pageSize, pageSize+1, galleryVersion, timingsMs,
-					)
+			noMatchHit := hasFilters && s.cachedGalleryNoMatch(dbFile, galleryVersion, queryKey)
+			if noMatchHit {
+				timingsMs["empty_result_cache_hit"] = 1
+			} else if statsNeeded && !statsReady {
+				if vals, ok := s.cachedGalleryStats(dbFile, galleryVersion, statsKind, queryKey); ok {
+					stats = vals
+					statsReady = true
+					markGalleryStatsCacheHit(timingsMs, statsKind)
 				} else {
+					missVer = galleryVersion
+					return errGalleryStatsMiss
+				}
+			}
+
+			if opts.IncludeCounts {
+				if !noMatchHit {
+					total = int(stats.count)
+				}
+				totalPages = max((total+pageSize-1)/pageSize, 1)
+				effectivePage = min(reqPage, totalPages)
+				// A zero count measured under this gallery version is a
+				// definitive no-match for the filter; share it with the
+				// list-only path that never runs a count.
+				if total == 0 && hasFilters && stats.version == galleryVersion {
+					s.storeGalleryNoMatch(dbFile, galleryVersion, queryKey)
+				}
+			}
+
+			rows = nil
+			var hasPrev, hasNext bool
+
+			switch {
+			case noMatchHit:
+				// Cached definitive no-match: reproduce exactly the flags a
+				// fresh run derives from its empty fetch, without re-scanning.
+				hasNext = false
+				hasPrev = !hasCursor && effectivePage > 1
+			case opts.IncludeCounts && total == 0:
+				hasPrev = false
+				hasNext = false
+			default:
+				rStart := time.Now()
+				if !hasCursor {
+					offset := (effectivePage - 1) * pageSize
+					if effectivePage > 1 && offset > galleryPageAnchorSmallOffsetLimit {
+						rows, err = s.getGalleryPageRowsByAnchorOnConn(
+							ctx, conn, plan, opts.IncludeCounts, total, queryKey,
+							effectivePage, pageSize, pageSize+1, galleryVersion, timingsMs,
+						)
+					} else {
+						usedWindow := false
+						if effectivePage == 1 && shouldTryBoundedWindow(plan, opts.IncludeCounts, total) {
+							var wRows []galleryRow
+							wRows, usedWindow, err = queryPromptBoundedWindowOnConn(
+								ctx, conn, plan, "", nil,
+								"sort_seq DESC, id DESC",
+								galleryBoundedWindowLimit, pageSize+1,
+							)
+							if err != nil {
+								return err
+							}
+							if usedWindow {
+								rows = wRows
+							}
+						}
+						if !usedWindow {
+							rowCap := pageSize + 1
+							if opts.IncludeCounts && total < rowCap {
+								rowCap = total
+							}
+							args := append(append([]any{}, plan.execParams...), pageSize+1, offset)
+							rows, err = queryGalleryRowsOnConn(
+								ctx, conn,
+								`SELECT `+galleryColumnsSQL+` FROM gallery_entries `+plan.execWhereSQL+` ORDER BY sort_seq DESC, id DESC LIMIT ? OFFSET ?`,
+								args,
+								rowCap,
+							)
+						}
+					}
+					if err != nil {
+						return err
+					}
+					pageHasSentinel = len(rows) > pageSize
+					hasNext = pageHasSentinel
+					if hasNext {
+						rows = rows[:pageSize]
+					}
+					if opts.IncludeCounts {
+						hasNext = effectivePage < totalPages
+					}
+					hasPrev = effectivePage > 1
+				} else if dir == "prev" {
+					need := pageSize + 2
+					var fetched []galleryRow
 					usedWindow := false
-					if effectivePage == 1 && shouldTryBoundedWindow(plan, opts.IncludeCounts, total) {
-						var wRows []galleryRow
-						wRows, usedWindow, err = queryPromptBoundedWindowOnConn(
-							ctx, conn, plan, "", nil,
-							"sort_seq DESC, id DESC",
-							galleryBoundedWindowLimit, pageSize+1,
+					if shouldTryBoundedWindow(plan, opts.IncludeCounts, total) {
+						fetched, usedWindow, err = queryPromptBoundedWindowOnConn(
+							ctx, conn, plan,
+							"(sort_seq, id) >= (?, ?)", []any{cursorSortSeq, cursorID},
+							"sort_seq ASC, id ASC",
+							galleryBoundedWindowLimit, need,
 						)
 						if err != nil {
 							return err
 						}
-						if usedWindow {
-							rows = wRows
+					}
+					if !usedWindow {
+						cWhere := combineWhere(plan.execWhereSQL, "(sort_seq, id) >= (?, ?)")
+						args := append(append([]any{}, plan.execParams...), cursorSortSeq, cursorID, need)
+						fetched, err = queryGalleryRowsOnConn(
+							ctx, conn,
+							`SELECT `+galleryColumnsSQL+` FROM gallery_entries `+cWhere+` ORDER BY sort_seq ASC, id ASC LIMIT ?`,
+							args,
+							need,
+						)
+						if err != nil {
+							return err
+						}
+					}
+
+					var rawRows []galleryRow
+					needFallbackHasNext := false
+					if len(fetched) > 0 && fetched[0].sortSeq == cursorSortSeq && fetched[0].entry.ID == cursorID {
+						hasNext = true
+						rawRows = fetched[1:]
+					} else {
+						rawRows = fetched
+						needFallbackHasNext = true
+					}
+					hasPrev = len(rawRows) > pageSize
+					if hasPrev {
+						rawRows = rawRows[:pageSize]
+					}
+					// Reverse rows in place to DESC order; fetched has no other consumers.
+					slices.Reverse(rawRows)
+					rows = rawRows
+					if needFallbackHasNext && len(rows) > 0 {
+						last := rows[len(rows)-1]
+						afterWhere := combineWhere(plan.execWhereSQL, "(sort_seq, id) < (?, ?)")
+						afterArgs := append(append([]any{}, plan.execParams...), last.sortSeq, last.entry.ID)
+						var dummy int
+						err := conn.QueryRowContext(ctx, `SELECT 1 FROM gallery_entries `+afterWhere+` LIMIT 1`, afterArgs...).Scan(&dummy)
+						hasNext = err == nil
+					}
+				} else {
+					need := pageSize + 2
+					var fetched []galleryRow
+					usedWindow := false
+					if shouldTryBoundedWindow(plan, opts.IncludeCounts, total) {
+						fetched, usedWindow, err = queryPromptBoundedWindowOnConn(
+							ctx, conn, plan,
+							"(sort_seq, id) <= (?, ?)", []any{cursorSortSeq, cursorID},
+							"sort_seq DESC, id DESC",
+							galleryBoundedWindowLimit, need,
+						)
+						if err != nil {
+							return err
 						}
 					}
 					if !usedWindow {
-						rowCap := pageSize + 1
-						if opts.IncludeCounts && total < rowCap {
-							rowCap = total
-						}
-						args := append(append([]any{}, plan.execParams...), pageSize+1, offset)
-						rows, err = queryGalleryRowsOnConn(
+						cWhere := combineWhere(plan.execWhereSQL, "(sort_seq, id) <= (?, ?)")
+						args := append(append([]any{}, plan.execParams...), cursorSortSeq, cursorID, need)
+						fetched, err = queryGalleryRowsOnConn(
 							ctx, conn,
-							`SELECT `+galleryColumnsSQL+` FROM gallery_entries `+plan.execWhereSQL+` ORDER BY sort_seq DESC, id DESC LIMIT ? OFFSET ?`,
+							`SELECT `+galleryColumnsSQL+` FROM gallery_entries `+cWhere+` ORDER BY sort_seq DESC, id DESC LIMIT ?`,
 							args,
-							rowCap,
+							need,
 						)
+						if err != nil {
+							return err
+						}
+					}
+
+					if len(fetched) > 0 && fetched[0].sortSeq == cursorSortSeq && fetched[0].entry.ID == cursorID {
+						hasPrev = true
+						rows = fetched[1:]
+					} else {
+						rows = fetched
+						if len(rows) > 0 {
+							first := rows[0]
+							beforeWhere := combineWhere(plan.execWhereSQL, "(sort_seq, id) > (?, ?)")
+							beforeArgs := append(append([]any{}, plan.execParams...), first.sortSeq, first.entry.ID)
+							var dummy int
+							err := conn.QueryRowContext(ctx, `SELECT 1 FROM gallery_entries `+beforeWhere+` LIMIT 1`, beforeArgs...).Scan(&dummy)
+							hasPrev = err == nil
+						}
+					}
+					hasNext = len(rows) > pageSize
+					if hasNext {
+						rows = rows[:pageSize]
 					}
 				}
+				timingsMs["rows_ms"] = roundMs(time.Since(rStart))
+
+				// List-only page 1 without a cursor: an empty fetch is a
+				// definitive no-match (offset 0 saw every row the filter could
+				// match), so cache it for the repeated-search path. The version
+				// is re-read after the fetch so a bump between the statements
+				// cannot cache the empty result under the wrong version.
+				if !opts.IncludeCounts && !hasCursor && reqPage == 1 && len(rows) == 0 && hasFilters {
+					if ver, verr := db.GetGalleryVersion(ctx, conn); verr == nil && ver == galleryVersion {
+						s.storeGalleryNoMatch(dbFile, galleryVersion, queryKey)
+					}
+				}
+			}
+
+			if !opts.IncludeCounts {
+				add := 0
+				if hasNext {
+					add = 1
+				}
+				totalPages = max(reqPage+add, 1)
+				effectivePage = reqPage
+			}
+
+			if !hasCursor && reqPage == 1 && !hasFilters {
+				hasPrev = false
+				if !opts.IncludeCounts {
+					hasNext = pageHasSentinel
+				}
+			}
+
+			var totalBytes int64
+			if noMatchHit {
+				// No rows means nothing to sum; a fresh run computes exactly 0.
+				totalBytes = 0
+			} else if opts.IncludeTotalBytes && !(opts.IncludeCounts && total == 0) {
+				totalBytes = stats.totalBytes
+			}
+
+			filterOpts := galleryschema.GalleryFilterOptions{
+				Models:  []string{},
+				Presets: []string{},
+				Sizes:   []string{},
+			}
+			if opts.IncludeFilterOptions {
+				fStart := time.Now()
+				filterOpts, err = s.getFilterOptionsOnConn(ctx, conn, galleryVersion)
 				if err != nil {
 					return err
 				}
-				pageHasSentinel = len(rows) > pageSize
-				hasNext = pageHasSentinel
-				if hasNext {
-					rows = rows[:pageSize]
-				}
-				if opts.IncludeCounts {
-					hasNext = effectivePage < totalPages
-				}
-				hasPrev = effectivePage > 1
-			} else if dir == "prev" {
-				need := pageSize + 2
-				var fetched []galleryRow
-				usedWindow := false
-				if shouldTryBoundedWindow(plan, opts.IncludeCounts, total) {
-					fetched, usedWindow, err = queryPromptBoundedWindowOnConn(
-						ctx, conn, plan,
-						"(sort_seq, id) >= (?, ?)", []any{cursorSortSeq, cursorID},
-						"sort_seq ASC, id ASC",
-						galleryBoundedWindowLimit, need,
-					)
-					if err != nil {
-						return err
-					}
-				}
-				if !usedWindow {
-					cWhere := combineWhere(plan.execWhereSQL, "(sort_seq, id) >= (?, ?)")
-					args := append(append([]any{}, plan.execParams...), cursorSortSeq, cursorID, need)
-					fetched, err = queryGalleryRowsOnConn(
-						ctx, conn,
-						`SELECT `+galleryColumnsSQL+` FROM gallery_entries `+cWhere+` ORDER BY sort_seq ASC, id ASC LIMIT ?`,
-						args,
-						need,
-					)
-					if err != nil {
-						return err
-					}
-				}
-
-				var rawRows []galleryRow
-				needFallbackHasNext := false
-				if len(fetched) > 0 && fetched[0].sortSeq == cursorSortSeq && fetched[0].entry.ID == cursorID {
-					hasNext = true
-					rawRows = fetched[1:]
-				} else {
-					rawRows = fetched
-					needFallbackHasNext = true
-				}
-				hasPrev = len(rawRows) > pageSize
-				if hasPrev {
-					rawRows = rawRows[:pageSize]
-				}
-				// Reverse rows in place to DESC order; fetched has no other consumers.
-				slices.Reverse(rawRows)
-				rows = rawRows
-				if needFallbackHasNext && len(rows) > 0 {
-					last := rows[len(rows)-1]
-					afterWhere := combineWhere(plan.execWhereSQL, "(sort_seq, id) < (?, ?)")
-					afterArgs := append(append([]any{}, plan.execParams...), last.sortSeq, last.entry.ID)
-					var dummy int
-					err := conn.QueryRowContext(ctx, `SELECT 1 FROM gallery_entries `+afterWhere+` LIMIT 1`, afterArgs...).Scan(&dummy)
-					hasNext = err == nil
-				}
-			} else {
-				need := pageSize + 2
-				var fetched []galleryRow
-				usedWindow := false
-				if shouldTryBoundedWindow(plan, opts.IncludeCounts, total) {
-					fetched, usedWindow, err = queryPromptBoundedWindowOnConn(
-						ctx, conn, plan,
-						"(sort_seq, id) <= (?, ?)", []any{cursorSortSeq, cursorID},
-						"sort_seq DESC, id DESC",
-						galleryBoundedWindowLimit, need,
-					)
-					if err != nil {
-						return err
-					}
-				}
-				if !usedWindow {
-					cWhere := combineWhere(plan.execWhereSQL, "(sort_seq, id) <= (?, ?)")
-					args := append(append([]any{}, plan.execParams...), cursorSortSeq, cursorID, need)
-					fetched, err = queryGalleryRowsOnConn(
-						ctx, conn,
-						`SELECT `+galleryColumnsSQL+` FROM gallery_entries `+cWhere+` ORDER BY sort_seq DESC, id DESC LIMIT ?`,
-						args,
-						need,
-					)
-					if err != nil {
-						return err
-					}
-				}
-
-				if len(fetched) > 0 && fetched[0].sortSeq == cursorSortSeq && fetched[0].entry.ID == cursorID {
-					hasPrev = true
-					rows = fetched[1:]
-				} else {
-					rows = fetched
-					if len(rows) > 0 {
-						first := rows[0]
-						beforeWhere := combineWhere(plan.execWhereSQL, "(sort_seq, id) > (?, ?)")
-						beforeArgs := append(append([]any{}, plan.execParams...), first.sortSeq, first.entry.ID)
-						var dummy int
-						err := conn.QueryRowContext(ctx, `SELECT 1 FROM gallery_entries `+beforeWhere+` LIMIT 1`, beforeArgs...).Scan(&dummy)
-						hasPrev = err == nil
-					}
-				}
-				hasNext = len(rows) > pageSize
-				if hasNext {
-					rows = rows[:pageSize]
-				}
+				timingsMs["filter_options_ms"] = roundMs(time.Since(fStart))
 			}
-			timingsMs["rows_ms"] = roundMs(time.Since(rStart))
-		}
 
-		if !opts.IncludeCounts {
-			add := 0
-			if hasNext {
-				add = 1
+			var prevCursor, nextCursor *string
+			if len(rows) > 0 && hasPrev {
+				c := EncodeGalleryCursor(rows[0].sortSeq, rows[0].entry.ID)
+				prevCursor = &c
 			}
-			totalPages = max(reqPage+add, 1)
-			effectivePage = reqPage
-		}
-
-		if !hasCursor && reqPage == 1 && !hasFilters {
-			hasPrev = false
-			if !opts.IncludeCounts {
-				hasNext = pageHasSentinel
+			if len(rows) > 0 && hasNext {
+				last := rows[len(rows)-1]
+				c := EncodeGalleryCursor(last.sortSeq, last.entry.ID)
+				nextCursor = &c
 			}
-		}
 
-		var totalBytes int64
-		if opts.IncludeTotalBytes && !(opts.IncludeCounts && total == 0) {
-			bStart := time.Now()
-			totalBytes, err = s.getGalleryTotalBytesOnConn(ctx, conn, dbFile, galleryVersion, plan.execWhereSQL, plan.execParams, queryKey)
-			if err != nil {
-				return err
+			result = &PageResult{
+				Response: galleryschema.GalleryResponse{
+					Total:         total,
+					TotalBytes:    totalBytes,
+					Page:          effectivePage,
+					PageSize:      pageSize,
+					TotalPages:    totalPages,
+					HasPrev:       hasPrev,
+					HasNext:       hasNext,
+					NextCursor:    nextCursor,
+					PrevCursor:    prevCursor,
+					FilterOptions: filterOpts,
+				},
+				TimingsMs:             timingsMs,
+				CountsIncluded:        opts.IncludeCounts,
+				FilterOptionsIncluded: opts.IncludeFilterOptions,
 			}
-			timingsMs["total_bytes_ms"] = roundMs(time.Since(bStart))
-		}
+			return nil
+		}, db.WithMetricName("get_gallery_page"))
+	}
 
-		filterOpts := galleryschema.GalleryFilterOptions{
-			Models:  []string{},
-			Presets: []string{},
-			Sizes:   []string{},
+	err := runPageRead()
+	if errors.Is(err, errGalleryStatsMiss) {
+		resolved, resolveErr := s.resolveGalleryStatsMiss(
+			ctx, dbFile, missVer, plan.execWhereSQL, plan.execParams, statsKind, queryKey, timingsMs,
+		)
+		if resolveErr != nil {
+			return nil, resolveErr
 		}
-		if opts.IncludeFilterOptions {
-			fStart := time.Now()
-			filterOpts, err = s.getFilterOptionsOnConn(ctx, conn, galleryVersion)
-			if err != nil {
-				return err
-			}
-			timingsMs["filter_options_ms"] = roundMs(time.Since(fStart))
-		}
-
-		var prevCursor, nextCursor *string
-		if len(rows) > 0 && hasPrev {
-			c := EncodeGalleryCursor(rows[0].sortSeq, rows[0].entry.ID)
-			prevCursor = &c
-		}
-		if len(rows) > 0 && hasNext {
-			last := rows[len(rows)-1]
-			c := EncodeGalleryCursor(last.sortSeq, last.entry.ID)
-			nextCursor = &c
-		}
-
-		result = &PageResult{
-			Response: galleryschema.GalleryResponse{
-				Total:         total,
-				TotalBytes:    totalBytes,
-				Page:          effectivePage,
-				PageSize:      pageSize,
-				TotalPages:    totalPages,
-				HasPrev:       hasPrev,
-				HasNext:       hasNext,
-				NextCursor:    nextCursor,
-				PrevCursor:    prevCursor,
-				FilterOptions: filterOpts,
-			},
-			TimingsMs:             timingsMs,
-			CountsIncluded:        opts.IncludeCounts,
-			FilterOptionsIncluded: opts.IncludeFilterOptions,
-		}
-		return nil
-	}, db.WithMetricName("get_gallery_page"))
+		stats = resolved
+		statsReady = true
+		err = runPageRead()
+	}
 	if err != nil {
 		return nil, err
 	}

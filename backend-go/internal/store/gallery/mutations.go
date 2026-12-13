@@ -61,19 +61,31 @@ func (s *Store) InvalidateLocalCaches() {
 	s.countCacheOrder = nil
 	s.totalBytesCache = make(map[string]cachedInt64)
 	s.totalBytesCacheOrder = nil
+	s.bothStatsCache = make(map[string]cachedBothStats)
+	s.bothStatsCacheOrder = nil
+	s.noMatchCache = make(map[string]cachedInt64)
+	s.noMatchCacheOrder = nil
 	s.filterCacheSet = false
 }
 
 // bumpGalleryVersionOnConn increments gallery_version, invalidating every
-// version-keyed cache (in-memory counts, filter options, anchor lookups)
-// without touching the anchor table itself.
+// version-keyed cache (in-memory counts, filter options, anchor lookups),
+// and opportunistically recycles a small bounded batch of anchors the bump
+// stranded under older versions.
 func bumpGalleryVersionOnConn(ctx context.Context, conn *sql.Conn) error {
-	_, err := conn.ExecContext(
+	if _, err := conn.ExecContext(
 		ctx,
 		`INSERT INTO gallery_meta (key, value) VALUES ('gallery_version', '1')
 		 ON CONFLICT(key) DO UPDATE SET value = CAST(CAST(COALESCE(value, '0') AS INTEGER) + 1 AS TEXT)`,
-	)
-	return err
+	); err != nil {
+		return err
+	}
+	curVer, err := db.GetGalleryVersion(ctx, conn)
+	if err != nil {
+		return err
+	}
+	recycleStaleGalleryPageAnchorsOnConn(ctx, conn, curVer)
+	return nil
 }
 
 // invalidateGalleryQueryCachesOnConn bumps the version AND clears deep-page
