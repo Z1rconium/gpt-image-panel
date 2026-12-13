@@ -117,8 +117,9 @@ func RemoveChromaBackground(imageBytes []byte, mode string, maxPixels int64) ([]
 		return 0
 	})
 	// The blur consumes its input, so the pooled visited buffer can go back
-	// to its pool as soon as the blur returns.
-	blurredAlpha, blurredPooled := acquirePooledBytes(w * h)
+	// to its pool as soon as the blur returns. The blur writes every output
+	// pixel, so the destination skips the pool's zeroing pass.
+	blurredAlpha, blurredPooled := acquirePooledBytesNoZero(w * h)
 	gaussianBlurGrayInto(visited, blurredAlpha, w, h, 0.8)
 	releasePooledBytes(visited, visitedPooled)
 	// DecodeRGBA returns an unshared pixel slice, so modulate alpha in place.

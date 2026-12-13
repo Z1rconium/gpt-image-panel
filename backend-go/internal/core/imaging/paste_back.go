@@ -45,6 +45,26 @@ func PasteBackFile(resultBytes []byte, primaryPath, maskPath string, opts PasteB
 
 // PasteBackBytes composites resultBytes onto primaryBytes using maskBytes with Pillow-parity feathering and drift guard.
 func PasteBackBytes(resultBytes, primaryBytes, maskBytes []byte, opts PasteBackOptions, maxFileBytes, maxPixels int64) ([]byte, string, map[string]any, error) {
+	// P2-1: the aspect guard used to run only after the primary RGBA plane,
+	// the mask alpha plane and the result plane were all decoded. Header
+	// probes skip every full decode when the result clearly cannot be
+	// composited, and skip the primary/mask decodes when the mask size
+	// cannot match the primary. Probe failures fall back to the original
+	// decode path so skip reasons for decodable inputs stay identical.
+	primaryHeader, primaryProbeErr := ProbeHeader(primaryBytes, maxPixels)
+	resultHeader, resultProbeErr := ProbeHeader(resultBytes, maxPixels)
+	if primaryProbeErr == nil && resultProbeErr == nil && primaryHeader.W > 0 && primaryHeader.H > 0 && resultHeader.W > 0 && resultHeader.H > 0 {
+		sourceRatio := float64(primaryHeader.W) / float64(primaryHeader.H)
+		resultRatio := float64(resultHeader.W) / float64(resultHeader.H)
+		if math.Abs(resultRatio/sourceRatio-1.0) > 0.01 {
+			return pasteBackSkipped(resultBytes, "aspect_mismatch")
+		}
+		if maskHeader, maskProbeErr := ProbeHeader(maskBytes, maxPixels); maskProbeErr == nil &&
+			(maskHeader.W != primaryHeader.W || maskHeader.H != primaryHeader.H) {
+			return pasteBackSkipped(resultBytes, "decode")
+		}
+	}
+
 	primary, err := DecodeRGBA(primaryBytes, maxPixels)
 	if err != nil {
 		return pasteBackSkipped(resultBytes, "decode")
@@ -153,7 +173,9 @@ func PasteBackBytes(resultBytes, primaryBytes, maskBytes []byte, opts PasteBackO
 		}
 	}
 
-	compositeMask, maskPooled := acquirePooledBytes(w * h)
+	// compositeMask is fully overwritten by gaussianBlurGrayInto and
+	// outPixels by compositeRange, so neither needs the pool's zeroing pass.
+	compositeMask, maskPooled := acquirePooledBytesNoZero(w * h)
 	gaussianBlurGrayInto(edited, compositeMask, w, h, float64(band)/2.0)
 	// edited is still read below to preserve the fully edited region, so it
 	// may only go back to its pool after that last access (P0-2: returning it
@@ -174,7 +196,7 @@ func PasteBackBytes(resultBytes, primaryBytes, maskBytes []byte, opts PasteBackO
 		bands = 4
 	}
 	pixels := w * h
-	outPixels, outPooled := acquirePooledBytes(pixels * bands)
+	outPixels, outPooled := acquirePooledBytesNoZero(pixels * bands)
 	compositeRange := func(startPx, endPx int) {
 		for i := startPx; i < endPx; i++ {
 			srcIdx := i * 4

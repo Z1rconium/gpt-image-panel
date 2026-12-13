@@ -77,6 +77,21 @@ func pooledByteClass(n int) int {
 // the pooling cap are allocated fresh; the second return value reports whether
 // the buffer must be handed back via releasePooledBytes.
 func acquirePooledBytes(n int) ([]byte, bool) {
+	buf, pooled := acquirePooledBytesKind(n, true)
+	return buf, pooled
+}
+
+// acquirePooledBytesNoZero returns an uninitialized scratch buffer of n bytes
+// for call sites that fully overwrite every byte before the first read (the
+// composite output plane, the blurred mask, ...). The zeroing pass in
+// acquirePooledBytes costs a full memset per borrow; at 2048^2 the composite
+// output and mask together skip ~20MB of redundant stores per paste-back.
+// Callers must write every byte they read; releasePooledBytes is unchanged.
+func acquirePooledBytesNoZero(n int) ([]byte, bool) {
+	return acquirePooledBytesKind(n, false)
+}
+
+func acquirePooledBytesKind(n int, zero bool) ([]byte, bool) {
 	if n <= 0 {
 		return nil, false
 	}
@@ -86,8 +101,10 @@ func acquirePooledBytes(n int) ([]byte, bool) {
 	}
 	if pooled, ok := pooledBytePools[cls].Get().(*[]byte); ok && pooled != nil && cap(*pooled) >= n {
 		buf := (*pooled)[:n]
-		for i := range buf {
-			buf[i] = 0
+		if zero {
+			for i := range buf {
+				buf[i] = 0
+			}
 		}
 		return buf, true
 	}
