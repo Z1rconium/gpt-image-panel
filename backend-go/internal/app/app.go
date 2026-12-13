@@ -401,6 +401,14 @@ func (c *Container) StartWorkers() {
 		{"gallery_ai_analyze", galleryjobs.KindAIAnalyze},
 	} {
 		if effCfg.DispatcherEnabled(kind.name) {
+			// A2: pair-check enabled dispatchers with their backfilled
+			// executors before start; an enabled-but-unregistered runner
+			// would otherwise fail at first claim and loop restarts.
+			if kind.name == "gallery_ai_analyze" && !c.GalleryJobs.AIAnalyzeRunnerRegistered() {
+				c.Logger.Warn("Gallery job dispatcher enabled but its executor is not registered; skipping worker",
+					slog.String("kind", kind.kind))
+				continue
+			}
 			k := kind.kind
 			startWorker(kind.name, func(ctx context.Context) error {
 				return c.GalleryJobs.RunDispatcher(ctx, k, c.WorkerID)

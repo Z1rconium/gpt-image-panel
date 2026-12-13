@@ -101,6 +101,13 @@ func (s *Service) SetAIAnalyzeRunner(fn func(context.Context, *coordination.Gall
 	s.aiAnalyzeRunner = fn
 }
 
+// AIAnalyzeRunnerRegistered reports whether the KindAIAnalyze runner was
+// backfilled, so the container can pair enabled dispatchers with their
+// executors at startup (A2) instead of failing at first claim.
+func (s *Service) AIAnalyzeRunnerRegistered() bool {
+	return s.aiAnalyzeRunner != nil
+}
+
 // NewService constructs the gallery jobs service and its per-kind SSE feeds.
 func NewService(
 	cfgStore *config.Store,
