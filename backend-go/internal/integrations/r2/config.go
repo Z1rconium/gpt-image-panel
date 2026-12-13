@@ -12,7 +12,6 @@ import (
 
 const (
 	RemoteListingFallbackThreshold = 100_000
-	RemoteHeadLookupThreshold      = 1_000
 	SyncBatchSize                  = 500
 	// maxSyncErrorSamples bounds how many per-image failure messages are kept
 	// for the final SyncError summary; the total is reported separately.

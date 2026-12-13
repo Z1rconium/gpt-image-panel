@@ -138,7 +138,7 @@ func NewService(deps Dependencies) *Service {
 	}
 	wh := deps.Webhook
 	if wh == nil && deps.CfgStore != nil {
-		wh = webhook.NewService(deps.CfgStore, pool, deps.Logger)
+		wh = webhook.NewService(deps.CfgStore, pool, deps.Logger, deps.Metrics)
 	}
 	return &Service{
 		cfgStore:      deps.CfgStore,

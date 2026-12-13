@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/config"
+	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/observability"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/integrations/httpx"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/schemas/generation"
 )
@@ -81,7 +82,7 @@ func TestWebhookDeliveryRetriesWithTestHooks(t *testing.T) {
 	}
 	pool := httpx.NewClientPool(cfg, httpx.WithTestOrigins(srv.URL, srv.URL))
 	defer pool.Close()
-	svc := NewService(config.NewStore(cfg), pool, nil)
+	svc := NewService(config.NewStore(cfg), pool, nil, observability.NewMetricsStore(256))
 	svc.Deliver(t.Context(), "https://hooks.example.com/wh", generation.GenerateJobStatus{
 		GenerateJobResponse: generation.GenerateJobResponse{JobID: "j-2", Status: "success"},
 	})

@@ -58,9 +58,8 @@ type SyncOptions struct {
 }
 
 type remoteKeyLookup struct {
-	keys            map[string]bool
-	etags           map[string]string
-	useHeadFallback bool
+	keys  map[string]bool
+	etags map[string]string
 }
 
 type localCandidate struct {
@@ -119,49 +118,138 @@ func localCandidatesForBatch(eff EffectiveSettings, imagesDir string, batch []Sy
 	return candidates, res, candidateKeys
 }
 
-func listRemoteKeys(
-	ctx context.Context,
-	client S3Client,
-	bucket, prefix string,
-	candidateKeys map[string]bool,
-	fallbackThreshold int,
-) (remoteKeyLookup, error) {
-	lookup := remoteKeyLookup{
-		keys:  make(map[string]bool),
-		etags: make(map[string]string),
-	}
-	scanned := 0
-	token := ""
+// remoteListSession amortizes one full prefix listing across a full
+// reconcile's batches (P2-3). The store streams batches in ascending filename
+// order (ORDER BY filename with a filename cursor) and S3 listings are
+// ascending too, so one shared cursor walks the remote listing once instead
+// of every batch re-listing the whole prefix from the first page.
+type remoteListSession struct {
+	client    S3Client
+	bucket    string
+	prefix    string
+	threshold int
+
+	buffer  []ListedObject
+	token   string
+	done    bool
+	scanned int
+	// listDenied latches a permission-denied listing: later batches fall
+	// back to bounded HEADs instead of re-probing LIST each time.
+	listDenied bool
+}
+
+// fill advances the shared listing until the buffer holds at least one key
+// at or after minKey (or the listing is exhausted). Keys below minKey can
+// never match this or a later batch — batch filenames strictly increase — so
+// buffered pages ahead of the batch are dropped as they are passed.
+func (s *remoteListSession) fill(ctx context.Context, minKey string) error {
 	for {
-		page, err := client.ListObjectsV2(ctx, bucket, prefix, token, 1000)
+		for len(s.buffer) > 0 && s.buffer[0].Key < minKey {
+			s.buffer = s.buffer[1:]
+		}
+		if len(s.buffer) > 0 || s.done {
+			return nil
+		}
+		page, err := s.client.ListObjectsV2(ctx, s.bucket, s.prefix, s.token, 1000)
 		if err != nil {
+			return err
+		}
+		s.scanned += len(page.Objects)
+		s.buffer = append(s.buffer, page.Objects...)
+		s.token = page.NextContinuationToken
+		s.done = !page.IsTruncated || page.NextContinuationToken == ""
+	}
+}
+
+// lookupForBatch resolves one batch's candidate keys through the shared
+// listing. Because listing pages arrive in key order, keys left unresolved
+// once the cursor passes the batch's max key genuinely do not exist remotely
+// — the previous per-batch re-list could not tell absence from an unscanned
+// page and fell back to a HEAD per key.
+func (s *remoteListSession) lookupForBatch(
+	ctx context.Context,
+	candidateKeys map[string]bool,
+	concurrency int,
+) (remoteKeyLookup, error) {
+	if len(candidateKeys) == 0 {
+		return remoteKeyLookup{keys: map[string]bool{}}, nil
+	}
+	if s.listDenied {
+		return headRemoteKeys(ctx, s.client, s.bucket, candidateKeys, concurrency)
+	}
+	minKey, maxKey := "", ""
+	for k := range candidateKeys {
+		if minKey == "" || k < minKey {
+			minKey = k
+		}
+		if k > maxKey {
+			maxKey = k
+		}
+	}
+	lookup := remoteKeyLookup{
+		keys:  make(map[string]bool, len(candidateKeys)),
+		etags: make(map[string]string, len(candidateKeys)),
+	}
+	scannedAtStart := s.scanned
+	thresholdHit := false
+	for {
+		if err := s.fill(ctx, minKey); err != nil {
+			if isListingPermissionError(err) {
+				s.listDenied = true
+				return headRemoteKeys(ctx, s.client, s.bucket, candidateKeys, concurrency)
+			}
 			return lookup, err
 		}
-		for _, item := range page.Objects {
-			if item.Key == "" {
-				continue
-			}
-			scanned++
-			if candidateKeys[item.Key] {
-				lookup.keys[item.Key] = true
-				if item.ETag != "" {
-					lookup.etags[item.Key] = item.ETag
-				}
-				if len(lookup.keys) == len(candidateKeys) {
-					return lookup, nil
-				}
-			}
-			if scanned >= fallbackThreshold {
-				lookup.useHeadFallback = true
-				return lookup, nil
-			}
-		}
-		if !page.IsTruncated || page.NextContinuationToken == "" {
+		if len(s.buffer) == 0 || s.buffer[0].Key > maxKey {
+			// The cursor passed the batch range: unresolved candidates are
+			// genuinely absent.
 			break
 		}
-		token = page.NextContinuationToken
+		for len(s.buffer) > 0 && s.buffer[0].Key <= maxKey {
+			obj := s.buffer[0]
+			s.buffer = s.buffer[1:]
+			if candidateKeys[obj.Key] {
+				lookup.keys[obj.Key] = true
+				if obj.ETag != "" {
+					lookup.etags[obj.Key] = obj.ETag
+				}
+			}
+		}
+		if s.done && len(s.buffer) == 0 {
+			break
+		}
+		if !s.done && s.scanned-scannedAtStart >= s.threshold {
+			// Bounded fallback: this batch's range spans a huge remote set,
+			// so HEAD the unresolved keys instead of listing onward.
+			thresholdHit = true
+			break
+		}
+	}
+	if thresholdHit {
+		unresolved := make(map[string]bool)
+		for k := range candidateKeys {
+			if !lookup.keys[k] {
+				unresolved[k] = true
+			}
+		}
+		if len(unresolved) > 0 {
+			resolved, err := headRemoteKeys(ctx, s.client, s.bucket, unresolved, concurrency)
+			if err != nil {
+				return lookup, err
+			}
+			for k, v := range resolved.keys {
+				lookup.keys[k] = v
+			}
+			for k, v := range resolved.etags {
+				lookup.etags[k] = v
+			}
+		}
 	}
 	return lookup, nil
+}
+
+func isListingPermissionError(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "HTTP 403")
 }
 
 func headRemoteKeys(
@@ -211,49 +299,6 @@ func headRemoteKeys(
 	if err := eg.Wait(); err != nil {
 		return remoteKeyLookup{}, err
 	}
-	return lookup, nil
-}
-
-func remoteKeyLookupForBatch(
-	ctx context.Context,
-	client S3Client,
-	bucket, keyPrefix string,
-	candidateKeys map[string]bool,
-	concurrency int,
-	fullReconcile bool,
-) (remoteKeyLookup, error) {
-	if len(candidateKeys) == 0 {
-		return remoteKeyLookup{keys: map[string]bool{}}, nil
-	}
-	if !fullReconcile || len(candidateKeys) <= RemoteHeadLookupThreshold {
-		return headRemoteKeys(ctx, client, bucket, candidateKeys, concurrency)
-	}
-	lookup, err := listRemoteKeys(ctx, client, bucket, keyPrefix, candidateKeys, RemoteListingFallbackThreshold)
-	if err != nil {
-		return lookup, err
-	}
-	if !lookup.useHeadFallback {
-		return lookup, nil
-	}
-	unresolved := make(map[string]bool)
-	for k := range candidateKeys {
-		if !lookup.keys[k] {
-			unresolved[k] = true
-		}
-	}
-	if len(unresolved) > 0 {
-		resolved, err := headRemoteKeys(ctx, client, bucket, unresolved, concurrency)
-		if err != nil {
-			return lookup, err
-		}
-		for k := range resolved.keys {
-			lookup.keys[k] = true
-		}
-		for k, v := range resolved.etags {
-			lookup.etags[k] = v
-		}
-	}
-	lookup.useHeadFallback = false
 	return lookup, nil
 }
 
@@ -332,6 +377,19 @@ func SyncGalleryToR2(
 		publishSnapshot(res, stage, message, lastFilename)
 	}
 
+	// P2-3: full reconcile shares one listing cursor across batches; the
+	// previous per-batch re-list turned a 100k-file sync into one full
+	// remote listing per 500-file batch.
+	var listing *remoteListSession
+	if opts.FullReconcile {
+		listing = &remoteListSession{
+			client:    client,
+			bucket:    eff.BucketName,
+			prefix:    eff.KeyPrefix,
+			threshold: RemoteListingFallbackThreshold,
+		}
+	}
+
 	publish("preparing", "Preparing local gallery candidates", "")
 
 	for batch := range batches {
@@ -352,7 +410,12 @@ func SyncGalleryToR2(
 		}
 
 		publish("listing_remote", "Checking existing R2 objects", "")
-		remoteKeys, err := remoteKeyLookupForBatch(ctx, client, eff.BucketName, eff.KeyPrefix, candidateKeys, concurrency, opts.FullReconcile)
+		var remoteKeys remoteKeyLookup
+		if listing != nil {
+			remoteKeys, err = listing.lookupForBatch(ctx, candidateKeys, concurrency)
+		} else {
+			remoteKeys, err = headRemoteKeys(ctx, client, eff.BucketName, candidateKeys, concurrency)
+		}
 		if err != nil {
 			return res, err
 		}

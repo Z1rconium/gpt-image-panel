@@ -9,6 +9,8 @@ import (
 	"sync"
 
 	"github.com/klauspost/compress/gzip"
+
+	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/httpnegotiate"
 )
 
 const DefaultGZipMinimumSize = 1024
@@ -265,7 +267,11 @@ func TextOnlyGZip(minimumSize int) func(http.Handler) http.Handler {
 	}
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if isGZipBypassPath(r.URL.Path) || !strings.Contains(r.Header.Get("Accept-Encoding"), "gzip") {
+			// P2-3: shared quality-aware parsing replaces the substring
+			// check, so `gzip;q=0`, casing and wildcard headers agree with
+			// the static router's negotiation.
+			_, ok := httpnegotiate.AcceptableEncodings(r.Header.Get("Accept-Encoding"))
+			if isGZipBypassPath(r.URL.Path) || !ok {
 				next.ServeHTTP(w, r)
 				return
 			}

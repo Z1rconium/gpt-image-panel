@@ -23,6 +23,7 @@ import (
 
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/api/middleware"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/config"
+	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/httpnegotiate"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/utils"
 )
 
@@ -408,60 +409,10 @@ func (s *StaticHandler) useEmbedded(cfg *config.Config) bool {
 }
 
 func parseAcceptedEncodings(header string) (br, gzip bool) {
-	// Single pass with sub-slicing: Accept-Encoding parsing runs for every
-	// precompressed asset request, and strings.Split allocated a slice per comma
-	// part plus one per parameter.
-	for rest := header; rest != ""; {
-		var part string
-		if idx := strings.IndexByte(rest, ','); idx >= 0 {
-			part, rest = rest[:idx], rest[idx+1:]
-		} else {
-			part, rest = rest, ""
-		}
-		part = strings.TrimSpace(part)
-		if part == "" {
-			continue
-		}
-		enc, params := part, ""
-		hasParams := false
-		if idx := strings.IndexByte(part, ';'); idx >= 0 {
-			enc, params, hasParams = part[:idx], part[idx+1:], true
-		}
-		enc = strings.ToLower(strings.TrimSpace(enc))
-		q := 1.0
-		if hasParams {
-			for {
-				var param string
-				if idx := strings.IndexByte(params, ';'); idx >= 0 {
-					param, params = params[:idx], params[idx+1:]
-				} else {
-					param, params = params, ""
-				}
-				k, v, ok := strings.Cut(strings.TrimSpace(param), "=")
-				if ok && strings.ToLower(strings.TrimSpace(k)) == "q" {
-					parsed, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
-					if err != nil {
-						q = 0
-					} else {
-						q = parsed
-					}
-				}
-				if params == "" {
-					break
-				}
-			}
-		}
-		if q <= 0 {
-			continue
-		}
-		switch enc {
-		case "br":
-			br = true
-		case "gzip":
-			gzip = true
-		}
-	}
-	return br, gzip
+	// P2-3: the shared quality-aware parser replaces the local variant so
+	// the precompressed-asset negotiation and the gzip middleware agree on
+	// q values, casing, x-gzip and wildcard handling.
+	return httpnegotiate.AcceptableEncodings(header)
 }
 
 func appendVaryHeader(h http.Header, token string) {

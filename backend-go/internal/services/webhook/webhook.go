@@ -18,6 +18,7 @@ import (
 
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/config"
 	domainerr "github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/errors"
+	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/observability"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/redaction"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/utils"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/validators"
@@ -28,6 +29,12 @@ import (
 const (
 	UserAgent               = "gpt-image-panel-webhook"
 	webhookResponseMaxBytes = 64 * 1024
+	// P2-3: bounded work queue replaces one goroutine per delivery, which
+	// let a burst of terminal transitions spawn hundreds of concurrent
+	// deliveries. Workers share one queue; overflow drops the one-shot
+	// delivery (its row was already popped) and is counted.
+	webhookQueueCapacity = 1024
+	webhookQueueWorkers  = 8
 )
 
 var allowedWebhookFields = map[string]bool{
@@ -61,23 +68,62 @@ var allowedWebhookFields = map[string]bool{
 	"error":              true,
 }
 
+// webhookJob is one queued delivery.
+type webhookJob struct {
+	webhookURL string
+	job        generation.GenerateJobStatus
+}
+
 // Service delivers signed one-shot image job completion webhooks and tracks background tasks.
 type Service struct {
 	cfgStore *config.Store
 	pool     *httpx.ClientPool
 	logger   *slog.Logger
+	metrics  *observability.MetricsStore
 	wg       sync.WaitGroup
 	stopCtx  context.Context
 	stopFn   context.CancelFunc
+
+	queueOnce sync.Once
+	queue     chan webhookJob
+}
+
+// startQueue lazily builds the bounded queue and its worker pool on the
+// first async delivery.
+func (s *Service) startQueue() {
+	s.queueOnce.Do(func() {
+		s.queue = make(chan webhookJob, webhookQueueCapacity)
+		for i := 0; i < webhookQueueWorkers; i++ {
+			s.wg.Add(1)
+			go func() {
+				defer s.wg.Done()
+				for {
+					select {
+					case j := <-s.queue:
+						s.Deliver(s.stopCtx, j.webhookURL, j.job)
+						continue
+					default:
+					}
+					select {
+					case j := <-s.queue:
+						s.Deliver(s.stopCtx, j.webhookURL, j.job)
+					case <-s.stopCtx.Done():
+						return
+					}
+				}
+			}()
+		}
+	})
 }
 
 // NewService constructs a webhook Service.
-func NewService(cfgStore *config.Store, pool *httpx.ClientPool, logger *slog.Logger) *Service {
+func NewService(cfgStore *config.Store, pool *httpx.ClientPool, logger *slog.Logger, metrics *observability.MetricsStore) *Service {
 	stopCtx, stopFn := context.WithCancel(context.Background())
 	return &Service{
 		cfgStore: cfgStore,
 		pool:     pool,
 		logger:   logger,
+		metrics:  metrics,
 		stopCtx:  stopCtx,
 		stopFn:   stopFn,
 	}
@@ -142,17 +188,26 @@ func SignWebhookBody(secret string, body []byte, timestamp string) string {
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
-// DeliverAsync launches a tracked background webhook delivery. The delivery
+// DeliverAsync enqueues a tracked background webhook delivery. The delivery
 // stops retrying once Shutdown cancels the service context.
 func (s *Service) DeliverAsync(webhookURL string, job generation.GenerateJobStatus) {
 	if strings.TrimSpace(webhookURL) == "" {
 		return
 	}
-	s.wg.Add(1)
-	go func() {
-		defer s.wg.Done()
-		s.Deliver(s.stopCtx, webhookURL, job)
-	}()
+	s.startQueue()
+	select {
+	case s.queue <- webhookJob{webhookURL: webhookURL, job: job}:
+	default:
+		// Bounded-queue overflow: the delivery is one-shot (its queued row
+		// was already popped before this call), so it is dropped and
+		// counted instead of blocking the terminal publisher.
+		if s.metrics != nil {
+			s.metrics.Increment("webhook.queue_dropped", 1)
+		}
+		if s.logger != nil {
+			s.logger.Warn("Webhook queue overflow; delivery dropped", slog.String("job_id", job.JobID))
+		}
+	}
 }
 
 // Shutdown cancels in-flight webhook deliveries and waits for them to stop
@@ -170,6 +225,13 @@ func (s *Service) Shutdown(ctx context.Context) {
 	case <-ctx.Done():
 		// Deliveries that ignore cancellation (e.g. blocked in DNS) keep
 		// running in the background; do not block shutdown on them.
+	}
+	// Whatever is still queued after the drain budget is dropped and
+	// counted: workers exit with the stop context.
+	if s.queue != nil {
+		if n := len(s.queue); n > 0 && s.metrics != nil {
+			s.metrics.Increment("webhook.queue_dropped", int64(n))
+		}
 	}
 }
 

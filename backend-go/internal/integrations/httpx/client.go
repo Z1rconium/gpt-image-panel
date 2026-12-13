@@ -100,8 +100,8 @@ type ClientPool struct {
 	testOrigins       []string
 	nowFn             func() time.Time
 	mu                sync.RWMutex
-	clients           map[poolKey]*http.Client
-	trKeys            map[transportKey]*http.Transport
+	clients           map[poolKey]*clientEntry
+	trKeys            map[transportKey]*transportEntry
 	dnsMu             sync.RWMutex
 	dnsCache          map[string]dnsCacheEntry
 	dnsSF             singleflight.Group
@@ -112,13 +112,60 @@ type transportKey struct {
 	socks5Proxy string
 }
 
+// clientEntry pairs a pooled client with the pool settings it was built
+// from, so hot-reloaded timeout or connection-limit changes rebuild only the
+// affected entries (P2-3). Get previously read the construction-time config
+// snapshot forever.
+type clientEntry struct {
+	client   *http.Client
+	poolSpec poolSpec
+}
+
+// transportEntry pairs one shared transport with the spec it was built from,
+// so a stale-spec transport is rebuilt exactly once per config change while
+// disableRedirects variants keep sharing it.
+type transportEntry struct {
+	tr   *http.Transport
+	spec poolSpec
+}
+
+// poolSpec captures every config input that shapes the transport and client
+// for one poolKey; comparable so staleness detection is one ==.
+type poolSpec struct {
+	total        time.Duration
+	dial         time.Duration
+	responseHead time.Duration
+	maxPerHost   int
+	maxConns     int
+}
+
+func poolSpecFor(kind string, cfg *config.Config) poolSpec {
+	spec := timeoutSpecFor(kind, cfg)
+	maxPerHost, maxConns := 16, 64
+	if cfg != nil {
+		if cfg.AiohttpConnectionLimitHost > 0 {
+			maxPerHost = cfg.AiohttpConnectionLimitHost
+		}
+		if cfg.AiohttpConnectionLimit > 0 {
+			maxConns = cfg.AiohttpConnectionLimit
+		}
+	}
+	return poolSpec{
+		total:        spec.Total,
+		dial:         spec.Dial,
+		responseHead: spec.ResponseHeader,
+		maxPerHost:   maxPerHost,
+		maxConns:     maxConns,
+	}
+}
+
 // NewClientPool creates a ClientPool configured from cfg and optional PoolOptions.
 func NewClientPool(cfg *config.Config, opts ...PoolOption) *ClientPool {
 	p := &ClientPool{
 		cfg:      cfg,
 		nowFn:    time.Now,
-		clients:  make(map[poolKey]*http.Client),
-		trKeys:   make(map[transportKey]*http.Transport),
+		clients:  make(map[poolKey]*clientEntry),
+		trKeys:   make(map[transportKey]*transportEntry),
 		dnsCache: make(map[string]dnsCacheEntry),
 	}
 	for _, opt := range opts {
@@ -217,61 +264,91 @@ func (p *ClientPool) resolveForValidation(ctx context.Context, host string) ([]s
 	}
 	p.dnsMu.RUnlock()
 
-	val, err, _ := p.dnsSF.Do(key, func() (any, error) {
-		rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer cancel()
+	// P2-3: waiters watch their own ctx instead of the shared lookup's —
+	// the previous synchronous singleflight.Do made a 10ms caller wait out
+	// the full 120ms lookup of the first requester. The shared lookup keeps
+	// its own 5s bound; a cancelled caller no longer stalls on it.
+	type dnsResult struct {
+		ips []string
+		err error
+	}
+	resCh := make(chan dnsResult, 1)
+	go func() {
+		val, err, _ := p.dnsSF.Do(key, func() (any, error) {
+			rctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
 
-		lookupFn := p.lookupIPAddr
-		if lookupFn == nil {
-			lookupFn = func(c context.Context, h string) ([]net.IPAddr, error) {
-				return net.DefaultResolver.LookupIPAddr(c, h)
+			lookupFn := p.lookupIPAddr
+			if lookupFn == nil {
+				lookupFn = func(c context.Context, h string) ([]net.IPAddr, error) {
+					return net.DefaultResolver.LookupIPAddr(c, h)
+				}
 			}
-		}
-		addrs, err := lookupFn(rctx, host)
+			addrs, err := lookupFn(rctx, host)
+			if err != nil {
+				return nil, err
+			}
+			ips := make([]string, 0, len(addrs))
+			allPublic := len(addrs) > 0
+			for _, a := range addrs {
+				ipStr := a.IP.String()
+				ips = append(ips, ipStr)
+				if validators.IsPrivateIP(ipStr) {
+					allPublic = false
+				}
+			}
+			// Only cache positive public DNS results so errors and private-IP SSRF rejections re-resolve.
+			if allPublic {
+				exp := p.now().Add(dnsValidationCacheTTL)
+				p.dnsMu.Lock()
+				if len(p.dnsCache) >= dnsValidationCacheMaxEntries {
+					// Evict a random quarter instead of clearing everything: a
+					// full clear dumps the whole hot set on one overflow.
+					drop := dnsValidationCacheMaxEntries / 4
+					if drop < 1 {
+						drop = 1
+					}
+					dropped := 0
+					for k := range p.dnsCache {
+						if dropped >= drop {
+							break
+						}
+						delete(p.dnsCache, k)
+						dropped++
+					}
+				}
+				p.dnsCache[key] = dnsCacheEntry{ips: ips, expiresAt: exp}
+				p.dnsMu.Unlock()
+			}
+			return ips, nil
+		})
 		if err != nil {
+			resCh <- dnsResult{err: err}
+			return
+		}
+		resCh <- dnsResult{ips: val.([]string)}
+	}()
+
+	select {
+	case res := <-resCh:
+		if res.err != nil {
+			return nil, res.err
+		}
+		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		ips := make([]string, 0, len(addrs))
-		allPublic := len(addrs) > 0
-		for _, a := range addrs {
-			ipStr := a.IP.String()
-			ips = append(ips, ipStr)
-			if validators.IsPrivateIP(ipStr) {
-				allPublic = false
-			}
+		return res.ips, nil
+	case <-ctx.Done():
+		// Second cache check: the shared lookup may have landed while this
+		// caller's deadline expired, and a later caller can still use it.
+		p.dnsMu.RLock()
+		if entry, ok := p.dnsCache[key]; ok && p.now().Before(entry.expiresAt) {
+			p.dnsMu.RUnlock()
+			return entry.ips, nil
 		}
-		// Only cache positive public DNS results so errors and private-IP SSRF rejections re-resolve.
-		if allPublic {
-			exp := p.now().Add(dnsValidationCacheTTL)
-			p.dnsMu.Lock()
-			if len(p.dnsCache) >= dnsValidationCacheMaxEntries {
-				// Evict a random quarter instead of clearing everything: a
-				// full clear dumps the whole hot set on one overflow.
-				drop := dnsValidationCacheMaxEntries / 4
-				if drop < 1 {
-					drop = 1
-				}
-				dropped := 0
-				for k := range p.dnsCache {
-					if dropped >= drop {
-						break
-					}
-					delete(p.dnsCache, k)
-					dropped++
-				}
-			}
-			p.dnsCache[key] = dnsCacheEntry{ips: ips, expiresAt: exp}
-			p.dnsMu.Unlock()
-		}
-		return ips, nil
-	})
-	if err != nil {
-		return nil, err
+		p.dnsMu.RUnlock()
+		return nil, ctx.Err()
 	}
-	if err := ctx.Err(); err != nil {
-		return nil, err
-	}
-	return val.([]string), nil
 }
 
 func (p *ClientPool) validatorLookupFn() func(context.Context, string) ([]string, error) {
@@ -379,38 +456,47 @@ func (p *ClientPool) Get(timeoutKind, socks5Proxy string, disableRedirects bool)
 	cKey := poolKey{kind: timeoutKind, socks5Proxy: proxyKey, disableRedirects: disableRedirects}
 	tKey := transportKey{kind: timeoutKind, socks5Proxy: proxyKey}
 
+	// Only effective timeout/limit inputs rebuild a pooled client; unrelated
+	// config reloads keep the existing transport and its in-flight
+	// connections. The construction-time snapshot no longer pins specs:
+	// currentCfg() wins, matching the transports built after a reload.
+	want := poolSpecFor(timeoutKind, p.currentCfg())
+
 	p.mu.RLock()
-	if c, ok := p.clients[cKey]; ok {
+	if entry, ok := p.clients[cKey]; ok && entry.poolSpec == want {
 		p.mu.RUnlock()
-		return c, nil
+		return entry.client, nil
 	}
 	p.mu.RUnlock()
 
 	p.mu.Lock()
-	if c, ok := p.clients[cKey]; ok {
+	if entry, ok := p.clients[cKey]; ok && entry.poolSpec == want {
 		p.mu.Unlock()
-		return c, nil
+		return entry.client, nil
 	}
 
 	var retired []*http.Transport
-	tr, ok := p.trKeys[tKey]
-	spec := timeoutSpecFor(timeoutKind, p.cfg)
-	if !ok {
-		maxPerHost := 16
-		maxConns := 64
-		if p.cfg != nil {
-			if p.cfg.AiohttpConnectionLimitHost > 0 {
-				maxPerHost = p.cfg.AiohttpConnectionLimitHost
-			}
-			if p.cfg.AiohttpConnectionLimit > 0 {
-				maxConns = p.cfg.AiohttpConnectionLimit
+	trEntry, ok := p.trKeys[tKey]
+	var tr *http.Transport
+	if ok && trEntry.spec != want {
+		// The cached transport was built for a different spec: rebuild it
+		// and retire the old one after unlocking. In-flight requests keep
+		// running; only idle connections close.
+		retired = append(retired, trEntry.tr)
+		delete(p.trKeys, tKey)
+		for ck := range p.clients {
+			if ck.kind == timeoutKind && ck.socks5Proxy == proxyKey {
+				delete(p.clients, ck)
 			}
 		}
+		trEntry = nil
+	}
+	if trEntry == nil {
 		tr, err = newSafeTransport(TransportOptions{
-			MaxConnsPerHost:       maxPerHost,
-			MaxConns:              maxConns,
-			DialTimeout:           spec.Dial,
-			ResponseHeaderTimeout: spec.ResponseHeader,
+			MaxConnsPerHost:       want.maxPerHost,
+			MaxConns:              want.maxConns,
+			DialTimeout:           want.dial,
+			ResponseHeaderTimeout: want.responseHead,
 			SOCKS5ProxyURL:        proxyKey,
 			AllowLoopbackTest:     p.allowLoopbackTest,
 			LookupIPAddr:          p.lookupIPAddr,
@@ -421,9 +507,9 @@ func (p *ClientPool) Get(timeoutKind, socks5Proxy string, disableRedirects bool)
 		}
 		// shortcut: retains 1 active SOCKS5 proxy per timeoutKind (global proxy setting); upgrade to bounded LRU if per-preset proxies are added.
 		if proxyKey != "" {
-			for k, oldTr := range p.trKeys {
+			for k, oldTrEntry := range p.trKeys {
 				if k.kind == timeoutKind && k.socks5Proxy != "" && k.socks5Proxy != proxyKey {
-					retired = append(retired, oldTr)
+					retired = append(retired, oldTrEntry.tr)
 					delete(p.trKeys, k)
 					for ck := range p.clients {
 						if ck.kind == timeoutKind && ck.socks5Proxy == k.socks5Proxy {
@@ -433,19 +519,21 @@ func (p *ClientPool) Get(timeoutKind, socks5Proxy string, disableRedirects bool)
 				}
 			}
 		}
-		p.trKeys[tKey] = tr
+		p.trKeys[tKey] = &transportEntry{tr: tr, spec: want}
+	} else {
+		tr = trEntry.tr
 	}
 
 	client := &http.Client{
 		Transport: tr,
-		Timeout:   spec.Total,
+		Timeout:   want.total,
 	}
 	if disableRedirects {
 		client.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
 			return http.ErrUseLastResponse
 		}
 	}
-	p.clients[cKey] = client
+	p.clients[cKey] = &clientEntry{client: client, poolSpec: want}
 	p.mu.Unlock()
 
 	for _, oldTr := range retired {
@@ -458,8 +546,8 @@ func (p *ClientPool) Get(timeoutKind, socks5Proxy string, disableRedirects bool)
 func (p *ClientPool) Close() {
 	p.mu.Lock()
 	transports := make([]*http.Transport, 0, len(p.trKeys))
-	for _, tr := range p.trKeys {
-		transports = append(transports, tr)
+	for _, trEntry := range p.trKeys {
+		transports = append(transports, trEntry.tr)
 	}
 	clear(p.trKeys)
 	clear(p.clients)
