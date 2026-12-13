@@ -182,8 +182,16 @@ func headRemoteKeys(
 	eg, gCtx := errgroup.WithContext(ctx)
 	eg.SetLimit(concurrency)
 	for key := range candidateKeys {
+		// Stop enqueueing once the group failed: queued calls would still fire
+		// HEAD requests against a remote that already reported an error.
+		if gCtx.Err() != nil {
+			break
+		}
 		k := key
 		eg.Go(func() error {
+			if gCtx.Err() != nil {
+				return gCtx.Err()
+			}
 			etag, err := client.HeadObject(gCtx, bucket, k)
 			if errors.Is(err, ErrObjectNotFound) {
 				return nil
@@ -370,8 +378,16 @@ func SyncGalleryToR2(
 		eg.SetLimit(concurrency)
 
 		for _, c := range candidates {
+			// Stop enqueueing uploads once the group is cancelled: the queue
+			// slots would otherwise keep workers issuing PUTs for a dead sync.
+			if gCtx.Err() != nil {
+				break
+			}
 			cand := c
 			eg.Go(func() error {
+				if gCtx.Err() != nil {
+					return gCtx.Err()
+				}
 				var outcome candidateOutcome
 				mu.Lock()
 				alreadyRemote := remoteKeys.keys[cand.key]
@@ -413,7 +429,11 @@ func SyncGalleryToR2(
 					})
 				} else {
 					res.FailedCount++
-					errorsList = append(errorsList, outcome.candidate.filename+": "+outcome.errMsg)
+					// Keep only the samples shown in the final error; the
+					// total count is carried by res.FailedCount.
+					if len(errorsList) < maxSyncErrorSamples {
+						errorsList = append(errorsList, outcome.candidate.filename+": "+outcome.errMsg)
+					}
 				}
 				res.ComparedCount++
 				snap := res
@@ -424,6 +444,11 @@ func SyncGalleryToR2(
 		}
 		if err := eg.Wait(); err != nil {
 			return res, err
+		}
+		if ctx.Err() != nil {
+			// The enqueue loop above may have stopped early on cancellation;
+			// never report such a batch (or the whole sync) as completed.
+			return res, ctx.Err()
 		}
 
 		publish("checkpoint", "Checkpoint after "+candidates[len(candidates)-1].filename, candidates[len(candidates)-1].filename)
@@ -440,13 +465,13 @@ func SyncGalleryToR2(
 
 	if res.FailedCount > 0 {
 		sample := errorsList
-		more := ""
-		if len(sample) > 3 {
-			more = fmt.Sprintf("; %d more", len(sample)-3)
-			sample = sample[:3]
+		more := res.FailedCount - int64(len(sample))
+		if more > 0 {
+			suffix := fmt.Sprintf("; %d more", more)
+			sample = append(append([]string{}, sample...), suffix)
 		}
 		return res, &SyncError{
-			Message: fmt.Sprintf("R2 sync failed for %d image(s): %s%s", res.FailedCount, strings.Join(sample, "; "), more),
+			Message: fmt.Sprintf("R2 sync failed for %d image(s): %s", res.FailedCount, strings.Join(sample, "; ")),
 			Result:  res,
 		}
 	}

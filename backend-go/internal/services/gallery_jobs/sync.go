@@ -134,7 +134,6 @@ func (s *Service) RunSyncJob(ctx context.Context, job *coordination.GalleryJob, 
 	})
 
 	var syncRes r2.SyncResult
-	var syncErr error
 	eg.Go(func() error {
 		// publishSnapshot in r2.SyncGalleryToR2 runs on concurrent upload
 		// workers, so ProgressCB may be invoked concurrently; the resume cursor
@@ -179,30 +178,23 @@ func (s *Service) RunSyncJob(ctx context.Context, job *coordination.GalleryJob, 
 				throttler.Emit(u, stageStr == "checkpoint" || stageStr == "preparing" || stageStr == "listing_remote")
 			},
 		}
-		syncRes, syncErr = r2.SyncGalleryToR2(gCtx, cfg, rawSettings, entriesCh, opts)
-		return nil
+		var err error
+		syncRes, err = r2.SyncGalleryToR2(gCtx, cfg, rawSettings, entriesCh, opts)
+		// Returning the raw error lets the errgroup cancel the producers:
+		// swallowing it here left them blocked on the full batch channels and
+		// the job running until an external cancel (P0-4).
+		return err
 	})
 
 	if err := eg.Wait(); err != nil {
 		if isContextError(err) {
 			return err
 		}
-		errMsg := s.redactError(err)
-		s.updateAndPublish(ctx, job.JobID, s.TerminalUpdate("error", "error", "R2 gallery sync failed", &errMsg, map[string]any{
-			"payload": payload,
-		}), leaseOwner, "fail_gallery_sync_job")
-		return nil
-	}
-
-	if syncErr != nil {
-		if isContextError(syncErr) {
-			return syncErr
-		}
 		var r2SyncErr *r2.SyncError
-		if errors.As(syncErr, &r2SyncErr) {
+		if errors.As(err, &r2SyncErr) {
 			syncRes = r2SyncErr.Result
 		}
-		errMsg := s.redactError(syncErr)
+		errMsg := s.redactError(err)
 		s.updateAndPublish(ctx, job.JobID, s.TerminalUpdate("error", "error", "R2 gallery sync failed", &errMsg, map[string]any{
 			"total_count":            syncRes.TotalCount,
 			"compared_count":         syncRes.ComparedCount,

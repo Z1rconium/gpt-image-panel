@@ -101,6 +101,7 @@ func RemoveChromaBackground(imageBytes []byte, mode string, maxPixels int64) ([]
 		curr, next = next, curr
 	}
 	if removed < max(1, int(float64(w*h)*0.02)) {
+		releasePooledBytes(visited, visitedPooled)
 		return imageBytes, "not_detected", nil
 	}
 

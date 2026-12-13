@@ -16,6 +16,14 @@ type progressResult struct {
 	err error
 }
 
+// progressKey fences batched updates per claim: two leases of the same unit
+// must never share a SQL statement or a result slot (P0-3), or a stale owner
+// would receive the current owner's success and misread its lease as alive.
+type progressKey struct {
+	UnitID     string
+	ClaimToken string
+}
+
 type progressReq struct {
 	item    ProgressBatchItem
 	waiters []chan progressResult
@@ -29,7 +37,7 @@ type ProgressBatcher struct {
 
 	mu      sync.Mutex
 	pending []*progressReq
-	index   map[string]int
+	index   map[progressKey]int
 	running bool
 	wakeCh  chan struct{}
 }
@@ -46,9 +54,24 @@ func NewProgressBatcher(store *Store, window time.Duration, maxBatch int) *Progr
 		store:    store,
 		window:   window,
 		maxBatch: maxBatch,
-		index:    make(map[string]int),
+		index:    make(map[progressKey]int),
 		wakeCh:   make(chan struct{}, 1),
 	}
+}
+
+// mergeClaimExpiry keeps the later of two valid claim expiries so a merged
+// update never shortens a lease extension that is still pending in the batch.
+func mergeClaimExpiry(oldVal, newVal *string) *string {
+	if oldVal == nil {
+		return newVal
+	}
+	if newVal == nil {
+		return oldVal
+	}
+	if *newVal > *oldVal {
+		return newVal
+	}
+	return oldVal
 }
 
 // Submit enqueues a progress update and waits for its group-committed result.
@@ -59,12 +82,16 @@ func (b *ProgressBatcher) Submit(ctx context.Context, item ProgressBatchItem) (*
 	resCh := make(chan progressResult, 1)
 
 	b.mu.Lock()
-	if idx, exists := b.index[item.UnitID]; exists {
+	key := progressKey{UnitID: item.UnitID, ClaimToken: item.ClaimToken}
+	if idx, exists := b.index[key]; exists {
 		req := b.pending[idx]
+		// Same claim token: only the latest progress is written, but a pending
+		// lease extension must survive a later extension-free update.
+		item.ClaimExpiresAt = mergeClaimExpiry(req.item.ClaimExpiresAt, item.ClaimExpiresAt)
 		req.item = item
 		req.waiters = append(req.waiters, resCh)
 	} else {
-		b.index[item.UnitID] = len(b.pending)
+		b.index[key] = len(b.pending)
 		b.pending = append(b.pending, &progressReq{
 			item:    item,
 			waiters: []chan progressResult{resCh},
@@ -84,6 +111,9 @@ func (b *ProgressBatcher) Submit(ctx context.Context, item ProgressBatchItem) (*
 		}
 	}
 
+	// An early ctx return leaves the fenced item queued; the SQL claim_token
+	// filter still prevents a request that lost ownership from renewing, and
+	// the buffered result channel keeps the flush from blocking.
 	select {
 	case res := <-resCh:
 		return res.rec, res.err
@@ -129,9 +159,19 @@ func (b *ProgressBatcher) runLoop() {
 			b.mu.Unlock()
 			return
 		}
-		batch := b.pending
+		// Take at most maxBatch entries per flush; anything left over stays
+		// queued and its index is rebuilt for the next window.
+		take := min(len(b.pending), b.maxBatch)
+		batch := b.pending[:take]
+		rest := b.pending[take:]
 		b.pending = nil
 		clear(b.index)
+		for i, req := range rest {
+			b.index[progressKey{UnitID: req.item.UnitID, ClaimToken: req.item.ClaimToken}] = i
+		}
+		if len(rest) > 0 {
+			b.pending = rest
+		}
 		b.mu.Unlock()
 
 		items := make([]ProgressBatchItem, len(batch))

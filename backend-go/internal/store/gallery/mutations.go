@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -768,6 +769,7 @@ func (s *Store) IterGalleryExportRows(ctx context.Context, filters *Filters, fn 
 }
 
 var (
+	galleryInsertSQL          = buildGalleryInsertSQL()
 	galleryUpsertSQL          = buildGalleryUpsertSQL()
 	galleryUpsertReturningSQL = galleryUpsertSQL + " RETURNING " + galleryColumnsSQL
 
@@ -787,24 +789,38 @@ var (
 	realGalleryCols = map[string]bool{"mask_coverage": true, "paste_back_scale": true}
 )
 
+// buildGalleryInsertSQL renders the fixed gallery_entries insert-only statement
+// once at init. Imports must never turn an ID collision into an update of a
+// row another entry already owns (P0-1).
+func buildGalleryInsertSQL() string {
+	colsSQL := strings.Join(allGalleryColumns, ", ")
+	phSQL := strings.Repeat("?,", len(allGalleryColumns)-1) + "?"
+	return `INSERT INTO gallery_entries (` + colsSQL + `) VALUES (` + phSQL + `)`
+}
+
 // buildGalleryUpsertSQL renders the fixed gallery_entries upsert once at init
 // instead of re-joining all 38 column names on every insert.
 func buildGalleryUpsertSQL() string {
-	colsSQL := strings.Join(allGalleryColumns, ", ")
-	phSQL := strings.Repeat("?,", len(allGalleryColumns)-1) + "?"
 	updParts := make([]string, 0, len(allGalleryColumns)-1)
 	for _, c := range allGalleryColumns {
 		if c != "id" {
 			updParts = append(updParts, c+" = excluded."+c)
 		}
 	}
-	return `INSERT INTO gallery_entries (` + colsSQL + `) VALUES (` + phSQL + `) ON CONFLICT(id) DO UPDATE SET ` + strings.Join(updParts, ", ")
+	return buildGalleryInsertSQL() + " ON CONFLICT(id) DO UPDATE SET " + strings.Join(updParts, ", ")
 }
 
 func dedupeFilename(fn string, used map[string]bool, nextSuffix map[string]int) string {
 	if !used[fn] {
 		return fn
 	}
+	return nextDedupeCandidate(fn, used, nextSuffix)
+}
+
+// nextDedupeCandidate picks the next free `base_N.ext` candidate for an
+// occupied name, continuing the counter dedupeFilename started for the same
+// original name so suffixes stay consecutive across retries.
+func nextDedupeCandidate(fn string, used map[string]bool, nextSuffix map[string]int) string {
 	ext := filepath.Ext(fn)
 	base := strings.TrimSuffix(fn, ext)
 	key := base + "\x00" + ext
@@ -819,8 +835,49 @@ func dedupeFilename(fn string, used map[string]bool, nextSuffix map[string]int) 
 	}
 }
 
+// publishFileNoReplace promotes a staged temp file to dest without ever
+// replacing an existing file: same-directory hard links are atomic, and a
+// create-only copy covers filesystems that refuse links. os.ErrExist means
+// dest is occupied and the caller must retry with a different name.
+func publishFileNoReplace(tmpPath, dest string) error {
+	linkErr := os.Link(tmpPath, dest)
+	if linkErr == nil {
+		_ = os.Remove(tmpPath)
+		return nil
+	}
+	if errors.Is(linkErr, os.ErrExist) {
+		return linkErr
+	}
+	// Link support can be missing on exotic filesystems; the create-only copy
+	// is equally atomic via O_EXCL. Genuine failures (ENOSPC, EACCES, ...)
+	// resurface through the copy error.
+	if copyErr := copyFileNoReplace(tmpPath, dest); copyErr != nil {
+		return errors.Join(linkErr, copyErr)
+	}
+	_ = os.Remove(tmpPath)
+	return nil
+}
+
+func copyFileNoReplace(tmpPath, dest string) error {
+	src, err := os.Open(tmpPath)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = src.Close() }()
+	dst, err := os.OpenFile(dest, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(dst, src); err != nil {
+		_ = dst.Close()
+		_ = os.Remove(dest)
+		return err
+	}
+	return dst.Close()
+}
+
 // ImportStagingDirName is the ImagesDir subdirectory where archive members are staged before
-// being renamed into place, so an interrupted import never leaves files in the gallery itself.
+// being published into place, so an interrupted import never leaves files in the gallery itself.
 const ImportStagingDirName = ".import-staging"
 
 // StaleImportStagingTTL bounds how long a staged member may survive without an import job.
@@ -958,6 +1015,9 @@ func (s *Store) importGalleryBatch(ctx context.Context, batch []ImportRecord, im
 		entry    map[string]any
 		tmpPath  string
 		filename string
+		// origName is the staged name before batch dedupe; suffix retries
+		// must keep keying their counter off it to stay consecutive.
+		origName string
 	}
 	var items []preparedItem
 	cleanup := func() {
@@ -1010,6 +1070,7 @@ func (s *Store) importGalleryBatch(ctx context.Context, batch []ImportRecord, im
 			entry:    norm,
 			tmpPath:  rec.TempPath,
 			filename: fnVal,
+			origName: fnVal,
 		})
 		batch[recIdx].TempPath = "" // staged file ownership moved into items
 	}
@@ -1096,18 +1157,36 @@ func (s *Store) importGalleryBatch(ctx context.Context, batch []ImportRecord, im
 	}
 
 	// Promote temp files onto target filenames outside the write transaction:
-	// rename latency (significant on NFS/network volumes) must not hold the
-	// single write lock. If the transaction below fails, promoted files become
-	// orphans that CleanupOrphanGalleryFiles reclaims by TTL.
-	for _, it := range items {
-		dest, ok := media.SafeImagePath(cfg.ImagesDir, it.filename)
+	// publish latency (significant on NFS/network volumes) must not hold the
+	// single write lock. Publication never replaces an existing file (P0-1):
+	// an occupied name keeps its original bytes and the import retries with
+	// the next free suffix, covering history rows, other batch members and
+	// concurrent publishers. If the transaction below fails, published files
+	// become orphans that CleanupOrphanGalleryFiles reclaims by TTL.
+	for i := range items {
+		dest, ok := media.SafeImagePath(cfg.ImagesDir, items[i].filename)
 		if !ok {
 			cleanup()
-			return 0, fmt.Errorf("invalid destination filename %s", it.filename)
+			return 0, fmt.Errorf("invalid destination filename %s", items[i].filename)
 		}
-		if err := os.Rename(it.tmpPath, dest); err != nil {
-			cleanup()
-			return 0, err
+		for {
+			perr := publishFileNoReplace(items[i].tmpPath, dest)
+			if perr == nil {
+				break
+			}
+			if !errors.Is(perr, os.ErrExist) {
+				cleanup()
+				return 0, perr
+			}
+			next := nextDedupeCandidate(items[i].origName, usedFNs, nextSuffix)
+			usedFNs[next] = true
+			items[i].filename = next
+			items[i].entry["filename"] = next
+			dest, ok = media.SafeImagePath(cfg.ImagesDir, next)
+			if !ok {
+				cleanup()
+				return 0, fmt.Errorf("invalid destination filename %s", next)
+			}
 		}
 	}
 	for i := range items {
@@ -1127,7 +1206,7 @@ func (s *Store) importGalleryBatch(ctx context.Context, batch []ImportRecord, im
 		_ = conn.QueryRowContext(ctx, `SELECT COALESCE(MAX(sort_seq), 0) FROM gallery_entries`).Scan(&maxSeq)
 		nextSeq := maxSeq + 1
 
-		stmt, perr := conn.PrepareContext(ctx, galleryUpsertSQL)
+		stmt, perr := conn.PrepareContext(ctx, galleryInsertSQL)
 		if perr != nil {
 			return perr
 		}
@@ -1139,6 +1218,20 @@ func (s *Store) importGalleryBatch(ctx context.Context, batch []ImportRecord, im
 			if it.entry["sort_seq"] == nil {
 				it.entry["sort_seq"] = nextSeq
 				nextSeq++
+			}
+			// Imports are insert-only: an ID occupied between the pre-batch
+			// read and this serialized transaction gets a fresh UUID instead
+			// of silently replacing another entry's row.
+			for {
+				var exists int
+				qerr := conn.QueryRowContext(ctx, `SELECT 1 FROM gallery_entries WHERE id = ?`, fmt.Sprint(it.entry["id"])).Scan(&exists)
+				if errors.Is(qerr, sql.ErrNoRows) {
+					break
+				}
+				if qerr != nil {
+					return qerr
+				}
+				it.entry["id"] = newUUIDv4()
 			}
 			vals := make([]any, len(allGalleryColumns))
 			for idx, col := range allGalleryColumns {

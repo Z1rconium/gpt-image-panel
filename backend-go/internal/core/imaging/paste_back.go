@@ -155,7 +155,9 @@ func PasteBackBytes(resultBytes, primaryBytes, maskBytes []byte, opts PasteBackO
 
 	compositeMask, maskPooled := acquirePooledBytes(w * h)
 	gaussianBlurGrayInto(edited, compositeMask, w, h, float64(band)/2.0)
-	releasePooledBytes(edited, editedPooled)
+	// edited is still read below to preserve the fully edited region, so it
+	// may only go back to its pool after that last access (P0-2: returning it
+	// right after the blur raced with the next borrower zeroing the memory).
 	for i, alpha := range compositeMask {
 		v := min(255, int(alpha)*featherGain)
 		if edited[i] > byte(v) {
@@ -164,6 +166,7 @@ func PasteBackBytes(resultBytes, primaryBytes, maskBytes []byte, opts PasteBackO
 			compositeMask[i] = byte(v)
 		}
 	}
+	releasePooledBytes(edited, editedPooled)
 
 	hasAlpha := primary.HasAlpha || result.HasAlpha || opts.Background == "transparent"
 	bands := 3
