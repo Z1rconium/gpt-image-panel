@@ -97,7 +97,10 @@ type Service struct {
 	sseMu        sync.Mutex
 	sseFeeds     atomic.Pointer[sseFeedPair]
 	ssePollCtxFn func() context.Context
-	listDebounce map[string]*time.Timer
+	// P2-2: one coalesced active-list refresh replaces the per-job timer map;
+	// listRefreshPending/listRefreshTimer are guarded by sseMu.
+	listRefreshPending bool
+	listRefreshTimer   *time.Timer
 
 	// settleBlockHook, when non-nil, runs inside unit settlement right before
 	// the final image reference commit; tests fault-inject long
@@ -160,7 +163,6 @@ func NewService(deps Dependencies) *Service {
 		previews:      make(map[string]map[previewSlotKey]PreviewFrame),
 		previewLRU:    list.New(),
 		previewElems:  make(map[previewSlotKeyWithJob]*list.Element),
-		listDebounce:  make(map[string]*time.Timer),
 	}
 }
 
@@ -423,18 +425,18 @@ func (s *Service) broadcastJobStatus(status generation.GenerateJobStatus, deboun
 	if jf != nil {
 		jf.Publish(status.JobID, ssefeed.Event{Event: "job", Data: status})
 	}
-	if lf != nil {
-		if !debounceList {
-			s.cancelListDebounce(status.JobID)
-			if !ijstore.ActiveStatuses[status.Status] {
-				lf.Publish("all", ssefeed.Event{Event: "job", Data: status})
-			}
-			activeList := s.SnapshotActiveJobs()
-			lf.Publish("all", ssefeed.Event{Event: "jobs", Data: activeList})
-			return
-		}
-		s.scheduleListDebounce(status)
+	if lf == nil {
+		return
 	}
+	if !debounceList {
+		s.cancelListDebounce()
+		if !ijstore.ActiveStatuses[status.Status] {
+			lf.Publish("all", ssefeed.Event{Event: "job", Data: status})
+		}
+		s.publishActiveList()
+		return
+	}
+	s.scheduleListDebounce()
 }
 
 // SubscribeJobEvents subscribes to status events for one generate job. Wakes
@@ -451,40 +453,70 @@ func (s *Service) SubscribeJobEvents(ctx context.Context, jobID string) (<-chan 
 	return ch, unsubscribe
 }
 
-func (s *Service) cancelListDebounce(jobID string) {
+// listDebounceInterval coalesces active-list refreshes; terminal transitions
+// always publish immediately instead of waiting out this window.
+const listDebounceInterval = 120 * time.Millisecond
+
+// publishActiveList snapshots and publishes the full active list while holding
+// sseMu so concurrent list publishers cannot reorder frames: a debounced
+// snapshot published after a newer terminal snapshot would otherwise overwrite
+// fresh state with stale data. Lock order is sseMu -> s.mu (SnapshotActiveJobs);
+// no path takes sseMu while holding s.mu.
+func (s *Service) publishActiveList() {
 	s.sseMu.Lock()
-	if t := s.listDebounce[jobID]; t != nil {
-		t.Stop()
-		delete(s.listDebounce, jobID)
+	defer s.sseMu.Unlock()
+	var lf *ssefeed.KeyedFeed
+	if pair := s.sseFeeds.Load(); pair != nil {
+		lf = pair.listFeed
 	}
+	if lf == nil {
+		return
+	}
+	lf.Publish("all", ssefeed.Event{Event: "jobs", Data: s.SnapshotActiveJobs()})
+}
+
+func (s *Service) cancelListDebounce() {
+	s.sseMu.Lock()
+	if s.listRefreshTimer != nil {
+		s.listRefreshTimer.Stop()
+		s.listRefreshTimer = nil
+	}
+	s.listRefreshPending = false
 	s.sseMu.Unlock()
 }
 
-func (s *Service) scheduleListDebounce(status generation.GenerateJobStatus) {
+// scheduleListDebounce coalesces active-list refreshes into one pending flag
+// and a single timer, replacing the per-job timer map: N jobs updating in the
+// same window used to schedule N timers, each sorting and publishing the full
+// active list (P2-2).
+func (s *Service) scheduleListDebounce() {
 	s.sseMu.Lock()
 	defer s.sseMu.Unlock()
-	if t := s.listDebounce[status.JobID]; t != nil {
-		t.Stop()
+	if s.listRefreshPending {
+		return
 	}
-	var t *time.Timer
-	t = time.AfterFunc(120*time.Millisecond, func() {
-		s.sseMu.Lock()
-		// Only clear the slot if it still holds this timer; a newer
-		// schedule may have replaced it while this callback waited on
-		// sseMu, and deleting the replacement would drop its publish.
-		if s.listDebounce[status.JobID] == t {
-			delete(s.listDebounce, status.JobID)
-		}
-		var lf *ssefeed.KeyedFeed
-		if pair := s.sseFeeds.Load(); pair != nil {
-			lf = pair.listFeed
-		}
+	s.listRefreshPending = true
+	s.listRefreshTimer = time.AfterFunc(listDebounceInterval, s.fireListDebounce)
+}
+
+func (s *Service) fireListDebounce() {
+	s.sseMu.Lock()
+	if !s.listRefreshPending {
 		s.sseMu.Unlock()
-		if lf != nil {
-			lf.Publish("all", ssefeed.Event{Event: "jobs", Data: s.SnapshotActiveJobs()})
-		}
-	})
-	s.listDebounce[status.JobID] = t
+		return
+	}
+	s.listRefreshPending = false
+	s.listRefreshTimer = nil
+	var lf *ssefeed.KeyedFeed
+	if pair := s.sseFeeds.Load(); pair != nil {
+		lf = pair.listFeed
+	}
+	if lf == nil {
+		s.sseMu.Unlock()
+		return
+	}
+	lf.Publish("all", ssefeed.Event{Event: "jobs", Data: s.SnapshotActiveJobs()})
+	s.sseMu.Unlock()
 }
 
 // StoreGenerateJob updates job status in memory and throttles DB persistence for non-terminal updates.

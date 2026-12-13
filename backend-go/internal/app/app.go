@@ -375,6 +375,11 @@ func (c *Container) StartWorkers() {
 	startWorker("worker_heartbeat", func(ctx context.Context) error {
 		return c.GalleryMaint.RunWorkerHeartbeat(ctx, c.WorkerID)
 	})
+	// A3/P2-2: one process-level stale-turn sweep replaces the per-stream
+	// 30s sweeps (one maintenance query per connected stream before).
+	startWorker("agent_stale_sweeper", func(ctx context.Context) error {
+		return c.AgentSvc.RunStaleTurnSweeper(ctx)
+	})
 	if effCfg.DispatcherEnabled("image_unit") {
 		startWorker("image_unit", func(ctx context.Context) error {
 			return c.ImageJobs.RunImageUnitDispatcher(ctx, c.WorkerID)

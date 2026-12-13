@@ -51,6 +51,7 @@ type Service struct {
 	logger         *slog.Logger
 	workerID       string
 	nowFn          func() time.Time
+	metricsStore   *observability.MetricsStore
 
 	runCtx       context.Context
 	runCancel    context.CancelFunc
@@ -127,6 +128,7 @@ func NewService(
 		logger:         slog.Default(),
 		workerID:       "go-" + utils.NewCorrelationID()[:8],
 		nowFn:          func() time.Time { return time.Now().UTC() },
+		metricsStore:   metrics,
 		runCtx:         runCtx,
 		runCancel:      runCancel,
 		activeTurns:    make(map[string]bool),

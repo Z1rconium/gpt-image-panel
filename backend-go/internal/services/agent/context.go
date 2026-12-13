@@ -18,6 +18,7 @@ import (
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/services/visionpreviews"
 	agentstore "github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/agent"
 	gallerystore "github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/gallery"
+	galleryschema "github.com/Z1rconium/gpt-image-panel/backend-go/internal/schemas/gallery"
 )
 
 const (
@@ -293,6 +294,12 @@ type VisualPreview struct {
 }
 
 // LoadPreviewDataURLs loads cached vision preview data URLs with bounded concurrency and byte budget.
+//
+// P2-2: gallery entries are read once per unique image ID through the batch
+// projection instead of one goroutine + one GetGalleryEntry per reference, so
+// a turn referencing the same image through a mention and an attachment reads
+// it a single time. Preview decoding keeps its own bounded concurrency and
+// per-path cache.
 func LoadPreviewDataURLs(
 	ctx context.Context,
 	cfg *config.Config,
@@ -311,15 +318,54 @@ func LoadPreviewDataURLs(
 		imagesDir = cfg.ImagesDir
 	}
 
-	results := make([]*visionpreviews.LoadedPreview, len(images))
-	var wg sync.WaitGroup
-	sem := make(chan struct{}, PreviewLoadConcurrency)
-	for i, img := range images {
+	// Deduplicate image IDs, keeping first-reference order for stable output.
+	idOrder := make([]string, 0, len(images))
+	idIndex := make(map[string]int, len(images))
+	for _, img := range images {
 		if img.ImageID == nil || *img.ImageID == "" {
 			continue
 		}
+		if _, seen := idIndex[*img.ImageID]; !seen {
+			idIndex[*img.ImageID] = len(idOrder)
+			idOrder = append(idOrder, *img.ImageID)
+		}
+	}
+	entries := make([]*galleryschema.GalleryEntry, len(idOrder))
+	if len(idOrder) > 0 {
+		rows, err := gal.GetGalleryEntriesByIDs(ctx, idOrder)
+		if err != nil {
+			// Batch read failed: leave entries nil so every reference is
+			// skipped, matching the previous per-reference error handling
+			// that dropped the image from visual context.
+			rows = nil
+		}
+		rowsByID := make(map[string]*galleryschema.GalleryEntry, len(rows))
+		for i := range rows {
+			rowsByID[rows[i].ID] = &rows[i]
+		}
+		for i, id := range idOrder {
+			entries[i] = rowsByID[id]
+		}
+	}
+
+	previews := make([]*visionpreviews.LoadedPreview, len(idOrder))
+	paths := make([]string, len(idOrder))
+	for i, entry := range entries {
+		if entry == nil {
+			continue
+		}
+		if p, ok := media.SafeImagePath(imagesDir, entry.Filename); ok {
+			paths[i] = p
+		}
+	}
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, PreviewLoadConcurrency)
+	for i, id := range idOrder {
+		if paths[i] == "" {
+			continue
+		}
 		wg.Add(1)
-		go func(idx int, imageID, refLabel string) {
+		go func(idx int, imageID, path string) {
 			defer wg.Done()
 			select {
 			case sem <- struct{}{}:
@@ -327,30 +373,26 @@ func LoadPreviewDataURLs(
 			case <-ctx.Done():
 				return
 			}
-			entry, err := gal.GetGalleryEntry(ctx, imageID)
-			if err != nil || entry == nil {
-				return
-			}
-			p, ok := media.SafeImagePath(imagesDir, entry.Filename)
-			if !ok {
-				return
-			}
-			prev, err := vp.LoadPreviewDataURL(ctx, p)
+			prev, err := vp.LoadPreviewDataURL(ctx, path)
 			if err != nil {
 				if logger != nil {
-					logger.Warn("Agent could not load image as visual context", slog.String("ref", refLabel), slog.String("error", err.Error()))
+					logger.Warn("Agent could not load image as visual context", slog.String("ref", imageID), slog.String("error", err.Error()))
 				}
 				return
 			}
-			results[idx] = prev
-		}(i, *img.ImageID, img.RefLabel)
+			previews[idx] = prev
+		}(i, id, paths[i])
 	}
 	wg.Wait()
 
 	var loaded []VisualPreview
 	totalBytes := 0
-	for i, img := range images {
-		prev := results[i]
+	for _, img := range images {
+		if img.ImageID == nil || *img.ImageID == "" {
+			continue
+		}
+		idx := idIndex[*img.ImageID]
+		prev := previews[idx]
 		if prev == nil {
 			continue
 		}

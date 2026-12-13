@@ -80,7 +80,6 @@ func (s *Service) StreamTurnEvents(ctx context.Context, turnID string, after int
 	}
 
 	cursor := max(int64(0), after)
-	lastSweep := conn.Now()
 
 	for {
 		if conn.HeartbeatWithIdle(ctx, false) == "stop" {
@@ -132,11 +131,6 @@ func (s *Service) StreamTurnEvents(ctx context.Context, turnID string, after int
 		if idleAction == "stop" {
 			return nil
 		}
-		now := conn.Now()
-		if now.Sub(lastSweep) >= StaleSweepTick {
-			lastSweep = now
-			_, _ = s.store.SweepStaleTurns(ctx)
-		}
 		if idleAction == "keepalive" {
 			if werr := writeFrame([]byte(ssefeed.KeepAliveFrame), false); werr != nil {
 				return nil
@@ -157,6 +151,36 @@ func (s *Service) StreamTurnEvents(ctx context.Context, turnID string, after int
 			timer.Stop()
 		case <-timer.C:
 		}
+	}
+}
+
+// RunStaleTurnSweeper owns the StaleSweepTick maintenance loop at process
+// level: every connected stream used to run its own SweepStaleTurns every
+// 30s, multiplying one maintenance query by the stream count (P2-2). The
+// sweep keeps its cross-instance lease semantics inside the store.
+func (s *Service) RunStaleTurnSweeper(ctx context.Context) error {
+	ticker := time.NewTicker(StaleSweepTick)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+			if _, err := s.store.SweepStaleTurns(ctx); err != nil {
+				s.metricsCount("agent.stale_sweep_failed", 1)
+				if s.logger != nil {
+					s.logger.Debug("Agent stale turn sweep failed", slog.String("error", err.Error()))
+				}
+				continue
+			}
+			s.metricsCount("agent.stale_sweeps", 1)
+		}
+	}
+}
+
+func (s *Service) metricsCount(name string, n int64) {
+	if s.metricsStore != nil {
+		s.metricsStore.Increment(name, n)
 	}
 }
 

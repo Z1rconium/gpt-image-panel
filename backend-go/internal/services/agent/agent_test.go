@@ -127,13 +127,12 @@ func TestTurnSearchUnicodeRuneCitationOffsets(t *testing.T) {
 	_, _ = agStore.ClaimTurn(ctx, tr.ID, "w1", time.Now().UTC().Add(time.Minute))
 	run := newRunContext(agSvc, tr, "w1", make(chan struct{}))
 
-	blk, err := run.events.EnsureTextBlock(ctx)
-	if err != nil {
+	if _, err := run.events.EnsureTextBlock(ctx); err != nil {
 		t.Fatal(err)
 	}
 	// Multi-byte emoji 🌲 (4 UTF-8 bytes, 1 rune): citation range [5..9] over rune indices must slice "pine".
 	raw := "Tree 🌲 pine here"
-	run.search.RecordText("m1", 0, raw, blk)
+	run.search.RecordText("m1", 0, raw, run.events.CurrentTextBlockID(), run.events.CurrentTextRunes())
 	if err := run.events.AddText(ctx, raw); err != nil {
 		t.Fatal(err)
 	}

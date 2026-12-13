@@ -346,6 +346,10 @@ func (s *Service) executeTurn(baseCtx context.Context, turnID string) {
 				return
 			case <-ticker.C:
 				_ = run.events.FlushEvents(loopCtx)
+				// P2-2: flush pending text here too — a short text burst
+				// followed by a stalled stream used to wait for the next
+				// delta (or the 150ms delta-timeout) before emitting.
+				_ = run.events.FlushText(loopCtx)
 				_ = run.events.MaybePersist(loopCtx)
 			}
 		}
@@ -645,11 +649,12 @@ func (r *RunContext) executeOneRound(
 			}
 			switch e := ev.(type) {
 			case agentclient.TextDelta:
-				blk, bErr := r.events.EnsureTextBlock(ctx)
-				if bErr != nil {
+				if _, bErr := r.events.EnsureTextBlock(ctx); bErr != nil {
 					return bErr
 				}
-				r.search.RecordText(e.ItemID, e.ContentIndex, e.Text, blk)
+				// The EventWriter materializes block text lazily (P2-2), so
+				// citation offsets come from its incremental rune count.
+				r.search.RecordText(e.ItemID, e.ContentIndex, e.Text, r.events.CurrentTextBlockID(), r.events.CurrentTextRunes())
 				vis := stripper.Feed(e.Text)
 				if vis != "" {
 					visible.WriteString(vis)

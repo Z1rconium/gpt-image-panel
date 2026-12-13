@@ -8,6 +8,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	agentstore "github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/agent"
 )
@@ -124,11 +125,24 @@ type EventWriter struct {
 	blocks        []map[string]any
 	blockSeq      int
 	textBlock     map[string]any
-	pendingText   string
-	lastTextEmit  time.Time
-	lastPersist   time.Time
-	revision      int
-	savedRevision int
+	// P2-2: streamed text accumulates as immutable chunks instead of
+	// re-concatenating the full string on every delta (`cur + delta` copied
+	// the whole text per shard: 4096 shards of a 16KiB text copied ~34MiB).
+	// textChunks feeds materialization at flush/snapshot/persist points;
+	// textRunes counts materialized content incrementally for citation
+	// offsets. Both are guarded by mu.
+	textChunks    []string
+	textChunkLens int
+	textRunes     int
+	// awaitingFirstDelta flushes the first visible delta of a text block
+	// immediately instead of waiting out TextFlushInterval.
+	awaitingFirstDelta bool
+	pendingChunks      []string
+	pendingRunes       int
+	lastTextEmit       time.Time
+	lastPersist        time.Time
+	revision           int
+	savedRevision      int
 
 	emitMu        sync.Mutex
 	pendingEvents []agentstore.PendingTurnEvent
@@ -141,15 +155,53 @@ type EventWriter struct {
 // NewEventWriter constructs an EventWriter attached to run.
 func NewEventWriter(run *RunContext) *EventWriter {
 	return &EventWriter{
-		run:          run,
-		lastTextEmit: time.Now(),
+		run:                run,
+		lastTextEmit:       time.Now(),
+		awaitingFirstDelta: true,
 	}
+}
+
+// materializeTextLocked writes the accumulated chunks into the active text
+// block so snapshots, persistence and terminal reads see stable text. Callers
+// hold w.mu.
+func (w *EventWriter) materializeTextLocked() {
+	if w.textBlock != nil {
+		w.textBlock["text"] = w.currentTextLocked()
+	}
+}
+
+func (w *EventWriter) currentTextLocked() string {
+	if len(w.textChunks) == 1 {
+		return w.textChunks[0]
+	}
+	return strings.Join(w.textChunks, "")
+}
+
+// CurrentTextRunes reports the rune count of the active text block's
+// accumulated content without materializing it (citation offsets).
+func (w *EventWriter) CurrentTextRunes() int {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.textRunes
+}
+
+// CurrentTextBlockID reports the active text block's id, or "" when none.
+func (w *EventWriter) CurrentTextBlockID() string {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.textBlock == nil {
+		return ""
+	}
+	id, _ := w.textBlock["id"].(string)
+	return id
 }
 
 // BlocksSnapshot returns a deep-cloned slice of current message blocks.
 func (w *EventWriter) BlocksSnapshot() []map[string]any {
 	w.mu.Lock()
 	defer w.mu.Unlock()
+	// Materialize before cloning so streamed text is never read stale.
+	w.materializeTextLocked()
 	return cloneBlocks(w.blocks)
 }
 
@@ -184,6 +236,11 @@ func (w *EventWriter) EnsureTextBlock(ctx context.Context) (map[string]any, erro
 		"text": "",
 	}
 	w.textBlock = blk
+	// A fresh block restarts chunk accumulation and the first-delta flush.
+	w.textChunks = w.textChunks[:0]
+	w.textChunkLens = 0
+	w.textRunes = 0
+	w.awaitingFirstDelta = true
 	w.mu.Unlock()
 	if err := w.UpsertBlock(ctx, blk); err != nil {
 		return nil, err
@@ -285,12 +342,17 @@ func (w *EventWriter) AddText(ctx context.Context, text string) error {
 	if _, err := w.EnsureTextBlock(ctx); err != nil {
 		return err
 	}
+	runes := utf8.RuneCountInString(text)
 	w.mu.Lock()
-	curTxt, _ := w.textBlock["text"].(string)
-	w.textBlock["text"] = curTxt + text
+	// Immutable chunk append: no copy of the accumulated text per delta.
+	w.textChunks = append(w.textChunks, text)
+	w.textRunes += runes
+	w.pendingChunks = append(w.pendingChunks, text)
+	w.pendingRunes += runes
 	w.revision++
-	w.pendingText += text
-	needFlush := len([]rune(w.pendingText)) >= TextFlushChars || time.Since(w.lastTextEmit) >= TextFlushInterval
+	firstDelta := w.awaitingFirstDelta
+	w.awaitingFirstDelta = false
+	needFlush := firstDelta || w.pendingRunes >= TextFlushChars || time.Since(w.lastTextEmit) >= TextFlushInterval
 	w.mu.Unlock()
 	if needFlush {
 		return w.FlushText(ctx)
@@ -301,13 +363,17 @@ func (w *EventWriter) AddText(ctx context.Context, text string) error {
 // FlushText emits any buffered `block.text` delta and periodically persists message content.
 func (w *EventWriter) FlushText(ctx context.Context) error {
 	w.mu.Lock()
-	if w.pendingText == "" || w.textBlock == nil {
+	if len(w.pendingChunks) == 0 || w.textBlock == nil {
 		w.mu.Unlock()
 		return nil
 	}
-	delta := w.pendingText
-	w.pendingText = ""
+	delta := strings.Join(w.pendingChunks, "")
+	clear(w.pendingChunks)
+	w.pendingChunks = w.pendingChunks[:0]
+	w.pendingRunes = 0
 	w.lastTextEmit = time.Now()
+	// Keep the block's text in sync with everything emitted so far.
+	w.materializeTextLocked()
 	blkID, _ := w.textBlock["id"].(string)
 	needPersist := time.Since(w.lastPersist) >= PersistInterval
 	w.mu.Unlock()
@@ -342,6 +408,9 @@ func (w *EventWriter) Persist(ctx context.Context) error {
 	}
 	w.mu.Lock()
 	rev := w.revision
+	// Materialize streamed text before cloning so persisted content matches
+	// what the deltas emitted.
+	w.materializeTextLocked()
 	blocksSnap := cloneBlocks(w.blocks)
 	w.mu.Unlock()
 

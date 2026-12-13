@@ -55,22 +55,23 @@ func NewTurnSearch() *TurnSearch {
 }
 
 // RecordText appends streamed model text using Unicode rune positions matching Python string slicing.
-func (ts *TurnSearch) RecordText(itemID string, contentIndex int, raw string, block map[string]any) {
+// blockRuneOffset is the rune count already accumulated in the target text
+// block; callers pass the EventWriter's incremental count instead of
+// re-scanning the block text per delta (P2-2).
+func (ts *TurnSearch) RecordText(itemID string, contentIndex int, raw string, blockID string, blockRuneOffset int) {
 	key := searchTextKey{itemID: itemID, contentIndex: contentIndex}
 	part := ts.parts[key]
 	if part == nil {
 		part = &recordedTextPart{}
 		ts.parts[key] = part
 	}
-	blkID, _ := block["id"].(string)
-	blkText, _ := block["text"].(string)
 	curRawLen := len(part.rawRunes)
-	if len(part.segments) == 0 || part.segments[len(part.segments)-1].blockID != blkID {
+	if len(part.segments) == 0 || part.segments[len(part.segments)-1].blockID != blockID {
 		part.segments = append(part.segments, textSegment{
-			blockID: blkID,
+			blockID: blockID,
 			start:   curRawLen,
 			end:     curRawLen,
-			offset:  utf8.RuneCountInString(blkText),
+			offset:  blockRuneOffset,
 		})
 	}
 	part.rawRunes = append(part.rawRunes, []rune(raw)...)

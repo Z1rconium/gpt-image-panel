@@ -279,9 +279,9 @@ func (f *KeyedFeed) Publish(key string, ev Event) {
 	if f.metrics != nil {
 		f.metrics.Increment("sse.inprocess_bus.published", 1)
 	}
-	ev = f.Prepare(ev)
-	// Fan-out targets are snapshotted under the lock; keep the common
-	// subscriber counts on the stack instead of allocating per event.
+	// P2-2: snapshot the fan-out targets before encoding. A publish with no
+	// subscribers used to run Prepare first, spending a full JSON encode
+	// (~1.85ms and a 1MiB allocation for a preview frame) that nobody read.
 	var inline [8]chan Event
 	targets := inline[:0]
 	f.mu.Lock()
@@ -290,8 +290,17 @@ func (f *KeyedFeed) Publish(key string, ev Event) {
 		targets = append(targets, ch)
 	}
 	f.mu.Unlock()
+	if len(targets) == 0 {
+		return
+	}
+	ev = f.Prepare(ev)
 	for _, ch := range targets {
 		publishChan(ch, ev)
+	}
+	// Published stays the attempt counter; delivered counts frames that
+	// actually reached at least one subscriber channel.
+	if f.metrics != nil {
+		f.metrics.Increment("sse.inprocess_bus.delivered", int64(len(targets)))
 	}
 }
 
