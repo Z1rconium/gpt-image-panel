@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"strings"
 	"time"
 
@@ -326,21 +327,68 @@ func normalizePresetRecord(cfg *config.Config, raw PresetRecord) PresetRecord {
 }
 
 // LoadSettings reads settings_kv and api_presets (falling back to Config defaults if api_presets is empty).
-// Results are cached in-process: concurrent callers share a single DB load via singleflight, and every
-// successful settings write or config swap invalidates the cache. The returned payload is a private deep
-// copy, so callers may freely mutate it without corrupting the shared cache.
+// Results are cached in-process: concurrent callers share a single DB load via singleflight, every
+// successful settings write or config swap invalidates the cache, and cache hits are re-verified
+// against the persisted settings version (bumped transactionally by triggers on settings_kv/api_presets)
+// at most once per poll interval, so cross-instance writes converge within roughly that bound. The
+// returned payload is a private deep copy, so callers may freely mutate it without corrupting the
+// shared cache.
 func (s *Store) LoadSettings(ctx context.Context) (*SettingsPayload, error) {
+	return s.loadSettings(ctx, false)
+}
+
+// LoadSettingsVerified behaves like LoadSettings but re-checks the persisted
+// settings version on every call. Credential and proxy consumers must use it so
+// a settings change committed by another instance is observed before new
+// upstream work starts; if the version check itself fails, it fails closed
+// instead of serving the cached payload.
+func (s *Store) LoadSettingsVerified(ctx context.Context) (*SettingsPayload, error) {
+	return s.loadSettings(ctx, true)
+}
+
+func (s *Store) loadSettings(ctx context.Context, critical bool) (*SettingsPayload, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if payload := s.cachedSettingsForCfg(); payload != nil {
-		return payload.Clone(), nil
+	cfg := s.cfgStore.Load()
+
+	if cached := s.currentCached(cfg); cached != nil {
+		due := critical || time.Since(s.lastVerified()) >= s.pollInterval
+		if !due {
+			return cached.payload.Clone(), nil
+		}
+		ver, err := s.readSettingsVersion(ctx, critical)
+		if err != nil {
+			// The version check failed, so the cache age is unknown. Never
+			// serve unbounded stale data: critical consumers (credentials,
+			// proxy) fail closed, ordinary consumers may keep serving the
+			// cached payload only while it is still inside the stale-serve
+			// window measured from the last successful verification.
+			if critical || time.Since(s.lastVerified()) > s.staleServeWindow {
+				return nil, fmt.Errorf("settings version check failed: %w", err)
+			}
+			return cached.payload.Clone(), nil
+		}
+		if ver == cached.version {
+			s.cacheMu.Lock()
+			if s.cached == cached {
+				s.verifiedAt = time.Now()
+			}
+			s.cacheMu.Unlock()
+			return cached.payload.Clone(), nil
+		}
+		// Persisted settings moved: drop the affected cache entries so the
+		// singleflight reload below observes the write.
+		s.InvalidateCachedSettings()
 	}
+
 	ch := s.loadSF.DoChan("load-settings", func() (any, error) {
 		s.cacheMu.Lock()
 		gen := s.cacheGen
 		cfg := s.cfgStore.Load()
-		if s.cached != nil && s.cached.cfg == cfg {
+		// The GO_SETTINGS_CACHE_DISABLED rollback switch bypasses the cache
+		// entirely: with it set, neither serve nor fill cached entries.
+		if s.cached != nil && s.cached.cfg == cfg && !cfg.GoSettingsCacheDisabled {
 			cached := s.cached.payload
 			s.cacheMu.Unlock()
 			return cached, nil
@@ -349,14 +397,15 @@ func (s *Store) LoadSettings(ctx context.Context) (*SettingsPayload, error) {
 
 		dbCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		defer cancel()
-		payload, err := s.loadSettingsFromDB(dbCtx, cfg)
+		payload, version, err := s.loadSettingsFromDB(dbCtx, cfg)
 		if err != nil {
 			return nil, err
 		}
 
 		s.cacheMu.Lock()
-		if s.cacheGen == gen && s.cfgStore.Load() == cfg {
-			s.cached = &cachedSettingsPayload{cfg: cfg, payload: payload}
+		if !cfg.GoSettingsCacheDisabled && s.cacheGen == gen && s.cfgStore.Load() == cfg {
+			s.cached = &cachedSettingsPayload{cfg: cfg, payload: payload, version: version}
+			s.verifiedAt = time.Now()
 		}
 		s.cacheMu.Unlock()
 		return payload, nil
@@ -372,14 +421,51 @@ func (s *Store) LoadSettings(ctx context.Context) (*SettingsPayload, error) {
 	}
 }
 
-func (s *Store) cachedSettingsForCfg() *SettingsPayload {
+// currentCached returns the cached payload when it matches cfg and the cache is
+// not disabled via the GO_SETTINGS_CACHE_DISABLED rollback switch.
+func (s *Store) currentCached(cfg *config.Config) *cachedSettingsPayload {
+	if cfg.GoSettingsCacheDisabled {
+		return nil
+	}
 	s.cacheMu.Lock()
 	c := s.cached
 	s.cacheMu.Unlock()
-	if c == nil || c.cfg != s.cfgStore.Load() {
+	if c == nil || c.cfg != cfg {
 		return nil
 	}
-	return c.payload
+	return c
+}
+
+func (s *Store) lastVerified() time.Time {
+	s.cacheMu.Lock()
+	defer s.cacheMu.Unlock()
+	return s.verifiedAt
+}
+
+// readSettingsVersion returns the persisted monotonic settings version bumped
+// by triggers on every settings_kv/api_presets write (0 while the version row
+// does not exist yet, e.g. a database created before this schema was added).
+// The trigger choice keeps foreign writers covered: any writer on the shared
+// file bumps the version in the same transaction as its write.
+func (s *Store) readSettingsVersion(ctx context.Context, critical bool) (uint64, error) {
+	var ver uint64
+	opts := []db.RunOption{db.WithMetricName("read_settings_version")}
+	if critical {
+		opts = append(opts, db.WithCritical())
+	}
+	err := s.db.Read(ctx, func(conn *sql.Conn) error {
+		var v sql.NullInt64
+		err := conn.QueryRowContext(ctx, `SELECT version FROM settings_version WHERE id = 1`).Scan(&v)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		ver = uint64(max(0, v.Int64))
+		return nil
+	}, opts...)
+	return ver, err
 }
 
 // InvalidateCachedSettings drops the cached LoadSettings payload.
@@ -440,11 +526,19 @@ func (p *SettingsPayload) Clone() *SettingsPayload {
 	return out
 }
 
-func (s *Store) loadSettingsFromDB(ctx context.Context, cfg *config.Config) (*SettingsPayload, error) {
+// loadSettingsFromDB reads the full settings payload plus the persisted
+// settings version. The version is read BEFORE the payload: any settings write
+// committed after that read bumps the version above it, so a later version
+// check can always detect a payload that predates a write.
+func (s *Store) loadSettingsFromDB(ctx context.Context, cfg *config.Config) (*SettingsPayload, uint64, error) {
+	version, err := s.readSettingsVersion(ctx, false)
+	if err != nil {
+		return nil, 0, err
+	}
 	reg, _ := secrets.NewRegistry(cfg, nil)
 
 	var presets []PresetRecord
-	err := s.db.Read(ctx, func(conn *sql.Conn) error {
+	err = s.db.Read(ctx, func(conn *sql.Conn) error {
 		rows, qerr := conn.QueryContext(ctx, `
 			SELECT id, name, api_url, api_key, api_path, default_model, default_response_format,
 			       supports_mask, prompt_guard, provider_kind, provider_config
@@ -477,7 +571,7 @@ func (s *Store) loadSettingsFromDB(ctx context.Context, cfg *config.Config) (*Se
 		return rows.Err()
 	}, db.WithMetricName("load_api_presets"))
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	if len(presets) == 0 {
@@ -533,19 +627,19 @@ func (s *Store) loadSettingsFromDB(ctx context.Context, cfg *config.Config) (*Se
 
 	opt, err := s.LoadPromptOptimizerSettings(ctx)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	aiAssist, err := s.LoadAIAssistantSettings(ctx)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	r2, err := s.LoadR2BackupSettings(ctx)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	ni, err := s.LoadNodeImageSettings(ctx)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 
 	return &SettingsPayload{
@@ -557,7 +651,7 @@ func (s *Store) loadSettingsFromDB(ctx context.Context, cfg *config.Config) (*Se
 		AIAssistant:         aiAssist,
 		R2Backup:            r2,
 		NodeImage:           ni,
-	}, nil
+	}, version, nil
 }
 
 // FindPreset locates the requested presetID or falls back to ActivePresetID.
@@ -632,5 +726,3 @@ func (s *Store) LoadAIAssistantSettings(ctx context.Context) (AIAssistantSetting
 	}
 	return defaultAIAssistantSettings(cfg), nil
 }
-
-var _ = errors.Is

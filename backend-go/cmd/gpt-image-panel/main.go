@@ -238,6 +238,9 @@ func runServe() error {
 		return err
 	}
 
+	// app.New projects persisted config before constructing pools; this retry
+	// only matters when that first in-container load failed (pre-freeze then,
+	// hot-only reload otherwise).
 	if err := container.Reloader.Reload(initCtx, true); err != nil {
 		logger.Warn("Initial overall_config_values load failed", slog.String("error", err.Error()))
 	}

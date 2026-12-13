@@ -385,7 +385,7 @@ func AdmitImageJob(
 
 // BuildActivePresetSnapshot loads settings and returns the active preset id plus a credential-free config map.
 func (s *Service) BuildActivePresetSnapshot(ctx context.Context) (string, map[string]any, error) {
-	st, err := s.settings.LoadSettings(ctx)
+	st, err := s.settings.LoadSettingsVerified(ctx)
 	if err != nil {
 		return "", nil, err
 	}
@@ -427,7 +427,7 @@ func PresetSnapshotFromMap(snap map[string]any) *settings.PresetRecord {
 
 // AdmitGeneration loads settings, resolves the preset/api_path, and validates generation admission.
 func (s *Service) AdmitGeneration(ctx context.Context, req *generation.GenerateRequest, snapshot *settings.PresetRecord) (*AdmittedJob, error) {
-	st, err := s.settings.LoadSettings(ctx)
+	st, err := s.settings.LoadSettingsVerified(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -445,7 +445,7 @@ func (s *Service) AdmitGeneration(ctx context.Context, req *generation.GenerateR
 
 // AdmitEdit loads settings, validates uploaded markup/mask files, and admits an edit request.
 func (s *Service) AdmitEdit(ctx context.Context, req *generation.EditRequest, edit *EditInputs, snapshot *settings.PresetRecord) (*AdmittedJob, error) {
-	st, err := s.settings.LoadSettings(ctx)
+	st, err := s.settings.LoadSettingsVerified(ctx)
 	if err != nil {
 		return nil, err
 	}

@@ -388,6 +388,11 @@ CREATE TABLE settings_kv (
         value TEXT NOT NULL
     );
 
+CREATE TABLE settings_version (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        version INTEGER NOT NULL DEFAULT 0
+    );
+
 CREATE TABLE sse_slots (
         connection_id TEXT PRIMARY KEY,
         client_ip TEXT NOT NULL,
@@ -619,6 +624,36 @@ CREATE TRIGGER gallery_entries_fts_au
                 INSERT INTO gallery_entries_fts(rowid, prompt)
                 VALUES (new.rowid, new.prompt);
             END;
+
+CREATE TRIGGER settings_version_bump_api_presets_delete
+        AFTER DELETE ON api_presets BEGIN
+            UPDATE settings_version SET version = version + 1 WHERE id = 1;
+        END;
+
+CREATE TRIGGER settings_version_bump_api_presets_insert
+        AFTER INSERT ON api_presets BEGIN
+            UPDATE settings_version SET version = version + 1 WHERE id = 1;
+        END;
+
+CREATE TRIGGER settings_version_bump_api_presets_update
+        AFTER UPDATE ON api_presets BEGIN
+            UPDATE settings_version SET version = version + 1 WHERE id = 1;
+        END;
+
+CREATE TRIGGER settings_version_bump_settings_kv_delete
+        AFTER DELETE ON settings_kv BEGIN
+            UPDATE settings_version SET version = version + 1 WHERE id = 1;
+        END;
+
+CREATE TRIGGER settings_version_bump_settings_kv_insert
+        AFTER INSERT ON settings_kv BEGIN
+            UPDATE settings_version SET version = version + 1 WHERE id = 1;
+        END;
+
+CREATE TRIGGER settings_version_bump_settings_kv_update
+        AFTER UPDATE OF value ON settings_kv BEGIN
+            UPDATE settings_version SET version = version + 1 WHERE id = 1;
+        END;
 
 -- Applied schema_migrations:
 --   0001: baseline_legacy_schema

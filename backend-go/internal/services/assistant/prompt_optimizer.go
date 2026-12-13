@@ -292,7 +292,7 @@ func (s *Service) resolveOptimizerRuntime(
 	if s.settings == nil {
 		return "", "", 0, "", coreerrors.New(http.StatusInternalServerError, "settings store is not configured")
 	}
-	st, err := s.settings.LoadSettings(ctx)
+	st, err := s.settings.LoadSettingsVerified(ctx)
 	if err != nil {
 		return "", "", 0, "", err
 	}

@@ -143,7 +143,9 @@ func (s *Service) Enqueue(
 	agentTurnID, agentConversationID *string,
 ) (generation.GenerateJobResponse, error) {
 	cfg := s.cfgStore.Load()
-	st, err := s.settings.LoadSettings(ctx)
+	// Credentials/webhook are validated for the new job here, so verify the
+	// persisted settings version instead of trusting the poll-bounded cache.
+	st, err := s.settings.LoadSettingsVerified(ctx)
 	if err != nil {
 		return generation.GenerateJobResponse{}, err
 	}

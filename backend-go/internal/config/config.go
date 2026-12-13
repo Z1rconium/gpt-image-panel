@@ -239,6 +239,7 @@ type Config struct {
 	GoStaticPrecompressed     bool
 	GoStaticEmbedded          bool
 	GoAutoConcurrencyDefaults bool
+	GoSettingsCacheDisabled   bool
 	GoPprofAddr               string
 }
 
@@ -631,7 +632,10 @@ func LoadWithProcs(lookup func(string) (string, bool), procs int) (*Config, erro
 		GoStaticPrecompressed:     envFlag(lookup, "GO_STATIC_PRECOMPRESSED", "true"),
 		GoStaticEmbedded:          envFlag(lookup, "GO_STATIC_EMBEDDED", "true"),
 		GoAutoConcurrencyDefaults: autoConcurrency,
-		GoPprofAddr:               strings.TrimSpace(envOrDefault(lookup, "GO_PPROF_ADDR", "")),
+		// Rollback switch for the P1-4 version-validated settings cache:
+		// true reads settings_kv/api_presets through to SQLite on every call.
+		GoSettingsCacheDisabled: envFlag(lookup, "GO_SETTINGS_CACHE_DISABLED", "false"),
+		GoPprofAddr:             strings.TrimSpace(envOrDefault(lookup, "GO_PPROF_ADDR", "")),
 	}
 
 	applyTestTimingHooks(cfg, lookup)

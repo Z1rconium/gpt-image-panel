@@ -20,8 +20,19 @@ type OverallConfigReloader struct {
 	baseCfg   *config.Config
 	cfgStore  *config.Store
 	lookupEnv func(string) string
-	mu        sync.Mutex
-	onChange  []func(*config.Config)
+
+	// reloadMu serializes projections: concurrent Reload callers (startup, the
+	// runtime metrics loop, settings writes) must not interleave row reads,
+	// config swaps, or change callbacks.
+	reloadMu sync.Mutex
+	// startupCfg freezes the startup-effective snapshot captured by the first
+	// successful Reload(true) projection (nil until then). Later projections
+	// use it as the base so restart-required fields keep their startup values.
+	startupCfg    *config.Config
+	startupFrozen bool
+
+	mu       sync.Mutex
+	onChange []func(*config.Config)
 }
 
 // NewOverallConfigReloader constructs an OverallConfigReloader bound to database, baseCfg, and cfgStore.
@@ -53,15 +64,38 @@ func (r *OverallConfigReloader) OnChange(fn func(*config.Config)) {
 }
 
 // Reload reads overall_config_values from SQLite, swaps cfgStore if changed, and notifies listeners.
+//
+// Three config layers are kept apart: the environment baseline (baseCfg), the
+// startup-effective snapshot of restart-required fields (frozen by the first
+// successful Reload(true) projection), and the current hot values. Restart
+// fields are only ever read from the database while startupCfg is unset;
+// afterwards they stay frozen at their startup-effective values until the
+// process restarts, so a database-side change to a restart-required value
+// cannot silently rewrite a running process. Projections overlay only
+// hot-reloadable rows onto the frozen snapshot, and removing a hot override
+// re-resolves the field from its row (env value or registry default) instead
+// of copying the previous snapshot.
 func (r *OverallConfigReloader) Reload(ctx context.Context, includeRestartRequired bool) error {
 	if r == nil || r.db == nil || r.cfgStore == nil {
 		return nil
+	}
+	r.reloadMu.Lock()
+	defer r.reloadMu.Unlock()
+
+	base := r.baseCfg
+	if r.startupFrozen {
+		base = r.startupCfg
 	}
 	rows, err := r.db.ListOverallConfigValues(ctx)
 	if err != nil {
 		return err
 	}
-	updated := config.ApplyOverallConfigRows(r.baseCfg, rows, includeRestartRequired, false, r.lookupEnv)
+	includeRestart := includeRestartRequired && !r.startupFrozen
+	updated := config.ApplyOverallConfigRows(base, rows, includeRestart, false, r.lookupEnv)
+	if includeRestart {
+		r.startupCfg = updated.Clone()
+		r.startupFrozen = true
+	}
 	cur := r.cfgStore.Load()
 	if !reflect.DeepEqual(cur, updated) {
 		r.cfgStore.Swap(updated)

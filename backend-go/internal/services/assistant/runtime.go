@@ -116,7 +116,7 @@ func (s *Service) ResolveRuntime(
 	if s.cfgStore != nil {
 		cfg = s.cfgStore.Load()
 	}
-	st, err := s.settings.LoadSettings(ctx)
+	st, err := s.settings.LoadSettingsVerified(ctx)
 	if err != nil {
 		return AssistantRuntime{}, settingsstore.AIAssistantSettings{}, err
 	}

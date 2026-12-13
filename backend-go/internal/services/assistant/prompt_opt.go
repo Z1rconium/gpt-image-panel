@@ -114,7 +114,7 @@ func (s *Service) OptimizeUploadedImagePrompt(
 		return assistantschema.AssistantImagePromptOptimizeResponse{}, err
 	}
 
-	st, err := s.settings.LoadSettings(ctx)
+	st, err := s.settings.LoadSettingsVerified(ctx)
 	if err != nil {
 		return assistantschema.AssistantImagePromptOptimizeResponse{}, err
 	}

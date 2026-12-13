@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/config"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/secrets"
@@ -34,18 +35,43 @@ type Store struct {
 	cacheGen uint64
 	cached   *cachedSettingsPayload
 	loadSF   singleflight.Group
+
+	// verifiedAt is when the cached payload last matched the persisted
+	// settings version; it bounds how long the cache may serve unverified data.
+	verifiedAt time.Time
+	// pollInterval caps how long a cached read may go without re-checking the
+	// persisted settings version; staleServeWindow caps serving the cache when
+	// that check errors. Fields (not constants) so tests can shorten them.
+	pollInterval     time.Duration
+	staleServeWindow time.Duration
 }
 
+// Settings cache staleness bounds. Ordinary readers re-verify the persisted
+// settings version at most once per poll interval, so cross-instance writes
+// become visible within roughly that period; critical readers verify on every
+// call.
+const (
+	settingsVersionPollInterval = 2 * time.Second
+	settingsStaleServeWindow    = 10 * time.Second
+)
+
 // cachedSettingsPayload pins the payload to the config snapshot it was
-// normalized under, so config reloads invalidate the cache by identity.
+// normalized under, so config reloads invalidate the cache by identity, and to
+// the persisted settings version observed before the payload was read.
 type cachedSettingsPayload struct {
 	cfg     *config.Config
 	payload *SettingsPayload
+	version uint64
 }
 
 // NewStore creates a settings Store.
 func NewStore(database *db.DB, cfgStore *config.Store) *Store {
-	return &Store{db: database, cfgStore: cfgStore}
+	return &Store{
+		db:               database,
+		cfgStore:         cfgStore,
+		pollInterval:     settingsVersionPollInterval,
+		staleServeWindow: settingsStaleServeWindow,
+	}
 }
 
 func defaultEnvBackedSecretRef(_ string, envVar, rawVal string) string {

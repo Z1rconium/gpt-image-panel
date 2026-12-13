@@ -416,7 +416,7 @@ func BenchmarkLoadSettingsUncachedDB(b *testing.B) {
 	st := NewStore(database, cfgStore)
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
-		if _, err := st.loadSettingsFromDB(ctx, cfg); err != nil {
+		if _, _, err := st.loadSettingsFromDB(ctx, cfg); err != nil {
 			b.Fatal(err)
 		}
 	}

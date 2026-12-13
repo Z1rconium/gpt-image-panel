@@ -129,7 +129,7 @@ func RebuildRequest(operation string, payload map[string]any) (*generation.Gener
 // GetPresetForUnit resolves the live preset record for unit by id, name, or active fallback.
 // It also returns the loaded settings payload so callers can reuse it without a second load.
 func (s *Service) GetPresetForUnit(ctx context.Context, unit *ijstore.UnitRecord) (*settings.PresetRecord, *settings.SettingsPayload, error) {
-	st, err := s.settings.LoadSettings(ctx)
+	st, err := s.settings.LoadSettingsVerified(ctx)
 	if err != nil {
 		return nil, nil, err
 	}

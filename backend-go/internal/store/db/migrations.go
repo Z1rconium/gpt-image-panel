@@ -399,6 +399,50 @@ var schemaDDL = []string{
         FOREIGN KEY(image_id) REFERENCES gallery_entries(id) ON DELETE CASCADE
     );
     `,
+	// P1-4 settings cache-invalidation version: bumped by trigger on every
+	// settings_kv/api_presets write so readers can detect cross-instance
+	// changes without a schema_migrations bump. Additive and trigger-maintained
+	// so foreign writers (e.g. the legacy Python backend sharing this file)
+	// bump it without code changes; no schema_migrations row, so the shared
+	// Python/Go handshake version stays untouched.
+	`
+    CREATE TABLE IF NOT EXISTS settings_version (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        version INTEGER NOT NULL DEFAULT 0
+    );
+
+    INSERT OR IGNORE INTO settings_version (id, version) VALUES (1, 0);
+
+    CREATE TRIGGER IF NOT EXISTS settings_version_bump_settings_kv_insert
+    AFTER INSERT ON settings_kv BEGIN
+        UPDATE settings_version SET version = version + 1 WHERE id = 1;
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS settings_version_bump_settings_kv_update
+    AFTER UPDATE OF value ON settings_kv BEGIN
+        UPDATE settings_version SET version = version + 1 WHERE id = 1;
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS settings_version_bump_settings_kv_delete
+    AFTER DELETE ON settings_kv BEGIN
+        UPDATE settings_version SET version = version + 1 WHERE id = 1;
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS settings_version_bump_api_presets_insert
+    AFTER INSERT ON api_presets BEGIN
+        UPDATE settings_version SET version = version + 1 WHERE id = 1;
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS settings_version_bump_api_presets_update
+    AFTER UPDATE ON api_presets BEGIN
+        UPDATE settings_version SET version = version + 1 WHERE id = 1;
+    END;
+
+    CREATE TRIGGER IF NOT EXISTS settings_version_bump_api_presets_delete
+    AFTER DELETE ON api_presets BEGIN
+        UPDATE settings_version SET version = version + 1 WHERE id = 1;
+    END;
+    `,
 }
 
 // MigrationStep describes one ordered forward-only SQLite schema migration.

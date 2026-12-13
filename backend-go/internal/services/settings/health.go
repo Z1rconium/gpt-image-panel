@@ -81,7 +81,7 @@ func getEffectivePresetAPIKey(cfg *config.Config, preset settingsstore.PresetRec
 // CheckPresetHealth validates preset config, SSRF safety, optional credentials, and probes upstream.
 func (s *Service) CheckPresetHealth(ctx context.Context, presetID string, req *settingsschema.CredentialProbeRequest) (settingsschema.PresetHealthResponse, error) {
 	cfg := s.cfgStore.Load()
-	st, err := s.store.LoadSettings(ctx)
+	st, err := s.store.LoadSettingsVerified(ctx)
 	if err != nil {
 		return settingsschema.PresetHealthResponse{}, err
 	}

@@ -166,6 +166,17 @@ func New(ctx context.Context, cfgStore *config.Store, logger *slog.Logger, opts 
 		}
 	}
 
+	reloader := db.NewOverallConfigReloader(database, cfg, cfgStore)
+	// P1-4: persisted overall_config values must land in cfgStore before any
+	// pool, semaphore, or download budget below is constructed from cfg. A
+	// failed first projection only warns: the next Reload(true) (serve startup)
+	// retries before ValidateStartup, and frozen startup values only freeze on
+	// that first success.
+	if err := reloader.Reload(ctx, true); err != nil {
+		logger.Warn("Initial overall_config_values load failed", slog.String("error", err.Error()))
+	}
+	cfg = cfgStore.Load()
+
 	pool := httpx.NewClientPool(cfg, httpx.WithConfigStore(cfgStore))
 
 	coordStore := coordination.NewStore(database)
@@ -176,7 +187,6 @@ func New(ctx context.Context, cfgStore *config.Store, logger *slog.Logger, opts 
 	ijStore := ijstore.NewStore(database, metrics)
 	agStore := agentstore.NewStore(database, cfgStore)
 
-	reloader := db.NewOverallConfigReloader(database, cfg, cfgStore)
 	rmService := runtimemetrics.New(cfgStore, reloader, database, coordStore, metrics, logger)
 	workerID := rmService.WorkerID()
 
