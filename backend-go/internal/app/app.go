@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/config"
@@ -242,7 +243,26 @@ func New(ctx context.Context, cfgStore *config.Store, logger *slog.Logger, opts 
 
 	visionPreviews := visionpreviews.NewService(cfgStore, metrics)
 	rmService.SetVisionPreviewGauges(visionPreviews.Gauges)
-	reloader.OnChange(func(*config.Config) {
+	// A1: only preview-affecting dimensions invalidate the preview cache —
+	// an unrelated settings change (webhook URL, poll intervals, ...) used
+	// to flush every cached decode.
+	var lastVisionCfg atomic.Pointer[config.Config]
+	reloader.OnChange(func(c *config.Config) {
+		if c == nil {
+			return
+		}
+		if prev := lastVisionCfg.Load(); prev != nil {
+			p := *prev
+			if p.VisionPreviewMemoryBudgetMB == c.VisionPreviewMemoryBudgetMB &&
+				p.AIAssistantImageMaxSide == c.AIAssistantImageMaxSide &&
+				p.AIAssistantImageMaxBytes == c.AIAssistantImageMaxBytes &&
+				p.MaxImagePixels == c.MaxImagePixels &&
+				p.ImageCPUConcurrency == c.ImageCPUConcurrency {
+				return
+			}
+		}
+		next := *c
+		lastVisionCfg.Store(&next)
 		visionPreviews.ClearCache()
 	})
 
