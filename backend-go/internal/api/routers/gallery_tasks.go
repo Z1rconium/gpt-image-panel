@@ -261,12 +261,13 @@ func (h *GalleryTasksHandler) DownloadAll(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	rows, galleryCount, directJob, err := h.jobs.PrepareDirectDownload(r.Context(), exportJobID)
+	manifest, galleryCount, directJob, err := h.jobs.PrepareDirectDownload(r.Context(), exportJobID)
 	if err != nil {
 		writeServiceError(w, r, h.cfgStore, err)
 		return
 	}
-	h.jobs.StreamDirectExportZip(r.Context(), w, rows, "gpt-images", galleryarchive.ExportOptions{
+	defer manifest.Discard()
+	h.jobs.StreamDirectExportZip(r.Context(), w, manifest, "gpt-images", galleryarchive.ExportOptions{
 		RequestedCount:          int64(galleryCount),
 		IncludeEmptyCollections: true,
 	}, directJob, false)

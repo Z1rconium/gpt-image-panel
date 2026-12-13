@@ -172,8 +172,12 @@ func (s *Service) StartSync(ctx context.Context, req galleryschema.GallerySyncRe
 	return job, nil
 }
 
-// PrepareDirectDownload validates and transitions a queued direct-export job into preparing and loads export rows.
-func (s *Service) PrepareDirectDownload(ctx context.Context, exportJobID string) ([]gallerystore.ExportRow, int, *coordination.GalleryJob, error) {
+// PrepareDirectDownload claims a queued direct-export slot with a single
+// conditional UPDATE, preflights exportable rows into a manifest temp file, and
+// returns the streaming inputs. Rows are never collected: the preflight stats
+// each candidate once and records id/name/bytes/skip-reason lines, so peak
+// memory is one row plus counters (P1-7). The manifest consumer must Discard it.
+func (s *Service) PrepareDirectDownload(ctx context.Context, exportJobID string) (*galleryarchive.DirectExportManifest, int, *coordination.GalleryJob, error) {
 	galleryCount, err := s.gallery.GetGalleryCount(ctx, nil)
 	if err != nil {
 		return nil, 0, nil, err
@@ -201,11 +205,12 @@ func (s *Service) PrepareDirectDownload(ctx context.Context, exportJobID string)
 		}
 	}
 
+	// Single conditional UPDATE restricted to the unstarted state: two
+	// concurrent claims of one slot must let exactly one caller proceed (P1-7).
 	now := s.now().UTC()
 	nowStr := utils.UTCNow(now)
 	expStr := utils.UTCNow(now.Add(time.Duration(DirectExportSlotLeaseSeconds) * time.Second))
-	updatedJob, err := s.coord.UpdateGalleryJob(ctx, exportJobID, map[string]any{
-		"status":           "running",
+	claimed, claimedJob, err := s.coord.ClaimGalleryJobIfUnstarted(ctx, KindExportDirect, exportJobID, map[string]any{
 		"stage":            "preparing",
 		"message":          "Preparing gallery ZIP entries",
 		"progress":         0,
@@ -213,25 +218,27 @@ func (s *Service) PrepareDirectDownload(ctx context.Context, exportJobID string)
 		"started_at":       nowStr,
 		"lease_expires_at": expStr,
 		"error":            nil,
-	}, "", now, "prepare_direct_export_job")
-	if err == nil && updatedJob != nil {
-		directJob = updatedJob
-		s.PublishJobSSE(directJob)
+	}, now)
+	if err != nil {
+		return nil, 0, nil, err
 	}
+	if !claimed || claimedJob == nil {
+		return nil, 0, nil, domainerr.New(http.StatusConflict, "Direct gallery export job is already active or finished")
+	}
+	directJob = claimedJob
+	s.PublishJobSSE(directJob)
 
-	var rows []gallerystore.ExportRow
-	if err := s.gallery.IterGalleryExportRows(ctx, nil, func(row gallerystore.ExportRow) error {
-		rows = append(rows, row)
-		return nil
-	}); err != nil {
-		errMsg := err.Error()
+	cfg := s.cfgStore.Load()
+	manifest, err := galleryarchive.PreflightDirectExport(ctx, cfg, s.iterExportRowSource(ctx, nil), TrustedJobDir(cfg, KindExport), exportJobID)
+	if err != nil {
+		errMsg := s.redactError(err)
 		upd, _ := s.coord.UpdateGalleryJob(context.Background(), exportJobID, s.TerminalUpdate("error", "error", "Failed to build ZIP archive", &errMsg, nil), "", s.now().UTC(), "fail_direct_export_iter")
 		if upd != nil {
 			s.PublishJobSSE(upd)
 		}
 		return nil, 0, nil, err
 	}
-	return rows, galleryCount, directJob, nil
+	return manifest, galleryCount, directJob, nil
 }
 
 // StageImportArchive reserves upload quota, streams archive to a temp file, validates contents, and queues an import job.

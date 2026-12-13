@@ -107,7 +107,8 @@ func (h *GalleryBatchHandler) DownloadBatch(w http.ResponseWriter, r *http.Reque
 		writeServiceError(w, r, h.cfgStore, err)
 		return
 	}
-	h.jobs.StreamDirectExportZip(r.Context(), w, plan.Rows, "gpt-images-selected", galleryarchive.ExportOptions{
+	defer plan.Manifest.Discard()
+	h.jobs.StreamDirectExportZip(r.Context(), w, plan.Manifest, "gpt-images-selected", galleryarchive.ExportOptions{
 		RequestedCount: plan.RequestedCount,
 		InitialSkipped: plan.Skipped,
 	}, plan.Slot, true)

@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/media"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/utils"
 	galleryschema "github.com/Z1rconium/gpt-image-panel/backend-go/internal/schemas/gallery"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/services/gallery_archive"
@@ -125,7 +124,15 @@ func BuildSelectionSkippedAndRows(requestedIDs []string, entries []galleryschema
 	return rows, skipped
 }
 
-func (s *Service) collectExportRowsForJob(ctx context.Context, payload map[string]any) ([]gallerystore.ExportRow, []galleryarchive.SkippedEntry, bool, error) {
+// exportRowSourceForJob resolves a job payload into a single-use streaming row
+// source plus pre-computed skipped entries. Full and filtered exports stream
+// straight from the store's 500-row batch iterator — each batch is delivered
+// after Rows are closed and the read connection has been returned, so the
+// archive writer consumes rows without ever accumulating them (P1-7).
+// Explicit-ID exports keep the materialized ordered rows (bounded by the
+// requested selection) so input order, dedupe, and missing statistics stay
+// exactly as before.
+func (s *Service) exportRowSourceForJob(ctx context.Context, payload map[string]any) (galleryarchive.ExportRowSource, []galleryarchive.SkippedEntry, bool, error) {
 	if rawIDs, hasIDs := payload["ids"]; hasIDs && rawIDs != nil {
 		var ids []string
 		switch v := rawIDs.(type) {
@@ -143,7 +150,7 @@ func (s *Service) collectExportRowsForJob(ctx context.Context, payload map[strin
 			return nil, nil, false, err
 		}
 		rows, skipped := BuildSelectionSkippedAndRows(ids, entries)
-		return rows, skipped, false, nil
+		return sliceExportRowSource(rows), skipped, false, nil
 	}
 
 	if rawFilters, hasFilters := payload["filters"].(map[string]any); hasFilters {
@@ -151,24 +158,48 @@ func (s *Service) collectExportRowsForJob(ctx context.Context, payload map[strin
 		if err != nil {
 			return nil, nil, false, err
 		}
-		rows := make([]gallerystore.ExportRow, 0)
-		if err := s.gallery.IterGalleryExportRows(ctx, filters, func(r gallerystore.ExportRow) error {
-			rows = append(rows, r)
-			return nil
-		}); err != nil {
-			return nil, nil, false, err
-		}
-		return rows, nil, false, nil
+		return s.iterExportRowSource(ctx, filters), nil, false, nil
 	}
 
-	rows := make([]gallerystore.ExportRow, 0)
-	if err := s.gallery.IterGalleryExportRows(ctx, nil, func(r gallerystore.ExportRow) error {
-		rows = append(rows, r)
-		return nil
-	}); err != nil {
-		return nil, nil, false, err
+	return s.iterExportRowSource(ctx, nil), nil, true, nil
+}
+
+// iterExportRowSource wraps the store's batch iterator as an archive row source;
+// yields run with the DB connection already released.
+func (s *Service) iterExportRowSource(ctx context.Context, filters *gallerystore.Filters) galleryarchive.ExportRowSource {
+	return func(yield func(row gallerystore.ExportRow, skipReason string) error) error {
+		return s.gallery.IterGalleryExportRows(ctx, filters, func(row gallerystore.ExportRow) error {
+			return yield(row, "")
+		})
 	}
-	return rows, nil, true, nil
+}
+
+// sliceExportRowSource adapts materialized rows (explicit-ID selections) to the
+// archive row source.
+func sliceExportRowSource(rows []gallerystore.ExportRow) galleryarchive.ExportRowSource {
+	return func(yield func(row gallerystore.ExportRow, skipReason string) error) error {
+		for _, row := range rows {
+			if err := yield(row, ""); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+}
+
+// exportRowFetcher loads entry payloads for one preflight manifest batch.
+func (s *Service) exportRowFetcher() galleryarchive.ExportRowFetcher {
+	return func(ctx context.Context, ids []string) ([]gallerystore.ExportRow, error) {
+		entries, err := s.gallery.GetGalleryEntriesByIDs(ctx, ids)
+		if err != nil {
+			return nil, err
+		}
+		rows := make([]gallerystore.ExportRow, len(entries))
+		for i, e := range entries {
+			rows[i] = gallerystore.ExportRow{Entry: e}
+		}
+		return rows, nil
+	}
 }
 
 // RunExportJob executes one claimed "export" job writing <DATA_DIR>/exports/<job_id>.zip.
@@ -200,7 +231,7 @@ func (s *Service) RunExportJob(ctx context.Context, job *coordination.GalleryJob
 		"progress": 0,
 	}, leaseOwner, "prepare_gallery_export_job")
 
-	rows, skipped, includeEmptyCols, err := s.collectExportRowsForJob(ctx, job.Payload)
+	source, skipped, includeEmptyCols, err := s.exportRowSourceForJob(ctx, job.Payload)
 	if err != nil {
 		if isContextError(err) {
 			return err
@@ -220,12 +251,14 @@ func (s *Service) RunExportJob(ctx context.Context, job *coordination.GalleryJob
 		return nil
 	}
 
-	requestedCount := max(job.RequestedCount, int64(len(rows)+len(skipped)))
-	res, err := galleryarchive.WriteGalleryZipFile(
+	// job.RequestedCount was measured at enqueue time; the streaming writer
+	// recomputes the final count from what it actually processed.
+	requestedCount := max(job.RequestedCount, int64(len(skipped)))
+	res, err := galleryarchive.WriteGalleryZipFileIter(
 		ctx,
 		cfg,
 		collections,
-		rows,
+		source,
 		destPath,
 		galleryarchive.ExportOptions{
 			RequestedCount:          requestedCount,
@@ -270,22 +303,33 @@ func (s *Service) RunExportJob(ctx context.Context, job *coordination.GalleryJob
 	return nil
 }
 
-// StreamDirectExportZip writes HTTP headers and streams ZIP content directly to w, updating directJob if present.
-// When deleteSlotOnFinish is true (e.g. anonymous /api/gallery/batch/download), the temporary export_direct row is deleted in defer.
+// StreamDirectExportZip writes HTTP headers and streams ZIP content directly to w,
+// encoding from a preflight manifest (see PrepareDirectDownload / PrepareBatchDownload),
+// updating directJob if present. The manifest temp file is discarded on all paths.
+// When deleteSlotOnFinish is true (e.g. anonymous /api/gallery/batch/download), the
+// temporary export_direct row is deleted in defer.
 func (s *Service) StreamDirectExportZip(
 	ctx context.Context,
 	w http.ResponseWriter,
-	rows []gallerystore.ExportRow,
+	manifest *galleryarchive.DirectExportManifest,
 	filenamePrefix string,
 	opts galleryarchive.ExportOptions,
 	directJob *coordination.GalleryJob,
 	deleteSlotOnFinish bool,
 ) {
+	if manifest == nil {
+		if directJob != nil && !deleteSlotOnFinish {
+			errMsg := "Missing gallery export manifest"
+			s.updateAndPublish(context.Background(), directJob.JobID, s.TerminalUpdate("error", "error", "Failed to build ZIP archive", &errMsg, nil), "", "fail_direct_export_job")
+		}
+		return
+	}
 	if deleteSlotOnFinish && directJob != nil && directJob.JobID != "" {
 		defer func() {
 			_, _ = s.coord.DeleteGalleryJob(context.Background(), KindExportDirect, directJob.JobID)
 		}()
 	}
+	defer manifest.Discard()
 
 	cfg := s.cfgStore.Load()
 	collections, err := s.gallery.ExportGalleryCollections(ctx)
@@ -297,30 +341,15 @@ func (s *Service) StreamDirectExportZip(
 		return
 	}
 
-	// Precompute header counts matching ResolveBatchDownloadEntries semantics + initial skipped.
-	exportableRows := make([]gallerystore.ExportRow, 0, len(rows))
-	allSkipped := append([]galleryarchive.SkippedEntry(nil), opts.InitialSkipped...)
-	for _, r := range rows {
-		p, ok := media.SafeImagePath(cfg.ImagesDir, r.Entry.Filename)
-		if ok {
-			if info, stErr := os.Stat(p); stErr == nil && info.Mode().IsRegular() {
-				exportableRows = append(exportableRows, r)
-				continue
-			}
-		}
-		idCopy := r.Entry.ID
-		allSkipped = append(allSkipped, galleryarchive.SkippedEntry{
-			ID:       &idCopy,
-			Filename: r.Entry.Filename,
-			Reason:   "image_file_missing",
-		})
-	}
+	// Header counts come from the preflight measurements; nothing is fabricated
+	// and 200 is only sent once the manifest (and therefore the first image
+	// bytes) is ready.
 	reqCount := opts.RequestedCount
 	if reqCount <= 0 {
-		reqCount = int64(len(rows) + len(opts.InitialSkipped))
+		reqCount = manifest.MatchedCount + int64(len(opts.InitialSkipped))
 	}
-	expCount := int64(len(exportableRows))
-	missCount := int64(len(allSkipped))
+	expCount := manifest.ExportableCount
+	missCount := manifest.SkippedCount + int64(len(opts.InitialSkipped))
 
 	zipName := fmt.Sprintf("%s-%s.zip", filenamePrefix, s.now().Format("20060102_150405"))
 	w.Header().Set("Content-Type", "application/zip")
@@ -338,7 +367,6 @@ func (s *Service) StreamDirectExportZip(
 
 	streamOpts := opts
 	streamOpts.RequestedCount = reqCount
-	streamOpts.InitialSkipped = allSkipped
 	if directJob != nil && !deleteSlotOnFinish {
 		throttler := newProgressThrottler(func(updates map[string]any) {
 			u := mapsClone(updates)
@@ -359,7 +387,7 @@ func (s *Service) StreamDirectExportZip(
 		}
 	}
 
-	res, err := galleryarchive.StreamGalleryZip(ctx, cfg, collections, exportableRows, w, streamOpts)
+	res, err := galleryarchive.StreamGalleryZipFromManifest(ctx, cfg, collections, manifest, s.exportRowFetcher(), w, streamOpts)
 	if directJob != nil && !deleteSlotOnFinish {
 		cleanCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()

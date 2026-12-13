@@ -28,9 +28,10 @@ func missingBatchIDs(requested []string, entries []galleryschema.GalleryEntry) [
 	return missing
 }
 
-// BatchDownloadPlan carries resolved export rows, skipped entries, and slot reservation for a batch ZIP download.
+// BatchDownloadPlan carries the preflight manifest, skipped entries, and slot
+// reservation for a batch ZIP download.
 type BatchDownloadPlan struct {
-	Rows           []gallerystore.ExportRow
+	Manifest       *galleryarchive.DirectExportManifest
 	Skipped        []galleryarchive.SkippedEntry
 	RequestedCount int64
 	Slot           *coordination.GalleryJob
@@ -138,9 +139,11 @@ func (s *Service) BatchFavorite(ctx context.Context, req galleryschema.GalleryBa
 	}, nil
 }
 
-// PrepareBatchDownload resolves export rows for a selection and reserves a direct-export ZIP slot.
+// PrepareBatchDownload resolves a selection and preflights exportable rows into a
+// manifest temp file (never a full row slice, P1-7), then reserves a direct-export
+// ZIP slot. On failure after the preflight the manifest is discarded here.
 func (s *Service) PrepareBatchDownload(ctx context.Context, req galleryschema.GalleryBatchRequest) (*BatchDownloadPlan, error) {
-	var rows []gallerystore.ExportRow
+	var source galleryarchive.ExportRowSource
 	var skipped []galleryarchive.SkippedEntry
 	var requestedCount int64
 
@@ -149,16 +152,8 @@ func (s *Service) PrepareBatchDownload(ctx context.Context, req galleryschema.Ga
 		if err != nil {
 			return nil, err
 		}
-		if err := s.gallery.IterGalleryExportRows(ctx, filters, func(row gallerystore.ExportRow) error {
-			rows = append(rows, row)
-			return nil
-		}); err != nil {
-			return nil, err
-		}
-		if len(rows) == 0 {
-			return nil, domainerr.New(http.StatusNotFound, "Gallery entries not found")
-		}
-		requestedCount = int64(len(rows))
+		// Streamed preflight: matched count comes from the preflight pass.
+		source = s.iterExportRowSource(ctx, filters)
 	} else {
 		entries, err := s.gallery.GetGalleryEntriesByIDs(ctx, req.IDs)
 		if err != nil {
@@ -167,18 +162,34 @@ func (s *Service) PrepareBatchDownload(ctx context.Context, req galleryschema.Ga
 		if len(entries) == 0 {
 			return nil, domainerr.New(http.StatusNotFound, "Gallery entries not found")
 		}
+		var rows []gallerystore.ExportRow
 		rows, skipped = BuildSelectionSkippedAndRows(req.IDs, entries)
 		requestedCount = int64(len(req.IDs))
+		source = sliceExportRowSource(rows)
+	}
+
+	cfg := s.cfgStore.Load()
+	manifest, err := galleryarchive.PreflightDirectExport(ctx, cfg, source, TrustedJobDir(cfg, KindExport), "batch-"+randomHex(8))
+	if err != nil {
+		return nil, err
+	}
+	if requestedCount <= 0 {
+		requestedCount = manifest.MatchedCount
+	}
+	if manifest.MatchedCount == 0 {
+		manifest.Discard()
+		return nil, domainerr.New(http.StatusNotFound, "Gallery entries not found")
 	}
 
 	slot, err := s.ReserveDirectExportSlot(ctx, "gpt-images-selected", int(requestedCount), "preparing", "Preparing gallery ZIP entries", map[string]any{
 		"filename_prefix": "gpt-images-selected",
 	})
 	if err != nil {
+		manifest.Discard()
 		return nil, err
 	}
 	return &BatchDownloadPlan{
-		Rows:           rows,
+		Manifest:       manifest,
 		Skipped:        skipped,
 		RequestedCount: requestedCount,
 		Slot:           slot,

@@ -516,6 +516,59 @@ func (s *Store) UpdateGalleryJobProgress(
 	return updated, err
 }
 
+// ClaimGalleryJobIfUnstarted transitions one unstarted gallery job (status
+// running, stage queued) with a single conditional UPDATE and returns the
+// updated row. claimed is false when the job was missing or no longer in the
+// unstarted state, so two concurrent claims of one slot let exactly one caller
+// proceed (P1-7); the decision comes from RowsAffected, never a read-then-update.
+func (s *Store) ClaimGalleryJobIfUnstarted(
+	ctx context.Context,
+	kind, jobID string,
+	updates map[string]any,
+	now time.Time,
+) (claimed bool, job *GalleryJob, err error) {
+	normalized := normalizeGalleryJobUpdates(updates, now)
+	if len(normalized) == 0 {
+		return false, nil, errors.New("claim updates are required")
+	}
+	keys := slices.Sorted(maps.Keys(normalized))
+	setParts := make([]string, len(keys))
+	vals := make([]any, len(keys))
+	for i, k := range keys {
+		setParts[i] = k + " = ?"
+		vals[i] = normalized[k]
+	}
+
+	var out *GalleryJob
+	err = s.db.WriteTx(ctx, func(conn *sql.Conn) error {
+		args := append(append([]any(nil), vals...), jobID, kind)
+		res, err := conn.ExecContext(
+			ctx,
+			`UPDATE gallery_jobs SET `+strings.Join(setParts, ", ")+`
+			 WHERE job_id = ? AND kind = ? AND status = 'running' AND stage = 'queued'`,
+			args...,
+		)
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		if n <= 0 {
+			return nil
+		}
+		row := conn.QueryRowContext(ctx, `SELECT `+galleryJobColumnsSQL+` FROM gallery_jobs WHERE job_id = ?`, jobID)
+		j, err := scanGalleryJob(row)
+		if err != nil {
+			return err
+		}
+		out = j
+		return nil
+	}, db.WithMetricName("claim_gallery_job_if_unstarted"))
+	if err != nil {
+		return false, nil, err
+	}
+	return out != nil, out, nil
+}
+
 // RequestGalleryJobCancellation cancels a queued job immediately or requests cooperative cancellation for a running job.
 func (s *Store) RequestGalleryJobCancellation(ctx context.Context, kind, jobID string, now time.Time) (*GalleryJob, error) {
 	normKind := strings.TrimSpace(kind)
