@@ -642,13 +642,28 @@ func (s *Service) runClaimedJobWithLeaseRenewal(
 		}
 		interval := time.Duration(max(5, renewEvery)) * time.Second
 		leaseDur := time.Duration(GalleryJobLeaseSeconds) * time.Second
+		// Local view of the lease expiry, anchored to the pre-write moment
+		// of every successful renewal. Without a deadline, persistent
+		// renewal errors (e.g. a wedged SQLite) would retry forever while
+		// the DB lease expires and a second instance claims the same job;
+		// RenewUntilLost now gives up once the remaining budget no longer
+		// fits another retry, matching the imagejobs lease guard.
+		leaseDeadline := s.now().Add(leaseDur)
 		eg.Go(func() error {
 			return leaserenewal.RenewUntilLost(gCtx, leaserenewal.Config{
-				Interval:      interval,
-				RetryInterval: 5 * time.Second,
+				Interval:           interval,
+				RetryInterval:      5 * time.Second,
+				MinimumRetryBudget: 5 * time.Second,
+				Deadline: func() time.Time {
+					return leaseDeadline
+				},
 				RenewFn: func(rCtx context.Context) (bool, error) {
-					now := s.now()
-					return s.coord.RenewGalleryJobLease(rCtx, job.JobID, leaseOwner, now.Add(leaseDur), now)
+					started := s.now()
+					renewed, err := s.coord.RenewGalleryJobLease(rCtx, job.JobID, leaseOwner, started.Add(leaseDur), started)
+					if err == nil && renewed && started.Add(leaseDur).After(leaseDeadline) {
+						leaseDeadline = started.Add(leaseDur)
+					}
+					return renewed, err
 				},
 				OnLost: func() {
 					if s.logger != nil {

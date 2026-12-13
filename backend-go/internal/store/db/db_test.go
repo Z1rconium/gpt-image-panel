@@ -280,3 +280,115 @@ func TestSQLiteStmtCacheDSNAndLifecycle(t *testing.T) {
 		t.Fatalf("Close: %v", err)
 	}
 }
+
+func TestWriteTxRollsBackOnPanic(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "app.sqlite3")
+	seedPythonSchema(t, dbPath)
+
+	cfgStore := newTestConfigStore(t, dbPath)
+	d, err := Open(cfgStore, observability.NewMetricsStore(16), slog.Default())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	ctx := context.Background()
+	if err := d.WriteTx(ctx, func(conn *sql.Conn) error {
+		_, err := conn.ExecContext(ctx, "CREATE TABLE panic_probe (id INTEGER PRIMARY KEY, value TEXT NOT NULL)")
+		return err
+	}); err != nil {
+		t.Fatalf("seed probe table: %v", err)
+	}
+
+	panicked := func() (p any) {
+		defer func() { p = recover() }()
+		_ = d.WriteTx(ctx, func(conn *sql.Conn) error {
+			if _, err := conn.ExecContext(ctx, "INSERT INTO panic_probe (value) VALUES ('leaked')"); err != nil {
+				return err
+			}
+			panic("boom")
+		})
+		return nil
+	}()
+	if panicked != "boom" {
+		t.Fatalf("expected panic to propagate to caller, got %v", panicked)
+	}
+
+	// The write pool recycles a single connection and go-sqlite3 does not
+	// reset transaction state on Close, so an un-rolled-back transaction
+	// would make every later write fail with "cannot start a transaction
+	// within a transaction".
+	if err := d.WriteTx(ctx, func(conn *sql.Conn) error {
+		_, err := conn.ExecContext(ctx, "INSERT INTO panic_probe (value) VALUES ('after-panic')")
+		return err
+	}); err != nil {
+		t.Fatalf("write after panic (transaction state leaked on pooled conn): %v", err)
+	}
+
+	var leaked int
+	if err := d.Read(ctx, func(conn *sql.Conn) error {
+		return conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM panic_probe WHERE value = 'leaked'").Scan(&leaked)
+	}); err != nil {
+		t.Fatalf("count leaked rows: %v", err)
+	}
+	if leaked != 0 {
+		t.Fatalf("panicked transaction leaked %d rows", leaked)
+	}
+}
+
+func TestBestEffortWriteTxRollsBackOnPanic(t *testing.T) {
+	t.Parallel()
+
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "app.sqlite3")
+	seedPythonSchema(t, dbPath)
+
+	cfgStore := newTestConfigStore(t, dbPath)
+	d, err := Open(cfgStore, observability.NewMetricsStore(16), slog.Default())
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() { _ = d.Close() }()
+
+	ctx := context.Background()
+	if err := d.WriteTx(ctx, func(conn *sql.Conn) error {
+		_, err := conn.ExecContext(ctx, "CREATE TABLE panic_probe_be (id INTEGER PRIMARY KEY, value TEXT NOT NULL)")
+		return err
+	}); err != nil {
+		t.Fatalf("seed probe table: %v", err)
+	}
+
+	panicked := func() (p any) {
+		defer func() { p = recover() }()
+		_ = d.BestEffortWriteTx(ctx, func(conn *sql.Conn) error {
+			if _, err := conn.ExecContext(ctx, "INSERT INTO panic_probe_be (value) VALUES ('leaked')"); err != nil {
+				return err
+			}
+			panic("boom-best-effort")
+		})
+		return nil
+	}()
+	if panicked != "boom-best-effort" {
+		t.Fatalf("expected panic to propagate to caller, got %v", panicked)
+	}
+
+	if err := d.WriteTx(ctx, func(conn *sql.Conn) error {
+		_, err := conn.ExecContext(ctx, "INSERT INTO panic_probe_be (value) VALUES ('after-panic')")
+		return err
+	}); err != nil {
+		t.Fatalf("write after panic (transaction state leaked on pooled conn): %v", err)
+	}
+
+	var leaked int
+	if err := d.Read(ctx, func(conn *sql.Conn) error {
+		return conn.QueryRowContext(ctx, "SELECT COUNT(*) FROM panic_probe_be WHERE value = 'leaked'").Scan(&leaked)
+	}); err != nil {
+		t.Fatalf("count leaked rows: %v", err)
+	}
+	if leaked != 0 {
+		t.Fatalf("panicked transaction leaked %d rows", leaked)
+	}
+}

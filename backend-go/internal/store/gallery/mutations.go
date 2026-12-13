@@ -630,6 +630,9 @@ func (s *Store) GetGalleryIDs(ctx context.Context, filters *Filters) ([]string, 
 	whereSQL, params := BuildGalleryFilterWhere(filters, s.db.FTSAvailable())
 	var ids []string
 	err := s.db.Read(ctx, func(conn *sql.Conn) error {
+		// db.Read may re-run this closure on SQLITE_BUSY: reset accumulated
+		// state instead of appending duplicates.
+		ids = ids[:0]
 		rows, err := conn.QueryContext(ctx, `SELECT id FROM gallery_entries`+whereSQL+` ORDER BY sort_seq DESC, id DESC`, params...)
 		if err != nil {
 			return err
@@ -662,6 +665,9 @@ func (s *Store) IterGalleryExportRows(ctx context.Context, filters *Filters, fn 
 		var nextSeq int64
 		var nextID string
 		err := s.db.Read(ctx, func(conn *sql.Conn) error {
+			// db.Read may re-run this closure on SQLITE_BUSY: reset
+			// accumulated state instead of appending duplicates.
+			batch = batch[:0]
 			curWhere := whereSQL
 			curArgs := append([]any(nil), params...)
 			if lastSeq != nil && lastID != nil {

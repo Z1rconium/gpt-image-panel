@@ -272,10 +272,32 @@ func (f *KeyedFeed) runPoller(ctx context.Context) {
 		}
 		edges, err := f.readEdges(ctx, keys)
 		if err != nil {
-			if f.logger != nil {
-				f.logger.Warn("SSE poller edge query error", slog.String("feed", f.name), slog.String("error", err.Error()))
+			if ctx.Err() != nil {
+				return
 			}
-			return
+			if f.logger != nil {
+				f.logger.Warn("SSE poller edge query error; backing off and retrying",
+					slog.String("feed", f.name), slog.String("error", err.Error()))
+			}
+			// A transient read error (SQLITE_BUSY, a checkpoint, ...) must
+			// not kill the poller: already-subscribed connections would
+			// silently stop receiving cross-instance events until some new
+			// Subscribe happened to restart it. Back off and keep polling;
+			// the poller still exits on ctx cancellation or when all
+			// subscribers are gone.
+			maxBackoff := 2.0
+			if cfg := f.cfgStore.Load(); cfg != nil && cfg.SSEIdleBackoffMaxSeconds > 0 {
+				maxBackoff = cfg.SSEIdleBackoffMaxSeconds
+			}
+			delay = NextPollDelay(f.baseInterval.Seconds(), delay, false, maxBackoff)
+			resetTimer(time.Duration(delay * float64(time.Second)))
+			select {
+			case <-ctx.Done():
+				return
+			case <-topoWake:
+			case <-timer.C:
+			}
+			continue
 		}
 		if f.metrics != nil && f.pollMetricName != "" {
 			f.metrics.Increment(f.pollMetricName, 1)

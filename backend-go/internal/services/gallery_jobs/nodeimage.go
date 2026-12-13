@@ -252,11 +252,17 @@ func (s *Service) RunNodeImageUploadJob(ctx context.Context, job *coordination.G
 
 	persistProgress := func(stage, msg string, force bool) {
 		ordered, proc, up, fail, _ := buildOrderedResults()
-		payload["results"] = ordered
 		pct := 100
 		if reqCount > 0 {
 			pct = min(99, int(math.RoundToEven(float64(min(proc, reqCount))/float64(reqCount)*100.0)))
 		}
+		// Concurrent upload workers reach this via the progress throttler,
+		// which runs its emit callback outside its own lock: snapshot the
+		// shared payload under mu, then publish without holding it.
+		mu.Lock()
+		payload["results"] = ordered
+		payloadSnapshot := maps.Clone(payload)
+		mu.Unlock()
 		if force {
 			upd := s.updateAndPublish(ctx, job.JobID, map[string]any{
 				"stage":           stage,
@@ -266,7 +272,7 @@ func (s *Service) RunNodeImageUploadJob(ctx context.Context, job *coordination.G
 				"processed_count": proc,
 				"uploaded_count":  up,
 				"failed_count":    fail,
-				"payload":         maps.Clone(payload),
+				"payload":         payloadSnapshot,
 			}, leaseOwner, "progress_nodeimage_upload_job")
 			if upd != nil {
 				if cr, _ := upd.Payload["cancel_requested"].(bool); cr {
@@ -285,7 +291,7 @@ func (s *Service) RunNodeImageUploadJob(ctx context.Context, job *coordination.G
 			"processed_count": proc,
 			"uploaded_count":  up,
 			"failed_count":    fail,
-			"payload":         maps.Clone(payload),
+			"payload":         payloadSnapshot,
 		}, leaseOwner, s.now())
 	}
 

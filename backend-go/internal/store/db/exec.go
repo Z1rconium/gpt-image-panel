@@ -98,6 +98,9 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 }
 
 // Read executes fn against a read-only pooled connection with busy/locked retry policy.
+// On SQLITE_BUSY/LOCKED the whole fn may be re-invoked after a backoff sleep, so
+// fn must be idempotent: reset any accumulator state it appends to instead of
+// accumulating across retries.
 func (d *DB) Read(ctx context.Context, fn func(conn *sql.Conn) error, opts ...RunOption) error {
 	if d == nil || d.readPool == nil {
 		return errors.New("database is not open")
@@ -236,6 +239,17 @@ func (d *DB) writeTxOnce(
 		d.metrics.ObserveMs("sqlite.write_lock_wait_ms", float64(time.Since(beginStarted).Nanoseconds())/1e6)
 	}
 
+	// A panic inside fn must not leave the transaction open: the write pool
+	// is a single recycled connection and go-sqlite3 does not reset
+	// transaction state on Close, so an abandoned BEGIN would fail every
+	// later write with "cannot start a transaction within a transaction".
+	defer func() {
+		if r := recover(); r != nil {
+			_, _ = conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
+			panic(r)
+		}
+	}()
+
 	observeHold := func() {
 		holdMs := float64(time.Since(beginStarted).Nanoseconds()) / 1e6
 		if d.metrics != nil {
@@ -303,6 +317,14 @@ func (d *DB) BestEffortWriteTx(ctx context.Context, fn func(conn *sql.Conn) erro
 	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
 		return nil
 	}
+	// See writeTxOnce: a panic in fn must not strand the single write
+	// connection inside an un-rolled-back transaction.
+	defer func() {
+		if r := recover(); r != nil {
+			_, _ = conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
+			panic(r)
+		}
+	}()
 	if err := fn(conn); err != nil {
 		_, _ = conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
 		if IsSQLiteBusy(err) {

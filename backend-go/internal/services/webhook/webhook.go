@@ -67,14 +67,19 @@ type Service struct {
 	pool     *httpx.ClientPool
 	logger   *slog.Logger
 	wg       sync.WaitGroup
+	stopCtx  context.Context
+	stopFn   context.CancelFunc
 }
 
 // NewService constructs a webhook Service.
 func NewService(cfgStore *config.Store, pool *httpx.ClientPool, logger *slog.Logger) *Service {
+	stopCtx, stopFn := context.WithCancel(context.Background())
 	return &Service{
 		cfgStore: cfgStore,
 		pool:     pool,
 		logger:   logger,
+		stopCtx:  stopCtx,
+		stopFn:   stopFn,
 	}
 }
 
@@ -137,7 +142,8 @@ func SignWebhookBody(secret string, body []byte, timestamp string) string {
 	return hex.EncodeToString(mac.Sum(nil))
 }
 
-// DeliverAsync launches a tracked background webhook delivery.
+// DeliverAsync launches a tracked background webhook delivery. The delivery
+// stops retrying once Shutdown cancels the service context.
 func (s *Service) DeliverAsync(webhookURL string, job generation.GenerateJobStatus) {
 	if strings.TrimSpace(webhookURL) == "" {
 		return
@@ -145,8 +151,26 @@ func (s *Service) DeliverAsync(webhookURL string, job generation.GenerateJobStat
 	s.wg.Add(1)
 	go func() {
 		defer s.wg.Done()
-		s.Deliver(context.Background(), webhookURL, job)
+		s.Deliver(s.stopCtx, webhookURL, job)
 	}()
+}
+
+// Shutdown cancels in-flight webhook deliveries and waits for them to stop
+// within ctx's budget. Deliveries are one-shot (the queued webhook row is
+// popped before delivery), so draining prevents losing them on shutdown.
+func (s *Service) Shutdown(ctx context.Context) {
+	s.stopFn()
+	done := make(chan struct{})
+	go func() {
+		s.wg.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+		// Deliveries that ignore cancellation (e.g. blocked in DNS) keep
+		// running in the background; do not block shutdown on them.
+	}
 }
 
 // Deliver synchronously sends one signed webhook payload with bounded retries and SSRF checks.

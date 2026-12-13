@@ -386,11 +386,24 @@ func (c *Container) Shutdown(ctx context.Context) {
 	if err := c.AgentSvc.Shutdown(ctx); err != nil {
 		c.Logger.Warn("Agent runs shutdown error", slog.String("error", err.Error()))
 	}
-	c.bgWg.Wait()
+	// bgWg.Wait() alone can hang shutdown forever if one background task
+	// ignores cancellation: bound it by the caller-provided drain budget.
+	bgDone := make(chan struct{})
+	go func() {
+		c.bgWg.Wait()
+		close(bgDone)
+	}()
+	select {
+	case <-bgDone:
+	case <-ctx.Done():
+		c.Logger.Warn("Background workers did not drain within shutdown budget", slog.String("error", ctx.Err().Error()))
+	}
 	c.AssistantSvc.Drain()
 	if err := c.VisionPreviews.Drain(ctx); err != nil {
 		c.Logger.Warn("Vision preview drain error", slog.String("error", err.Error()))
 	}
+	// One-shot webhooks must be drained before the shared HTTP pool closes.
+	c.ImageJobs.DrainWebhooks(ctx)
 	cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancelCleanup()
 	if err := c.Coord.DeleteWorkerHeartbeat(cleanupCtx, c.WorkerID); err != nil {

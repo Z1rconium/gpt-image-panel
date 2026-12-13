@@ -498,7 +498,14 @@ func (s *Service) spawnTurn(turnID string) {
 	s.mu.Lock()
 	s.activeTurns[turnID] = true
 	s.mu.Unlock()
-	go s.executeTurn(s.runCtx, turnID)
+	// Add must happen in the spawning goroutine before Wait can observe a
+	// zero counter, otherwise Shutdown could pass finalizersWG.Wait() and
+	// close the DB while this turn is still finalizing.
+	s.finalizersWG.Add(1)
+	go func() {
+		defer s.finalizersWG.Done()
+		s.executeTurn(s.runCtx, turnID)
+	}()
 }
 
 func turnAccepted(turn *agentstore.TurnRecord, created bool) agentschema.AgentTurnAccepted {

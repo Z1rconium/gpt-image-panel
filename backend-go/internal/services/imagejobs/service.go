@@ -348,6 +348,15 @@ func (s *Service) PublishGenerateJobRow(ctx context.Context, row *ijstore.JobRec
 	return status
 }
 
+// DrainWebhooks cancels in-flight webhook deliveries and waits for them to
+// stop within ctx's budget. Webhooks are one-shot, so draining prevents
+// losing a queued delivery when the process shuts down.
+func (s *Service) DrainWebhooks(ctx context.Context) {
+	if s.webhook != nil {
+		s.webhook.Shutdown(ctx)
+	}
+}
+
 func (s *Service) broadcastJobStatus(status generation.GenerateJobStatus, debounceList bool) {
 	jf, lf := s.ensureSSEFeeds()
 	if jf != nil {

@@ -245,10 +245,8 @@ func (s *Service) executeTurn(baseCtx context.Context, turnID string) {
 	claimCancel()
 	if baseCtx.Err() != nil {
 		if claimed {
-			s.finalizersWG.Add(1)
 			msg := "The server stopped before the turn started."
 			_, _ = s.store.FinishTurn(context.Background(), turnID, "interrupted", &msg, nil, nil, &owner)
-			s.finalizersWG.Done()
 		}
 		return
 	}
@@ -431,8 +429,8 @@ func (s *Service) executeTurn(baseCtx context.Context, turnID string) {
 	loopCancel()
 	bgWG.Wait()
 
-	s.finalizersWG.Add(1)
-	defer s.finalizersWG.Done()
+	// Counted by spawnTurn: Shutdown cannot observe a zero WaitGroup while
+	// this goroutine is still going to touch the store.
 	run.finalize(status, errMsg)
 }
 

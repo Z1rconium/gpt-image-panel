@@ -90,6 +90,9 @@ func (s *Store) StreamGalleryR2SyncBatches(
 		}
 		var batch []R2SyncCandidate
 		err := s.db.Read(ctx, func(conn *sql.Conn) error {
+			// db.Read may re-run this closure on SQLITE_BUSY: reset
+			// accumulated state instead of appending duplicates.
+			batch = batch[:0]
 			var rows *sql.Rows
 			var qErr error
 			if fullReconcile {

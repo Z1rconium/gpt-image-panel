@@ -3,6 +3,7 @@ package ssefeed
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
 	"os"
 	"path/filepath"
@@ -479,6 +480,62 @@ func BenchmarkPrepareEvent(b *testing.B) {
 		ev := feed.Prepare(Event{Event: "job", Data: data})
 		if ev.Payload == nil {
 			b.Fatal("payload not encoded")
+		}
+	}
+}
+
+func TestKeyedFeedPollerSurvivesTransientReadErrors(t *testing.T) {
+	t.Parallel()
+	cfgStore, _, m, cleanup := openSSETestDB(t, nil)
+	defer cleanup()
+
+	var failures atomic.Int32
+	feed := NewKeyedFeed(
+		"test",
+		cfgStore,
+		m,
+		nil,
+		"",
+		25*time.Millisecond,
+		func(ctx context.Context, keys []string) (map[string]string, error) {
+			if failures.Add(1) <= 2 {
+				// Simulate SQLITE_BUSY-style transient read errors.
+				return nil, errors.New("database is locked (5) (SQLITE_BUSY)")
+			}
+			out := make(map[string]string, len(keys))
+			for _, k := range keys {
+				out[k] = "edge-v1"
+			}
+			return out, nil
+		},
+		func(ctx context.Context, key string) (Event, error) {
+			return Event{Event: "job", Data: "recovered"}, nil
+		},
+	)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	ch, unsub := feed.Subscribe(ctx, "job-1")
+	defer unsub()
+
+	// Before the resilience fix, the first readEdges error killed the
+	// poller and this event never arrived; the feed stayed silent until a
+	// new Subscribe happened to restart the poller.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		select {
+		case ev := <-ch:
+			if ev.Missing {
+				t.Fatalf("unexpected missing event: %+v", ev)
+			}
+			if ev.Data != "recovered" {
+				t.Fatalf("unexpected event data: %v", ev.Data)
+			}
+			return
+		case <-time.After(50 * time.Millisecond):
+			if time.Now().After(deadline) {
+				t.Fatal("poller did not survive transient read errors: no event within 5s")
+			}
 		}
 	}
 }
