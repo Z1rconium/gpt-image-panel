@@ -291,6 +291,28 @@ func (s *Store) TouchWorkerHeartbeat(ctx context.Context, workerID string, activ
 	})
 }
 
+// TouchWorkerHeartbeatLiveness updates only last_seen_at, preserving the
+// active-units count (A3: the ~15s pure-liveness loop used to overwrite the
+// dispatcher's ~5s real active count with 0 on every tick). The insert keeps
+// active_units=0 so a first-ever heartbeat still creates a usable row.
+func (s *Store) TouchWorkerHeartbeatLiveness(ctx context.Context, workerID string, now time.Time) error {
+	if workerID == "" {
+		return nil
+	}
+	nowStr := utils.UTCNow(now.UTC())
+	return s.db.BestEffortWriteTx(ctx, func(conn *sql.Conn) error {
+		_, err := conn.ExecContext(
+			ctx,
+			`INSERT INTO worker_heartbeats (worker_id, last_seen_at, active_units)
+			 VALUES (?, ?, 0)
+			 ON CONFLICT(worker_id) DO UPDATE SET
+			   last_seen_at = excluded.last_seen_at`,
+			workerID, nowStr,
+		)
+		return err
+	})
+}
+
 // CountOtherActiveWorkers counts active worker heartbeat rows belonging to other worker IDs within window.
 func (s *Store) CountOtherActiveWorkers(ctx context.Context, selfWorkerID string, window time.Duration, now time.Time) (int, error) {
 	cutoff := utils.UTCNow(now.UTC().Add(-window))

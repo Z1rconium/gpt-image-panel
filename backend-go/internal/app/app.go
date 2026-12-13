@@ -347,6 +347,26 @@ func (c *Container) StartupMaintenance(ctx context.Context) {
 	}
 }
 
+// supervisor constants bound restarts of background loops that exit with an
+// unexpected error or panic (A3): recoverable loops restart with backoff,
+// then give up loudly instead of crashing the process or dying silently.
+const (
+	supervisorMaxRestarts    = 5
+	supervisorRestartBackoff = 1 * time.Second
+	supervisorMaxBackoff     = 30 * time.Second
+)
+
+// runWorkerLoop invokes fn, converting a panic into an error so the
+// supervisor — not process exit — decides what a background failure means.
+func runWorkerLoop(ctx context.Context, fn func(context.Context) error) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("panic: %v", r)
+		}
+	}()
+	return fn(ctx)
+}
+
 // StartWorkers launches all enabled background dispatchers and maintenance loops.
 func (c *Container) StartWorkers() {
 	c.bgMu.Lock()
@@ -360,12 +380,43 @@ func (c *Container) StartWorkers() {
 		c.pollCtx.set(bgCtx)
 	}
 
+	// Supervised start: an unexpected worker exit is logged with the stop
+	// reason, retried with backoff up to supervisorMaxRestarts, and given
+	// up loudly; ctx cancellation and clean (nil) returns never restart.
 	startWorker := func(name string, fn func(context.Context) error) {
 		c.bgWg.Add(1)
 		go func() {
 			defer c.bgWg.Done()
-			if err := fn(bgCtx); err != nil && !errors.Is(err, context.Canceled) {
-				c.Logger.Warn("Background worker stopped with error", slog.String("worker", name), slog.String("error", err.Error()))
+			backoff := supervisorRestartBackoff
+			for attempt := 0; ; attempt++ {
+				err := runWorkerLoop(bgCtx, fn)
+				if err == nil || errors.Is(err, context.Canceled) || bgCtx.Err() != nil {
+					if err != nil {
+						c.Logger.Info("Background worker stopped on shutdown",
+							slog.String("worker", name), slog.String("error", err.Error()))
+					}
+					return
+				}
+				if attempt >= supervisorMaxRestarts {
+					c.Logger.Error("Background worker gave up after repeated failures",
+						slog.String("worker", name),
+						slog.String("error", err.Error()),
+						slog.Int("restarts", attempt),
+					)
+					return
+				}
+				c.Logger.Warn("Background worker stopped unexpectedly; restarting",
+					slog.String("worker", name),
+					slog.String("error", err.Error()),
+					slog.Int("attempt", attempt+1),
+					slog.Duration("backoff", backoff),
+				)
+				select {
+				case <-bgCtx.Done():
+					return
+				case <-time.After(backoff):
+				}
+				backoff = min(backoff*2, supervisorMaxBackoff)
 			}
 		}()
 	}
@@ -432,6 +483,34 @@ func (c *Container) StartWorkers() {
 	}
 }
 
+// drainStep runs one shutdown phase and records its duration and outcome
+// (A3): drains previously finished silently, so a timed-out phase was
+// indistinguishable from a clean one.
+func (c *Container) drainStep(name string, fn func() error, done <-chan struct{}, ctx context.Context) {
+	started := time.Now()
+	if fn != nil {
+		if err := fn(); err != nil {
+			c.Logger.Warn("Shutdown drain failed",
+				slog.String("step", name),
+				slog.Duration("elapsed", time.Since(started)),
+				slog.String("error", err.Error()))
+			return
+		}
+	}
+	if done != nil {
+		select {
+		case <-done:
+		case <-ctx.Done():
+			c.Logger.Warn("Shutdown drain exceeded its budget",
+				slog.String("step", name),
+				slog.Duration("elapsed", time.Since(started)),
+				slog.String("error", ctx.Err().Error()))
+			return
+		}
+	}
+	c.Logger.Info("Shutdown drain finished", slog.String("step", name), slog.Duration("elapsed", time.Since(started)))
+}
+
 // Shutdown drains active admissions, stops background workers, closes shared HTTP pools, and closes owned DB connections.
 func (c *Container) Shutdown(ctx context.Context) {
 	if c == nil {
@@ -456,11 +535,7 @@ func (c *Container) Shutdown(ctx context.Context) {
 		c.bgWg.Wait()
 		close(bgDone)
 	}()
-	select {
-	case <-bgDone:
-	case <-ctx.Done():
-		c.Logger.Warn("Background workers did not drain within shutdown budget", slog.String("error", ctx.Err().Error()))
-	}
+	c.drainStep("background_workers", nil, bgDone, ctx)
 	// SSE feed edge pollers are not part of bgWg; they observe the same
 	// cancellation, so bound their drain before the pool and DB close.
 	sseDone := make(chan struct{})
@@ -469,22 +544,27 @@ func (c *Container) Shutdown(ctx context.Context) {
 		c.GalleryJobs.WaitSSEFeeds()
 		close(sseDone)
 	}()
-	select {
-	case <-sseDone:
-	case <-ctx.Done():
-		c.Logger.Warn("SSE feed pollers did not drain within shutdown budget", slog.String("error", ctx.Err().Error()))
-	}
-	c.AssistantSvc.Drain()
-	if err := c.VisionPreviews.Drain(ctx); err != nil {
-		c.Logger.Warn("Vision preview drain error", slog.String("error", err.Error()))
-	}
+	c.drainStep("sse_feed_pollers", nil, sseDone, ctx)
+	c.drainStep("assistant_slots", func() error {
+		c.AssistantSvc.Drain()
+		return nil
+	}, nil, ctx)
+	c.drainStep("vision_previews", func() error {
+		return c.VisionPreviews.Drain(ctx)
+	}, nil, ctx)
 	// One-shot webhooks must be drained before the shared HTTP pool closes.
-	c.ImageJobs.DrainWebhooks(ctx)
+	c.drainStep("webhooks", func() error {
+		c.ImageJobs.DrainWebhooks(ctx)
+		return nil
+	}, nil, ctx)
 	cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancelCleanup()
-	if err := c.Coord.DeleteWorkerHeartbeat(cleanupCtx, c.WorkerID); err != nil {
-		c.Logger.Warn("Worker heartbeat cleanup failed", slog.String("error", err.Error()))
-	}
+	c.drainStep("worker_heartbeat_cleanup", func() error {
+		if err := c.Coord.DeleteWorkerHeartbeat(cleanupCtx, c.WorkerID); err != nil {
+			return err
+		}
+		return nil
+	}, nil, ctx)
 	if c.HTTPPool != nil {
 		c.HTTPPool.Close()
 	}

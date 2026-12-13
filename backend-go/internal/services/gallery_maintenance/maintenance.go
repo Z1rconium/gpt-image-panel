@@ -659,8 +659,12 @@ func (s *Service) RunScheduledR2Sync(ctx context.Context, workerID string) error
 }
 
 // RunWorkerHeartbeat writes periodic liveness heartbeats into worker_heartbeats.
+//
+// A3: this is a pure liveness update — the active-units count is owned by
+// the image dispatcher's ~5s heartbeat, which this 15s loop previously
+// overwrote with 0 on every tick.
 func (s *Service) RunWorkerHeartbeat(ctx context.Context, workerID string) error {
-	_ = s.coord.TouchWorkerHeartbeat(ctx, workerID, 0, s.now())
+	_ = s.coord.TouchWorkerHeartbeatLiveness(ctx, workerID, s.now())
 	ticker := time.NewTicker(workerHeartbeatInterval)
 	defer ticker.Stop()
 	for {
@@ -668,7 +672,7 @@ func (s *Service) RunWorkerHeartbeat(ctx context.Context, workerID string) error
 		case <-ctx.Done():
 			return nil
 		case <-ticker.C:
-			_ = s.coord.TouchWorkerHeartbeat(ctx, workerID, 0, s.now())
+			_ = s.coord.TouchWorkerHeartbeatLiveness(ctx, workerID, s.now())
 		}
 	}
 }
