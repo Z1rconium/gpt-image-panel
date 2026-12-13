@@ -68,6 +68,11 @@ type ImageUnitSession struct {
 
 	leaseLost atomic.Bool
 
+	lifeMu     sync.Mutex
+	lifeCtx    context.Context
+	lifeCancel context.CancelFunc
+	lifeDone   chan struct{}
+
 	upstreamMu     sync.Mutex
 	upstreamCancel context.CancelFunc
 
@@ -136,10 +141,18 @@ func (s *ImageUnitSession) RaiseIfLeaseLost() error {
 	return nil
 }
 
-// MarkLeaseLost transitions the session into lease-lost state once and aborts any active upstream call.
+// MarkLeaseLost transitions the session into lease-lost state once: it
+// cancels the lifecycle context so cancellable sub-operations stop promptly,
+// and aborts any active upstream call.
 func (s *ImageUnitSession) MarkLeaseLost() {
 	if s.leaseLost.CompareAndSwap(false, true) {
 		s.svc.incMetric("image_jobs.lease_lost", 1)
+		s.lifeMu.Lock()
+		cancel := s.lifeCancel
+		s.lifeMu.Unlock()
+		if cancel != nil {
+			cancel()
+		}
 		s.AbortUpstream()
 	}
 }
@@ -155,12 +168,66 @@ func (s *ImageUnitSession) AbortUpstream() {
 	}
 }
 
-// RunUpstream runs call concurrently with background lease renewal and aborts call immediately on lease loss.
+// StartLeaseMaintenance starts the background lease renewal loop covering the
+// whole unit execution lifecycle — recovery, upstream call, post-processing,
+// and the final commit — instead of only the upstream call window (P1-1).
+// Losing the lease cancels the returned lifecycle context, so cancellable
+// sub-operations stop promptly. Idempotent: later calls return the same
+// context without restarting renewal.
+func (s *ImageUnitSession) StartLeaseMaintenance(parent context.Context) context.Context {
+	s.lifeMu.Lock()
+	defer s.lifeMu.Unlock()
+	if s.lifeCtx != nil {
+		return s.lifeCtx
+	}
+	ctx, cancel := context.WithCancel(parent)
+	s.lifeCtx = ctx
+	s.lifeCancel = cancel
+	s.lifeDone = make(chan struct{})
+	go func() {
+		defer close(s.lifeDone)
+		s.renewLeaseLoop(ctx)
+	}()
+	return ctx
+}
+
+// StopLeaseMaintenance stops the background renewal loop started by
+// StartLeaseMaintenance and waits for it to exit. Call it once the unit
+// execution is done so renewal stops before the claim is released.
+func (s *ImageUnitSession) StopLeaseMaintenance() {
+	s.lifeMu.Lock()
+	cancel, done := s.lifeCancel, s.lifeDone
+	s.lifeMu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	if done != nil {
+		<-done
+	}
+}
+
+// LifecycleContext returns the lifecycle context created by
+// StartLeaseMaintenance, or ctx when maintenance was never started. The
+// context is cancelled as soon as the lease is lost, so every cancellable
+// sub-operation should derive from it (P1-1).
+func (s *ImageUnitSession) LifecycleContext(ctx context.Context) context.Context {
+	s.lifeMu.Lock()
+	defer s.lifeMu.Unlock()
+	if s.lifeCtx != nil {
+		return s.lifeCtx
+	}
+	return ctx
+}
+
+// RunUpstream runs call under the session's lifecycle lease fencing: the call
+// context is a child of the lifecycle context, so it is cancelled immediately
+// on lease loss, and the entries are discarded in favor of ErrUnitLeaseLost so
+// a dead claim never publishes results (P1-1).
 func (s *ImageUnitSession) RunUpstream(
 	ctx context.Context,
 	call func(callCtx context.Context) ([]upstream.RawImageArtifact, error),
 ) ([]upstream.RawImageArtifact, error) {
-	upstreamCtx, cancelUpstream := context.WithCancel(ctx)
+	upstreamCtx, cancelUpstream := context.WithCancel(s.LifecycleContext(ctx))
 	s.upstreamMu.Lock()
 	s.upstreamCancel = cancelUpstream
 	s.upstreamMu.Unlock()
@@ -171,24 +238,14 @@ func (s *ImageUnitSession) RunUpstream(
 		s.upstreamMu.Unlock()
 	}()
 
-	leaseCtx, cancelLease := context.WithCancel(ctx)
-	leaseDone := make(chan struct{})
-	go func() {
-		defer close(leaseDone)
-		s.renewLeaseLoop(leaseCtx, cancelUpstream)
-	}()
-
 	entries, callErr := call(upstreamCtx)
-	cancelLease()
-	<-leaseDone
-
 	if s.IsLeaseLost() {
 		return nil, ErrUnitLeaseLost
 	}
 	return entries, callErr
 }
 
-func (s *ImageUnitSession) renewLeaseLoop(ctx context.Context, onLostCancel context.CancelFunc) {
+func (s *ImageUnitSession) renewLeaseLoop(ctx context.Context) {
 	cfg := s.svc.cfgStore.Load()
 	renewInterval := ImageUnitLeaseRenewInterval(cfg)
 	retryInterval := min(renewInterval, imageUnitLeaseRenewRetry)
@@ -244,10 +301,9 @@ func (s *ImageUnitSession) renewLeaseLoop(ctx context.Context, onLostCancel cont
 					slog.String("worker_id", s.workerID),
 				)
 			}
+			// MarkLeaseLost cancels the lifecycle context, which cancels every
+			// cancellable sub-operation derived from it.
 			s.MarkLeaseLost()
-			if onLostCancel != nil {
-				onLostCancel()
-			}
 		},
 		KeepGoing: func() bool {
 			return !s.IsLeaseLost()

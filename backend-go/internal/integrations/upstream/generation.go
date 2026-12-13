@@ -163,6 +163,31 @@ func (s *Service) UpstreamTaskMemoryWeight(responseFormat *string) int64 {
 	return s.maxJSONBytes() + imgBytes
 }
 
+// postProcessingBytesPerPixel mirrors the paste-back weight formula: decoded
+// working pixels cost about 12 bytes each (plan P1-5).
+const postProcessingBytesPerPixel = 12
+
+// AdjustBudgetCapacity resizes the shared download budget (P1-5): in-flight
+// borrows keep their weight and new admissions pause until they fit, so a
+// lowered UPSTREAM_MEMORY_BUDGET_MB stops admissions instead of being ignored
+// until restart.
+func (s *Service) AdjustBudgetCapacity(limitBytes int64) {
+	s.budget.AdjustCapacity(limitBytes)
+}
+
+// ReservePostProcessing acquires the pixel weight of one post-processing phase
+// (paste-back, chroma removal) against the upstream memory budget (P1-5): the
+// task reservation is released when the upstream API method returns, but the
+// actual paste-back/chroma work runs later in the job executor, so it must
+// re-acquire its own weight before executing. The caller releases the closure
+// once the settled bytes are no longer referenced.
+func (s *Service) ReservePostProcessing(ctx context.Context, pixels int64) (func(), error) {
+	if s == nil || s.budget == nil || pixels <= 0 {
+		return func() {}, nil
+	}
+	return s.budget.Reserve(ctx, pixels*postProcessingBytesPerPixel)
+}
+
 func (s *Service) prepareUpstreamRequest(ctx context.Context, apiURL, apiKey, apiPath, socks5Proxy string, jsonCT bool) (targetURL string, client *http.Client, headers http.Header, err error) {
 	upstreamURL := apipaths.BuildUpstreamURL(apiURL, apiPath)
 	target, err := s.pool.PrepareUpstreamURL(ctx, upstreamURL, false)
@@ -202,13 +227,15 @@ func (s *Service) ExtractArtifactsFromUpstreamData(
 	artifacts := make([]RawImageArtifact, total)
 	var decodedTaskBytes atomic.Int64
 
-	processOne := func(idx int, imgData map[string]any) error {
+	// pctx is the errgroup-derived context: a failing sibling cancels it, so
+	// in-flight transfers stop instead of running to completion (P1-5).
+	processOne := func(idx int, imgData map[string]any, pctx context.Context) error {
 		stage, msg := GetImageTransferStage(imgData)
 		if hooks.Progress != nil {
 			hooks.Progress(stage, fmt.Sprintf("%s (%d/%d)", msg, idx+1, total))
 		}
 		dlStart := time.Now()
-		imgBytes, err := ExtractImageBytes(ctx, s.pool, s.loadCfg(), imgData, responsePreview, maxBytes)
+		imgBytes, err := ExtractImageBytes(pctx, s.pool, s.loadCfg(), imgData, responsePreview, maxBytes)
 		hooks.StageTimer.ObserveSince("download_decode", dlStart)
 		if err != nil {
 			return err
@@ -227,16 +254,19 @@ func (s *Service) ExtractArtifactsFromUpstreamData(
 			return &UpstreamImageDownloadError{Message: fmt.Sprintf("Decoded images exceed per-task byte budget: %d bytes (max %d)", cur, maxTaskBytes)}
 		}
 
-		hdrFmt, err := imaging.ValidateGeneratedImageHeaderBytes(imgBytes, "", "", int(maxBytes), maxPixels)
-		if err != nil {
-			hooks.StageTimer.ObserveSince("validate", valStart)
-			return &UpstreamImageDownloadError{Message: err.Error(), Err: err}
-		}
-		ext := DetectedFormatExtensions[hdrFmt]
+		// Validate once (P1-6): the previous sequence parsed SVG payloads
+		// twice (header validation, then dimension probing) and re-ran the
+		// raster header check. DetectImageFormat is a cheap magic-byte probe
+		// used only to pick the artifact extension for the single pass.
+		magicFmt := imaging.DetectImageFormat(imgBytes)
+		ext := DetectedFormatExtensions[magicFmt]
 		if ext == "" {
-			ext = formatExtension
+			// Non-raster bytes route through SVG validation; name the
+			// artifact .svg so the extension check matches once validation
+			// succeeds (garbage still fails with the SVG validation error).
+			ext = "svg"
 		}
-		detectedFormat, w, h, err := imaging.ImageDimensionMetadata(imgBytes, "artifact."+ext, int(maxBytes), maxPixels)
+		detectedFormat, w, h, err := imaging.ValidateGeneratedImageBytes(imgBytes, "artifact."+ext, "", int(maxBytes), maxPixels)
 		hooks.StageTimer.ObserveSince("validate", valStart)
 		if err != nil {
 			return &UpstreamImageDownloadError{Message: err.Error(), Err: err}
@@ -288,7 +318,7 @@ func (s *Service) ExtractArtifactsFromUpstreamData(
 			if gctx.Err() != nil {
 				return gctx.Err()
 			}
-			return processOne(i, item)
+			return processOne(i, item, gctx)
 		})
 	}
 	if err := eg.Wait(); err != nil {
@@ -905,6 +935,33 @@ func (s *Service) CallImageProviderEditAPI(
 			Message: "Provider mapping does not declare image edit support; add an edit_submit section to provider_config",
 		}
 	}
+	// Reserve before buildProviderEditUploads reads and inlines the edit
+	// files (P1-5): JSON-body mappings inline every source as Base64, so the
+	// reservation adds each known file size plus its encoded length and the
+	// paste-back pixel weight before any file is read. The whole reservation
+	// releases when the call returns, including on inline failure.
+	weight := s.UpstreamTaskMemoryWeight(nil)
+	if maskSource != nil && (payload.PasteBack == nil || *payload.PasteBack) {
+		weight += int64(max(0, imageSources[0].Width)) * int64(max(0, imageSources[0].Height)) * 12
+	}
+	if resolved.EditSubmit.BodyFormat == "json" {
+		for i := range imageSources {
+			if imageSources[i].ByteSize > 0 {
+				weight += imageSources[i].ByteSize + int64(base64.StdEncoding.EncodedLen(int(imageSources[i].ByteSize)))
+			}
+		}
+		for _, src := range []*ImageEditSource{maskSource, markupSource} {
+			if src != nil && src.ByteSize > 0 {
+				weight += src.ByteSize + int64(base64.StdEncoding.EncodedLen(int(src.ByteSize)))
+			}
+		}
+	}
+	release, err := s.budget.Reserve(ctx, weight)
+	if err != nil {
+		return nil, &UpstreamAPIError{Message: err.Error(), Err: err}
+	}
+	defer release()
+
 	uploads, err := buildProviderEditUploads(resolved.EditSubmit, imageSources, maskSource, markupSource)
 	if err != nil {
 		return nil, err
@@ -917,16 +974,6 @@ func (s *Service) CallImageProviderEditAPI(
 	if maskSource != nil && payload.PasteBack != nil && !*payload.PasteBack {
 		galleryMeta["paste_back"] = "skipped:disabled"
 	}
-
-	var pasteBackWeight int64
-	if maskSource != nil && (payload.PasteBack == nil || *payload.PasteBack) {
-		pasteBackWeight = int64(max(0, imageSources[0].Width)) * int64(max(0, imageSources[0].Height)) * 12
-	}
-	release, err := s.budget.Reserve(ctx, s.UpstreamTaskMemoryWeight(nil)+pasteBackWeight)
-	if err != nil {
-		return nil, &UpstreamAPIError{Message: err.Error(), Err: err}
-	}
-	defer release()
 
 	upStart := time.Now()
 	data, responsePreview, err := s.RunAsyncProvider(ctx, apiURL, apiKey, providerConfigRaw, &payload.GenerateRequest, socks5Proxy, promptGuard, uploads, hooks)

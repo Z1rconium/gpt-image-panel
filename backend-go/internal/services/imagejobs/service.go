@@ -98,6 +98,11 @@ type Service struct {
 	sseFeeds     atomic.Pointer[sseFeedPair]
 	ssePollCtxFn func() context.Context
 	listDebounce map[string]*time.Timer
+
+	// settleBlockHook, when non-nil, runs inside unit settlement right before
+	// the final image reference commit; tests fault-inject long
+	// post-processing stalls through it (P1-1). Production leaves it nil.
+	settleBlockHook func(ctx context.Context)
 }
 
 // sseFeedPair bundles the two job SSE feeds for one atomic load on publish
@@ -156,6 +161,15 @@ func NewService(deps Dependencies) *Service {
 		previewLRU:    list.New(),
 		previewElems:  make(map[previewSlotKeyWithJob]*list.Element),
 		listDebounce:  make(map[string]*time.Timer),
+	}
+}
+
+// AdjustUpstreamBudgetCapacity resizes the shared upstream download budget
+// after a config reload (P1-5): in-flight borrows keep their weight and new
+// admissions pause until they fit the new capacity.
+func (s *Service) AdjustUpstreamBudgetCapacity(limitBytes int64) {
+	if s.upstream != nil {
+		s.upstream.AdjustBudgetCapacity(limitBytes)
 	}
 }
 

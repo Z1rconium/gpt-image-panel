@@ -1510,53 +1510,9 @@ func (s *Store) AddValidatedToGallery(
 	enqueueCandidates := thumbnails.FilterExistingImageFiles(cfg.ImagesDir, []string{filename})
 
 	err = s.db.WriteTx(ctx, func(conn *sql.Conn) error {
-		var prevSeq sql.NullInt64
-		var prevModel, prevPreset, prevSize sql.NullString
-		existed := conn.QueryRowContext(
-			ctx,
-			`SELECT sort_seq, model, api_preset_name, size FROM gallery_entries WHERE id = ?`,
-			imageID,
-		).Scan(&prevSeq, &prevModel, &prevPreset, &prevSize) == nil
-
-		if existed && prevSeq.Valid {
-			entryMap["sort_seq"] = prevSeq.Int64
-		} else {
-			var maxSeq int64
-			_ = conn.QueryRowContext(ctx, `SELECT COALESCE(MAX(sort_seq), 0) FROM gallery_entries`).Scan(&maxSeq)
-			entryMap["sort_seq"] = maxSeq + 1
-		}
-
-		vals := make([]any, len(allGalleryColumns))
-		for idx, col := range allGalleryColumns {
-			vals[idx] = coerceGalleryColVal(col, entryMap[col])
-		}
-		r, err := scanGalleryRow(conn.QueryRowContext(ctx, galleryUpsertReturningSQL, vals...))
-		if err != nil {
-			return err
-		}
-		if err := thumbnails.EnqueuePreparedOnConn(ctx, conn, enqueueCandidates, time.Now().UTC()); err != nil {
-			return err
-		}
-
-		deltas := make(map[filterOptionKey]int)
-		if existed {
-			addFilterOptionDeltas(deltas, prevModel, prevPreset, prevSize, -1)
-		}
-		addFilterOptionMapDeltas(deltas, entryMap, 1)
-		if err := applyFilterOptionDeltasOnConn(ctx, conn, deltas); err != nil {
-			return err
-		}
-		// New images land at sort_seq = max+1 on top: existing anchors stay
-		// valid, so only bump the version instead of wiping the table.
-		if err := bumpGalleryVersionOnConn(ctx, conn); err != nil {
-			return err
-		}
-		thumbMap, err = s.getThumbnailStatusMapOnConn(ctx, conn, []galleryRow{r})
-		if err != nil {
-			return err
-		}
-		insertedRow = r
-		return nil
+		var txErr error
+		insertedRow, thumbMap, txErr = s.publishValidatedEntryOnConn(ctx, conn, entryMap, enqueueCandidates)
+		return txErr
 	}, db.WithMetricName("insert_gallery_image"))
 	if err != nil {
 		return nil, err
@@ -1564,6 +1520,182 @@ func (s *Store) AddValidatedToGallery(
 	hydrateEntry(cfg, &insertedRow.entry, thumbMap, time.Now().UTC())
 	s.InvalidateLocalCaches()
 	return &insertedRow.entry, nil
+}
+
+// AddValidatedToGalleryFenced publishes one settled gallery image inside the
+// image unit's final commit: fence runs on the same write transaction
+// connection as the gallery insert (and the image unit terminal write when a
+// caller composes one), so a worker that lost its claim or whose parent job
+// was cancelled can never land an image reference. It reuses the staging and
+// conn-scoped publish of AddValidatedToGallery. fence may be nil for callers
+// without a unit claim.
+func (s *Store) AddValidatedToGalleryFenced(
+	ctx context.Context,
+	fence func(ctx context.Context, conn *sql.Conn) error,
+	imageBytes []byte,
+	imageID, prompt, size, filename, knownFormat string,
+	knownWidth, knownHeight int,
+	metadata map[string]any,
+) (*galleryschema.GalleryEntry, error) {
+	cfg := s.db.Config()
+	if cfg == nil {
+		return nil, fmt.Errorf("missing config")
+	}
+	if strings.TrimSpace(imageID) == "" {
+		imageID = newUUIDv4()
+	}
+
+	maxSVGBytes := max(1, cfg.MaxFileSizeMB) * 1024 * 1024
+	maxPixels := int64(cfg.MaxImagePixels)
+	if maxPixels <= 0 {
+		maxPixels = 100_000_000
+	}
+	var (
+		outFmt string
+		w, h   int
+		err    error
+	)
+	if knownFormat != "" && knownWidth > 0 && knownHeight > 0 {
+		if _, herr := imaging.ValidateGeneratedImageHeaderBytes(imageBytes, filename, "", maxSVGBytes, maxPixels); herr != nil {
+			return nil, herr
+		}
+		outFmt, w, h = knownFormat, knownWidth, knownHeight
+	} else {
+		outFmt, w, h, err = imaging.ImageDimensionMetadata(imageBytes, filename, maxSVGBytes, maxPixels)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	tmpPath, dest, err := writeTempImageFile(cfg, imageBytes, filename)
+	if err != nil {
+		return nil, err
+	}
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp && tmpPath != "" {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+
+	nowStr := utils.UTCNow(time.Now().UTC())
+	sum := sha256.Sum256(imageBytes)
+	entryMap := map[string]any{
+		"id":         imageID,
+		"prompt":     prompt,
+		"size":       size,
+		"filename":   filename,
+		"created_at": nowStr,
+		"bytes":      len(imageBytes),
+		"sha256":     hex.EncodeToString(sum[:]),
+	}
+	for k, v := range metadata {
+		if k == "id" || k == "prompt" || k == "size" || k == "filename" || k == "created_at" || v == nil {
+			continue
+		}
+		entryMap[k] = v
+	}
+	if w > 0 && h > 0 {
+		entryMap["image_width"] = w
+		entryMap["image_height"] = h
+	}
+	if outFmt != "" {
+		entryMap["output_format"] = outFmt
+	}
+
+	var (
+		insertedRow galleryRow
+		thumbMap    map[string]string
+	)
+	// Promote the staged file before opening the write transaction: rename
+	// latency (significant on NFS/network volumes) must not hold the single
+	// write lock. If the transaction below fails, the promoted file becomes an
+	// orphan that CleanupOrphanGalleryFiles reclaims by TTL.
+	if err := os.Rename(tmpPath, dest); err != nil {
+		return nil, err
+	}
+	tmpPath = ""
+	cleanupTmp = false
+
+	// Verify the promoted file here: the per-file stat must not run inside
+	// the write transaction.
+	enqueueCandidates := thumbnails.FilterExistingImageFiles(cfg.ImagesDir, []string{filename})
+
+	err = s.db.WriteTx(ctx, func(conn *sql.Conn) error {
+		if fence != nil {
+			if ferr := fence(ctx, conn); ferr != nil {
+				return ferr
+			}
+		}
+		var terr error
+		insertedRow, thumbMap, terr = s.publishValidatedEntryOnConn(ctx, conn, entryMap, enqueueCandidates)
+		return terr
+	}, db.WithMetricName("insert_gallery_image_fenced"))
+	if err != nil {
+		return nil, err
+	}
+	hydrateEntry(cfg, &insertedRow.entry, thumbMap, time.Now().UTC())
+	return &insertedRow.entry, nil
+}
+
+// publishValidatedEntryOnConn inserts one validated gallery entry on the
+// caller's connection: sort_seq assignment, the upsert, thumbnail enqueue,
+// filter-option deltas and the gallery version bump. It also returns the
+// thumbnail status projection for hydrating the returned entry (a per-file
+// stat on the transaction connection, matching the read path AddValidatedToGallery
+// already paid for). AddValidatedToGallery runs it inside its own write
+// transaction; the fenced image unit commit (P1-1) runs it on the same
+// connection as the unit terminal write so an image reference and the unit
+// result commit atomically. entryMap must carry the gallery column keys;
+// sort_seq is assigned here when absent.
+func (s *Store) publishValidatedEntryOnConn(ctx context.Context, conn *sql.Conn, entryMap map[string]any, enqueueCandidates []string) (galleryRow, map[string]string, error) {
+	imageID, _ := entryMap["id"].(string)
+	var prevSeq sql.NullInt64
+	var prevModel, prevPreset, prevSize sql.NullString
+	existed := conn.QueryRowContext(
+		ctx,
+		`SELECT sort_seq, model, api_preset_name, size FROM gallery_entries WHERE id = ?`,
+		imageID,
+	).Scan(&prevSeq, &prevModel, &prevPreset, &prevSize) == nil
+
+	if existed && prevSeq.Valid {
+		entryMap["sort_seq"] = prevSeq.Int64
+	} else {
+		var maxSeq int64
+		_ = conn.QueryRowContext(ctx, `SELECT COALESCE(MAX(sort_seq), 0) FROM gallery_entries`).Scan(&maxSeq)
+		entryMap["sort_seq"] = maxSeq + 1
+	}
+
+	vals := make([]any, len(allGalleryColumns))
+	for idx, col := range allGalleryColumns {
+		vals[idx] = coerceGalleryColVal(col, entryMap[col])
+	}
+	r, err := scanGalleryRow(conn.QueryRowContext(ctx, galleryUpsertReturningSQL, vals...))
+	if err != nil {
+		return galleryRow{}, nil, err
+	}
+	if err := thumbnails.EnqueuePreparedOnConn(ctx, conn, enqueueCandidates, time.Now().UTC()); err != nil {
+		return galleryRow{}, nil, err
+	}
+
+	deltas := make(map[filterOptionKey]int)
+	if existed {
+		addFilterOptionDeltas(deltas, prevModel, prevPreset, prevSize, -1)
+	}
+	addFilterOptionMapDeltas(deltas, entryMap, 1)
+	if err := applyFilterOptionDeltasOnConn(ctx, conn, deltas); err != nil {
+		return galleryRow{}, nil, err
+	}
+	// New images land at sort_seq = max+1 on top: existing anchors stay
+	// valid, so only bump the version instead of wiping the table.
+	if err := bumpGalleryVersionOnConn(ctx, conn); err != nil {
+		return galleryRow{}, nil, err
+	}
+	thumbMap, err := s.getThumbnailStatusMapOnConn(ctx, conn, []galleryRow{r})
+	if err != nil {
+		return galleryRow{}, nil, err
+	}
+	return r, thumbMap, nil
 }
 
 // UpdateGalleryEntry updates permitted non-nil metadata columns on an existing gallery entry.

@@ -258,6 +258,13 @@ func (e *unitExecution) run(ctx context.Context, rebuildErr error) error {
 		return nil
 	}
 
+	// P1-1: lease renewal covers the whole unit execution lifecycle —
+	// recovery, upstream call, post-processing, and the final commit — so a
+	// lost lease aborts cancellable sub-operations instead of letting a stale
+	// owner publish results. Sub-operations derive from the lifecycle context.
+	lifeCtx := e.session.StartLeaseMaintenance(ctx)
+	defer e.session.StopLeaseMaintenance()
+
 	if err := e.prepare(ctx); err != nil {
 		if ctx.Err() != nil {
 			e.cancel()
@@ -306,9 +313,9 @@ func (e *unitExecution) run(ctx context.Context, rebuildErr error) error {
 		return nil
 	}
 
-	artifacts, err := e.session.RunUpstream(ctx, e.runUpstream)
+	artifacts, err := e.session.RunUpstream(lifeCtx, e.runUpstream)
 	if err != nil {
-		if errors.Is(err, ErrUnitLeaseLost) {
+		if errors.Is(err, ErrUnitLeaseLost) || errors.Is(err, ijstore.ErrUnitClaimLost) || e.session.IsLeaseLost() {
 			e.logLeaseLost()
 			return nil
 		}
@@ -324,8 +331,8 @@ func (e *unitExecution) run(ctx context.Context, rebuildErr error) error {
 		return nil
 	}
 
-	if err := e.complete(ctx, artifacts); err != nil {
-		if errors.Is(err, ErrUnitLeaseLost) {
+	if err := e.complete(lifeCtx, artifacts); err != nil {
+		if errors.Is(err, ErrUnitLeaseLost) || errors.Is(err, ijstore.ErrUnitClaimLost) || e.session.IsLeaseLost() {
 			e.logLeaseLost()
 			return nil
 		}
@@ -858,6 +865,23 @@ func (e *unitExecution) settleArtifact(
 		art.RevisedPrompt, art.ReportedSize, art.ReportedQuality, actualSize,
 	)
 
+	// P1-5: post-processing re-acquires its pixel weight before executing —
+	// the upstream call's reservation was released when that call returned.
+	// The whole settle phase's peak is reserved up front (chroma and
+	// paste-back never hold partial reservations while waiting), and the
+	// weight is released once these bytes are no longer referenced below.
+	postPixels := int64(max(0, art.Width)) * int64(max(0, art.Height))
+	if e.operation == "edit" && e.editMaskSource != nil && (e.editReq == nil || e.editReq.PasteBack == nil || *e.editReq.PasteBack) && len(e.editImageSources) > 0 {
+		if pbPixels := int64(max(0, e.editImageSources[0].Width)) * int64(max(0, e.editImageSources[0].Height)); pbPixels > postPixels {
+			postPixels = pbPixels
+		}
+	}
+	releasePost, rerr := e.svc.upstream.ReservePostProcessing(ctx, postPixels)
+	if rerr != nil {
+		return nil, &upstream.UpstreamImageDownloadError{Message: rerr.Error(), Err: rerr}
+	}
+	defer releasePost()
+
 	chromaMode := ""
 	if e.operation != "edit" && strings.HasPrefix(e.genReq.Background, "chroma_") {
 		chromaMode = e.genReq.Background
@@ -937,7 +961,14 @@ func (e *unitExecution) settleArtifact(
 		saveMsg = "Saving edited images"
 	}
 	e.session.Progress("saving_images", fmt.Sprintf("%s (%d/%d)", saveMsg, idx+1, total))
-	saved, err := e.svc.gallery.AddValidatedToGallery(ctx, imgBytes, imageID, e.genReq.Prompt, e.genReq.Size, filename, detectedFormat, knownW, knownH, entryMeta)
+	if e.svc.settleBlockHook != nil {
+		e.svc.settleBlockHook(ctx)
+	}
+	// P1-1: the final image reference commit re-checks the claim fence
+	// (claim token, lease validity, parent not cancelled) in the same write
+	// transaction, so a worker that lost the unit can no longer publish a
+	// result another owner would duplicate.
+	saved, err := e.svc.gallery.AddValidatedToGalleryFenced(ctx, e.svc.store.UnitCommitFence(e.unitID, e.claimToken), imgBytes, imageID, e.genReq.Prompt, e.genReq.Size, filename, detectedFormat, knownW, knownH, entryMeta)
 	if err != nil {
 		return nil, err
 	}
@@ -1041,21 +1072,44 @@ func (e *unitExecution) complete(ctx context.Context, artifacts []upstream.RawIm
 		return err
 	}
 
-	completedRow, err := e.svc.store.CompleteImageJobUnit(
+	// P1-1: the unit terminal write re-checks the claim fence (token, lease
+	// validity, parent not cancelled) in the same transaction, so a worker
+	// that lost the unit cannot mark a result it no longer owns.
+	_, committed, err := e.svc.store.CommitUnitResultFenced(
 		ctx,
 		e.unitID,
 		e.claimToken,
-		map[string]any{"images": resultImages},
-		timings,
-		duration,
-		completedAt,
-		usage,
-		cost,
+		nil,
+		ijstore.UnitTerminal{
+			Result:       map[string]any{"images": resultImages},
+			StageTimings: timings,
+			Duration:     duration,
+			CompletedAt:  completedAt,
+			Usage:        usage,
+			Cost:         cost,
+		},
 	)
 	if err != nil {
 		return err
 	}
-	if completedRow == nil {
+	if !committed {
+		// The fence rejected the terminal write: the claim expired or the
+		// parent was cancelled between the pre-checks and the commit.
+		if e.parentWasCancelled(ctx) {
+			e.failUnit(ctx, unitOutcome{
+				status:       "cancelled",
+				stage:        "cancelled",
+				message:      "Generation job cancelled",
+				errorText:    "Generation job cancelled",
+				stageTimings: timings,
+				duration:     duration,
+				completedAt:  completedAt,
+				usage:        usage,
+				cost:         cost,
+				diagnostics:  e.unitDiagnosticsPayload(),
+			})
+			return nil
+		}
 		e.session.MarkLeaseLost()
 		return ErrUnitLeaseLost
 	}

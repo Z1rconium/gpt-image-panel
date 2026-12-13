@@ -231,6 +231,15 @@ func New(ctx context.Context, cfgStore *config.Store, logger *slog.Logger, opts 
 		KickThumbnail: func() { maintService.KickThumbnail() },
 	})
 
+	// P1-5: a reloaded UPSTREAM_MEMORY_BUDGET_MB adjusts the live download
+	// budget instead of being ignored until restart; in-flight borrows stay
+	// counted and new admissions pause until they fit the new capacity.
+	reloader.OnChange(func(c *config.Config) {
+		if c != nil && c.UpstreamMemoryBudgetMB > 0 {
+			imageJobsService.AdjustUpstreamBudgetCapacity(int64(c.UpstreamMemoryBudgetMB) * 1024 * 1024)
+		}
+	})
+
 	visionPreviews := visionpreviews.NewService(cfgStore, metrics)
 	rmService.SetVisionPreviewGauges(visionPreviews.Gauges)
 	reloader.OnChange(func(*config.Config) {

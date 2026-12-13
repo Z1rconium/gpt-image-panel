@@ -82,15 +82,49 @@ func readAllSized(r io.Reader, contentLength int64, maxBytes int64) ([]byte, err
 }
 
 // ReadLimitedBytes reads at most maxBytes from r (checking Content-Length first).
+//
+// The known-length branch (quota-verified single-image downloads) takes a
+// single allocation: one buffer sized declared+1 filled in segments, where
+// the extra byte only probes for over-length bodies, so the common
+// exact-length transfer never allocates twice. When the probe byte is
+// reached (Content-Length smaller than the real body), the remainder drains
+// through the bounded chunked reader, keeping allocation capped by the
+// request budget instead of the declared length.
 func ReadLimitedBytes(r io.Reader, contentLength int64, maxBytes int64) ([]byte, error) {
 	if contentLength > maxBytes && contentLength > 0 {
 		return nil, &UpstreamImageDownloadError{
 			Message: fmt.Sprintf("Image too large: %d bytes (max %d)", contentLength, maxBytes),
 		}
 	}
-	buf, err := readAllSized(r, contentLength, maxBytes)
-	if err != nil {
-		return nil, &UpstreamImageDownloadError{Message: fmt.Sprintf("Failed to read image response: %v", err), Err: err}
+	var buf []byte
+	if contentLength > 0 {
+		// +1 probe byte: filled only when the body outlives the declared
+		// length, so exact-length transfers allocate declared+1 once.
+		buf = make([]byte, contentLength+1)
+		total, rerr := fillSegments(r, buf)
+		if rerr != nil {
+			return nil, &UpstreamImageDownloadError{Message: fmt.Sprintf("Failed to read image response: %v", rerr), Err: rerr}
+		}
+		if int64(total) <= contentLength {
+			// Exact or short body (truncated transfer): return exactly the
+			// bytes received; image validation rejects malformed payloads.
+			return buf[:total], nil
+		}
+		restLimit := maxBytes + 1 - int64(total)
+		rest, drainErr := readChunkedBounded(io.LimitReader(r, restLimit))
+		if drainErr != nil {
+			return nil, &UpstreamImageDownloadError{Message: fmt.Sprintf("Failed to read image response: %v", drainErr), Err: drainErr}
+		}
+		out := make([]byte, 0, total+len(rest))
+		out = append(out, buf[:total]...)
+		out = append(out, rest...)
+		buf = out
+	} else {
+		b, err := readChunkedBounded(io.LimitReader(r, maxBytes+1))
+		if err != nil {
+			return nil, &UpstreamImageDownloadError{Message: fmt.Sprintf("Failed to read image response: %v", err), Err: err}
+		}
+		buf = b
 	}
 	if int64(len(buf)) > maxBytes {
 		return nil, &UpstreamImageDownloadError{
@@ -98,6 +132,63 @@ func ReadLimitedBytes(r io.Reader, contentLength int64, maxBytes int64) ([]byte,
 		}
 	}
 	return buf, nil
+}
+
+// fillSegments fills buf with reader-sized segments and returns the total
+// bytes delivered, counting a final (n>0, io.EOF) read and tolerating short
+// reads. Callers decide whether a partially filled buf is an error.
+func fillSegments(r io.Reader, buf []byte) (int, error) {
+	total := 0
+	for total < len(buf) {
+		n, rerr := r.Read(buf[total:])
+		total += n
+		if rerr != nil {
+			if rerr == io.EOF {
+				return total, nil
+			}
+			return total, rerr
+		}
+	}
+	return total, nil
+}
+
+// unknownLengthChunkSize is the fixed block size for bodies without a usable
+// declared length. Fixed blocks plus one consolidation copy at EOF keep
+// cumulative allocation near 2x the payload, where doubling growth costs ~3x
+// on multi-MiB bodies (P1-6 measured 146 MiB for a 48 MiB read).
+const unknownLengthChunkSize = ImageDownloadChunkSize
+
+// readChunkedBounded reads r to EOF into fixed-size chunks and consolidates
+// once into an exactly-sized buffer. The caller must bound r (typically
+// io.LimitReader(r, maxBytes+1)); this helper only stops at EOF.
+func readChunkedBounded(r io.Reader) ([]byte, error) {
+	var chunks [][]byte
+	scratch := make([]byte, unknownLengthChunkSize)
+	filled := 0
+	total := 0
+	for {
+		n, rerr := r.Read(scratch[filled:])
+		filled += n
+		if filled == len(scratch) {
+			chunk := make([]byte, filled)
+			copy(chunk, scratch)
+			chunks = append(chunks, chunk)
+			total += filled
+			filled = 0
+		}
+		if rerr != nil {
+			if rerr != io.EOF {
+				return nil, rerr
+			}
+			break
+		}
+	}
+	out := make([]byte, 0, total+filled)
+	for _, c := range chunks {
+		out = append(out, c...)
+	}
+	out = append(out, scratch[:filled]...)
+	return out, nil
 }
 
 // ReadLimitedTextResponse reads up to maxBytes of UTF-8 text from resp.Body.
@@ -125,6 +216,15 @@ func ReadLimitedTextResponse(resp *http.Response, maxBytes int64, label string) 
 // readBoundedResponse reads at most maxBytes from resp.Body in a single bounded
 // pass and returns the raw payload plus a short prefix for previews and
 // content-type sniffing.
+//
+// P1-6 note: the JSON decode peak stays raw + map[string]any. A typed parse of
+// the standard {"data":[...]} shape cannot avoid materializing map entries,
+// because provider mappings, ReportedImageFields, and ValidateUpstreamImageData
+// consume arbitrary/unknown fields and mutate the item maps (ExtractImageBytes
+// deletes keys), while custom async mappings index res[...] freely. Swapping in
+// a json.Decoder stream would rework the whole extraction chain for at best a
+// partial peak reduction, so the single Unmarshal here is kept as the
+// compatible path.
 func readBoundedResponse(resp *http.Response, maxBytes int64, label string) (raw []byte, preview string, err error) {
 	if resp.ContentLength > maxBytes && resp.ContentLength > 0 {
 		return nil, "", &UpstreamAPIError{

@@ -2,7 +2,6 @@ package httpx
 
 import (
 	"context"
-	"fmt"
 	"net"
 	"net/http"
 	"net/url"
@@ -12,7 +11,6 @@ import (
 
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/config"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/validators"
-	"golang.org/x/sync/semaphore"
 	"golang.org/x/sync/singleflight"
 )
 
@@ -474,37 +472,4 @@ func (p *ClientPool) Close() {
 	for _, tr := range transports {
 		tr.CloseIdleConnections()
 	}
-}
-
-// MemoryBudget coordinates bounded in-flight upstream download memory across tasks.
-type MemoryBudget struct {
-	limitBytes int64
-	sem        *semaphore.Weighted
-}
-
-// NewMemoryBudget creates a MemoryBudget capped at max(limitBytes, 1).
-func NewMemoryBudget(limitBytes int64) *MemoryBudget {
-	if limitBytes <= 0 {
-		return &MemoryBudget{}
-	}
-	return &MemoryBudget{
-		limitBytes: limitBytes,
-		sem:        semaphore.NewWeighted(limitBytes),
-	}
-}
-
-// Reserve waits until bytes fit in the memory budget and returns a release closure.
-func (b *MemoryBudget) Reserve(ctx context.Context, bytes int64) (func(), error) {
-	if b == nil || b.sem == nil || bytes <= 0 {
-		return func() {}, nil
-	}
-	if bytes > b.limitBytes {
-		return nil, fmt.Errorf("requested %d bytes exceeds upstream memory budget of %d bytes", bytes, b.limitBytes)
-	}
-	if err := b.sem.Acquire(ctx, bytes); err != nil {
-		return nil, err
-	}
-	return func() {
-		b.sem.Release(bytes)
-	}, nil
 }
