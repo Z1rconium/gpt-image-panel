@@ -178,7 +178,16 @@ func (h *GalleryHandler) executeGalleryQuery(
 		}
 	}
 
+	// A4: the legacy gallery.request covered the query only and stopped
+	// before JSON encoding; encode and response-end are separate stages on
+	// the same monotonic timeline so a slow disk and a slow encode can be
+	// told apart in one response specimen.
+	encodeStarted := time.Now()
 	middleware.WriteJSON(w, http.StatusOK, res.Response)
+	if h.metrics != nil {
+		h.metrics.ObserveMs("gallery.response_encode", float64(time.Since(encodeStarted).Nanoseconds())/1e6)
+		h.metrics.ObserveMs("gallery.request_total", float64(time.Since(started).Nanoseconds())/1e6)
+	}
 }
 
 // List handles GET /api/gallery.

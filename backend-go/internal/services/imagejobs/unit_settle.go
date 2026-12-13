@@ -54,13 +54,11 @@ func (e *unitExecution) complete(ctx context.Context, artifacts []upstream.RawIm
 
 	timings := e.stageTimer.Snapshot()
 	usage, cost := e.computeUsageAndCost(true)
-	e.svc.incMetric("image_jobs."+e.operation+".succeeded", 1)
-	if e.svc.metrics != nil {
-		e.svc.metrics.ObserveMs("image_job.duration", elapsed*1000.0)
-		for stage, ms := range timings {
-			e.svc.metrics.ObserveMs("image_job.stage."+stage, ms)
-		}
-	}
+	// A4: success was counted (and duration observed) before the cancel
+	// check and the fenced terminal write, so a unit cancelled or
+	// fence-rejected during settlement still counted as succeeded. Both now
+	// happen only after the token-protected terminal write lands; cancel,
+	// lease loss and failure keep their own counters.
 	if usage == nil {
 		e.svc.incMetric("image_job.usage_missing", 1)
 	}
@@ -105,6 +103,7 @@ func (e *unitExecution) complete(ctx context.Context, artifacts []upstream.RawIm
 	// P1-1: the unit terminal write re-checks the claim fence (token, lease
 	// validity, parent not cancelled) in the same transaction, so a worker
 	// that lost the unit cannot mark a result it no longer owns.
+	commitStarted := time.Now()
 	_, committed, err := e.svc.store.CommitUnitResultFenced(
 		ctx,
 		e.unitID,
@@ -119,6 +118,7 @@ func (e *unitExecution) complete(ctx context.Context, artifacts []upstream.RawIm
 			Cost:         cost,
 		},
 	)
+	e.stageTimer.ObserveSince("unit_commit", commitStarted)
 	if err != nil {
 		return err
 	}
@@ -142,6 +142,18 @@ func (e *unitExecution) complete(ctx context.Context, artifacts []upstream.RawIm
 		}
 		e.session.MarkLeaseLost()
 		return ErrUnitLeaseLost
+	}
+	// A4: the duration metric and the new commit-latency metric cover the
+	// whole settle path — post-processing, saving and the fenced commit —
+	// not just the time before settlement began.
+	totalElapsed := time.Since(e.startedAt).Seconds()
+	e.svc.incMetric("image_jobs."+e.operation+".succeeded", 1)
+	if e.svc.metrics != nil {
+		e.svc.metrics.ObserveMs("image_job.duration", totalElapsed*1000.0)
+		e.svc.metrics.ObserveMs("image_job.commit_ms", float64(time.Since(commitStarted).Nanoseconds())/1e6)
+		for stage, ms := range timings {
+			e.svc.metrics.ObserveMs("image_job.stage."+stage, ms)
+		}
 	}
 	return nil
 }

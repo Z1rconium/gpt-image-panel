@@ -172,7 +172,9 @@ func (e *unitExecution) settleArtifact(
 	// (claim token, lease validity, parent not cancelled) in the same write
 	// transaction, so a worker that lost the unit can no longer publish a
 	// result another owner would duplicate.
+	saveStart := time.Now()
 	saved, err := e.svc.gallery.AddValidatedToGalleryFenced(ctx, e.svc.store.UnitCommitFence(e.unitID, e.claimToken), imgBytes, imageID, e.genReq.Prompt, e.genReq.Size, filename, detectedFormat, knownW, knownH, entryMeta)
+	e.stageTimer.ObserveSince("gallery_save", saveStart)
 	if err != nil {
 		return nil, err
 	}

@@ -71,7 +71,6 @@ func (e *unitExecution) completeUnitFromCheckpoint(ctx context.Context, state ma
 	}
 
 	e.svc.incMetric("image_jobs."+e.operation+".recovered_completion", 1)
-	e.svc.incMetric("image_jobs."+e.operation+".succeeded", 1)
 
 	row, err := e.svc.store.CompleteImageJobUnit(
 		ctx,
@@ -91,6 +90,8 @@ func (e *unitExecution) completeUnitFromCheckpoint(ctx context.Context, state ma
 		e.session.MarkLeaseLost()
 		return ErrUnitLeaseLost
 	}
+	// A4: success counts only once the terminal write actually landed.
+	e.svc.incMetric("image_jobs."+e.operation+".succeeded", 1)
 	return nil
 }
 

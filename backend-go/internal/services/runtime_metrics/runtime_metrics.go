@@ -6,6 +6,10 @@ import (
 	"log/slog"
 	"maps"
 	"os"
+	"runtime"
+	"runtime/pprof"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -88,10 +92,68 @@ func sampleResourceGauges() map[string]float64 {
 		// On Linux ru_maxrss is in KiB.
 		rssPeak = int64(ru.Maxrss) * 1024
 	}
-	return map[string]float64{
+	gauges := map[string]float64{
 		"process.rss_peak_bytes": float64(rssPeak),
+		// Kept for compatibility but always 0: the Go event loop has no
+		// observable lag; gauge consumers must not read it as a real value.
 		"event_loop.lag_last_ms": 0.0,
 	}
+	// A4: the peak-only view hid sustained retention; current RSS, the Go
+	// heap, GC pressure and thread/FD counts separate short spikes from
+	// sustained usage. Unavailable gauges are omitted rather than reported
+	// as 0.
+	if rss := currentRSSBytes(); rss > 0 {
+		gauges["process.rss_current_bytes"] = float64(rss)
+	}
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	gauges["go.heap_alloc_bytes"] = float64(ms.HeapAlloc)
+	gauges["go.heap_objects"] = float64(ms.HeapObjects)
+	gauges["go.gc_pause_last_ms"] = gcPauseLastMs(&ms)
+	gauges["go.gc_count"] = float64(ms.NumGC)
+	gauges["go.goroutines"] = float64(runtime.NumGoroutine())
+	if threads := pprof.Lookup("threadcreate"); threads != nil {
+		gauges["go.threads"] = float64(threads.Count())
+	}
+	if fds := countOpenFDs(); fds > 0 {
+		gauges["process.fds"] = float64(fds)
+	}
+	return gauges
+}
+
+func gcPauseLastMs(ms *runtime.MemStats) float64 {
+	if ms.NumGC == 0 {
+		return 0
+	}
+	return float64(ms.PauseNs[(ms.NumGC+255)%256]) / 1e6
+}
+
+// currentRSSBytes reads current resident memory from /proc (Linux); 0 when
+// unavailable.
+func currentRSSBytes() int64 {
+	data, err := os.ReadFile("/proc/self/statm")
+	if err != nil {
+		return 0
+	}
+	fields := strings.Fields(string(data))
+	if len(fields) < 2 {
+		return 0
+	}
+	pages, err := strconv.ParseInt(fields[1], 10, 64)
+	if err != nil || pages <= 0 {
+		return 0
+	}
+	return pages * int64(os.Getpagesize())
+}
+
+// countOpenFDs counts /proc/self/fd entries (Linux); 0 when unavailable.
+func countOpenFDs() int {
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		return 0
+	}
+	// The ReadDir slice itself holds one FD; close enough for a gauge.
+	return len(entries)
 }
 
 func buildQueueGauges(cfg *config.Config, qm coordination.ImageQueueRuntimeMetrics) map[string]float64 {
@@ -122,8 +184,35 @@ func buildQueueGauges(cfg *config.Config, qm coordination.ImageQueueRuntimeMetri
 	}
 }
 
-// RefreshOnce performs one metrics snapshot publication, overall_config reload, and PRAGMA optimize check.
+// RefreshOnce performs one bounded metrics pass: queue/coordination snapshot
+// publish, overall_config reload, and PRAGMA optimize are independent stages
+// (A1) — a failed queue read no longer skips config reloads and maintenance,
+// and each failure is reported without stalling the others.
 func (s *Service) RefreshOnce(ctx context.Context) error {
+	var firstErr error
+	if err := s.refreshQueueSnapshot(ctx); err != nil {
+		firstErr = err
+	}
+	if s.reloader != nil {
+		if err := s.reloader.Reload(ctx, false); err != nil && s.logger != nil {
+			s.logger.Warn("Overall config hot-reload failed", slog.String("error", err.Error()))
+		}
+	}
+
+	ranOpt, err := s.db.OptimizeIfDue(ctx)
+	if err != nil {
+		if firstErr == nil {
+			firstErr = err
+		}
+	} else if ranOpt {
+		s.metrics.Increment("sqlite.optimize", 1)
+	}
+	return firstErr
+}
+
+// refreshQueueSnapshot collects queue gauges, topology and vision preview
+// gauges, and publishes this worker's payload into coordination metrics.
+func (s *Service) refreshQueueSnapshot(ctx context.Context) error {
 	qm, err := s.coord.GetImageQueueRuntimeMetrics(ctx)
 	if err != nil {
 		return err
@@ -177,17 +266,6 @@ func (s *Service) RefreshOnce(ctx context.Context) error {
 	s.coordMetrics = coordRes
 	s.resourceGauges = resGauges
 	s.mu.Unlock()
-
-	if s.reloader != nil {
-		if err := s.reloader.Reload(ctx, false); err != nil && s.logger != nil {
-			s.logger.Warn("Overall config hot-reload failed", slog.String("error", err.Error()))
-		}
-	}
-
-	ranOpt, err := s.db.OptimizeIfDue(ctx)
-	if err == nil && ranOpt {
-		s.metrics.Increment("sqlite.optimize", 1)
-	}
 	return nil
 }
 

@@ -4,7 +4,6 @@ import (
 	"fmt"
 	"maps"
 	"math"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -90,6 +89,14 @@ type sampleRing struct {
 	buf  []atomic.Uint64 // float64 bits, one slot per sample
 	cap  uint64
 	head atomic.Uint64 // total add() calls; slot of the i-th write is (i-1)%cap
+
+	// summaryMu guards the cached timing summary: consecutive snapshots
+	// without new samples reuse the sorted percentiles instead of copying
+	// and re-sorting the ring on every scrape (P2-2 / A4).
+	summaryMu   sync.Mutex
+	cachedHead  uint64
+	cachedCount uint64
+	cached      TimingSummary
 }
 
 func newSampleRing(capacity int) *sampleRing {
@@ -107,12 +114,19 @@ func (r *sampleRing) add(v float64) {
 	r.buf[idx%r.cap].Store(math.Float64bits(v))
 }
 
-// values returns up to the last cap samples, oldest first.
-func (r *sampleRing) values() []float64 {
+// summary returns the timing summary for the samples at the current head.
+// The ring snapshot is taken under summaryMu so concurrent scrapes reuse the
+// sorted result when no new sample arrived.
+func (r *sampleRing) summary() TimingSummary {
+	r.summaryMu.Lock()
+	defer r.summaryMu.Unlock()
 	total := r.head.Load()
 	n := total
 	if n > r.cap {
 		n = r.cap
+	}
+	if r.cached != (TimingSummary{}) && r.cachedHead == total && r.cachedCount == n {
+		return r.cached
 	}
 	out := make([]float64, 0, n)
 	start := (total - n) % r.cap
@@ -120,7 +134,11 @@ func (r *sampleRing) values() []float64 {
 		slot := (start + i) % r.cap
 		out = append(out, math.Float64frombits(r.buf[slot].Load()))
 	}
-	return out
+	summary := summarizeSamples(out)
+	r.cachedHead = total
+	r.cachedCount = n
+	r.cached = summary
+	return summary
 }
 
 // NewMetricsStore creates a MetricsStore retaining at most maxSamples (min 100) per metric.
@@ -198,16 +216,16 @@ func (m *MetricsStore) Snapshot() Snapshot {
 	}
 	m.countersMu.RUnlock()
 
-	rawSamples := make(map[string][]float64, len(counters))
 	m.ringsMu.RLock()
+	rings := make(map[string]*sampleRing, len(m.rings))
 	for name, ring := range m.rings {
-		rawSamples[name] = ring.values()
+		rings[name] = ring
 	}
 	m.ringsMu.RUnlock()
 
-	timings := make(map[string]TimingSummary, len(rawSamples))
-	for name, vals := range rawSamples {
-		timings[name] = summarizeSamples(vals)
+	timings := make(map[string]TimingSummary, len(rings))
+	for name, ring := range rings {
+		timings[name] = ring.summary()
 	}
 	return Snapshot{
 		Counters:  counters,
@@ -250,18 +268,19 @@ func percentile(sortedVals []float64, p float64) float64 {
 	return sortedVals[idx]
 }
 
+// summarizeSamples computes the timing summary, taking ownership of vals
+// (sorting in place); callers must pass a slice they no longer need.
 func summarizeSamples(vals []float64) TimingSummary {
 	if len(vals) == 0 {
 		return TimingSummary{}
 	}
-	sortedVals := slices.Clone(vals)
-	sort.Float64s(sortedVals)
+	sort.Float64s(vals)
 	return TimingSummary{
-		Count: len(sortedVals),
-		P50:   round2(percentile(sortedVals, 0.50)),
-		P95:   round2(percentile(sortedVals, 0.95)),
-		P99:   round2(percentile(sortedVals, 0.99)),
-		Max:   round2(sortedVals[len(sortedVals)-1]),
+		Count: len(vals),
+		P50:   round2(percentile(vals, 0.50)),
+		P95:   round2(percentile(vals, 0.95)),
+		P99:   round2(percentile(vals, 0.99)),
+		Max:   round2(vals[len(vals)-1]),
 	}
 }
 
