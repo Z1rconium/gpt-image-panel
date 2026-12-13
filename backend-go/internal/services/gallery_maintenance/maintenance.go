@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/config"
@@ -54,6 +55,9 @@ type Service struct {
 	nowFn      func() time.Time
 	svgRunner  imaging.SVGSubprocessFunc
 	topology   *ssefeed.InstanceTopology
+	// gcScanStartHook, when non-nil, runs at the top of the GC scan goroutine.
+	// Test seam used to hold a cycle mid-flight; production leaves it nil.
+	gcScanStartHook func()
 }
 
 // Option customizes maintenance Service construction.
@@ -380,11 +384,20 @@ func (s *Service) RunGalleryFileGC(ctx context.Context, workerID string, initial
 
 		// Cleanup can outlast the 120s lease on large galleries; renew at
 		// half-lease intervals so a second worker cannot steal the
-		// singleton lease mid-run and GC concurrently.
+		// singleton lease mid-run. The scan runs under a child context with
+		// a deletion gate: a lost lease or shutdown stops batching and
+		// deletions, and the lease is only released after the scan has
+		// fully exited.
+		scanCtx, cancelScan := context.WithCancel(ctx)
+		var canDelete atomic.Bool
+		canDelete.Store(true)
 		gcDone := make(chan struct{}, 1)
 		go func() {
 			defer func() { gcDone <- struct{}{} }()
-			stats, err := s.gallery.CleanupOrphanGalleryFiles(ctx, gallerystore.DefaultOrphanFileTTLSeconds, gallerystore.DefaultOrphanGCBatchSize, s.now())
+			if s.gcScanStartHook != nil {
+				s.gcScanStartHook()
+			}
+			stats, err := s.gallery.CleanupOrphanGalleryFilesWithGate(scanCtx, gallerystore.DefaultOrphanFileTTLSeconds, gallerystore.DefaultOrphanGCBatchSize, s.now(), canDelete.Load)
 			if err != nil {
 				s.logger.Warn("Gallery file GC error", slog.String("error", err.Error()))
 			} else if stats.RemovedImages > 0 || stats.RemovedThumbnails > 0 || stats.Failed > 0 {
@@ -410,11 +423,21 @@ func (s *Service) RunGalleryFileGC(ctx context.Context, workerID string, initial
 			rnow := s.now()
 			renewed, rerr := s.coord.AcquireBackgroundLease(ctx, leaseName, workerID, rnow.Add(backgroundTaskLeaseDuration), rnow, nil)
 			if rerr != nil {
+				// Renewal failed, so ownership is uncertain: stop deleting
+				// and batching instead of continuing mid-run.
 				s.logger.Warn("Gallery file GC lease renewal error", slog.String("error", rerr.Error()))
+				break renewLoop
 			} else if !renewed {
-				s.logger.Warn("Gallery file GC lease lost mid-run")
+				s.logger.Warn("Gallery file GC lease lost mid-run; stopping deletions")
+				break renewLoop
 			}
 		}
+		// Close the deletion gate first so an in-flight batch stops deleting
+		// immediately, then cancel the scan and wait for it to exit before
+		// releasing ownership.
+		canDelete.Store(false)
+		cancelScan()
+		<-gcDone
 		_, _ = s.coord.ReleaseBackgroundLease(context.Background(), leaseName, workerID, s.now())
 		delay = galleryFileGCInterval
 	}
