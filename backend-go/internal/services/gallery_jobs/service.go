@@ -475,13 +475,10 @@ func (s *Service) StreamJobSSE(ctx context.Context, kind, jobID, clientIP string
 	w.Header().Set("X-Accel-Buffering", "no")
 	w.WriteHeader(http.StatusOK)
 
-	rc := http.NewResponseController(w)
+	fw := ssefeed.NewFrameWriter(w)
 	writeBytes := func(b []byte) error {
-		if _, werr := w.Write(b); werr != nil {
-			return werr
-		}
-		if ferr := rc.Flush(); ferr != nil {
-			return ferr
+		if err := fw.WriteFrame(b); err != nil {
+			return err
 		}
 		conn.MarkSent()
 		return nil
@@ -529,6 +526,11 @@ func (s *Service) StreamJobSSE(ctx context.Context, kind, jobID, clientIP string
 		}
 
 		if gotEvent {
+			// Activity path: renew the slot by absolute deadline even when
+			// frames keep flowing and the idle heartbeat never fires.
+			if !conn.EnsureLease(ctx) {
+				return nil
+			}
 			if ev.Missing {
 				return nil
 			}

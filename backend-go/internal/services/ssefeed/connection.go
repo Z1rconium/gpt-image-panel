@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"hash/fnv"
+	"net/http"
 	"strconv"
 	"strings"
 	"sync"
@@ -37,13 +38,39 @@ type Limiter struct {
 }
 
 // NewLimiter creates an SSE Limiter.
-func NewLimiter(cfgStore *config.Store, coord *coordination.Store, m *observability.MetricsStore) *Limiter {
-	return &Limiter{
+func NewLimiter(cfgStore *config.Store, coord *coordination.Store, m *observability.MetricsStore, opts ...LimiterOption) *Limiter {
+	l := &Limiter{
 		cfgStore: cfgStore,
 		coord:    coord,
 		metrics:  m,
 		nowFn:    func() time.Time { return time.Now().UTC() },
 	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(l)
+		}
+	}
+	return l
+}
+
+// LimiterOption customizes a Limiter.
+type LimiterOption func(*Limiter)
+
+// WithLimiterClock overrides the limiter clock; used by tests to simulate lease
+// expiry and renewal without real-time sleeps.
+func WithLimiterClock(fn func() time.Time) LimiterOption {
+	return func(l *Limiter) {
+		if fn != nil {
+			l.nowFn = fn
+		}
+	}
+}
+
+// busyRetryInterval bounds how often a busy slot-refresh result is retried so a
+// sub-second event loop does not hammer the SQLite global write lock. It stays
+// well below refreshInterval so the lease still renews inside its window.
+func (l *Limiter) busyRetryInterval() time.Duration {
+	return max(250*time.Millisecond, l.refreshInterval()/10)
 }
 
 func (l *Limiter) leaseSeconds() int {
@@ -148,6 +175,7 @@ type Connection struct {
 	lastRefresh    time.Time
 	lastSentAt     time.Time
 	lastActivityAt time.Time
+	busyNotBefore  time.Time
 	mu             sync.Mutex
 	closed         bool
 }
@@ -210,46 +238,68 @@ func (c *Connection) Heartbeat(ctx context.Context) string {
 	return c.HeartbeatWithIdle(ctx, true)
 }
 
-// HeartbeatWithIdle performs lease refresh and cancellation checks, checking TTL/keepalive only when idle is true (or idleTTLOnly is false).
-func (c *Connection) HeartbeatWithIdle(ctx context.Context, idle bool) string {
+// EnsureLease renews the SQLite slot lease whenever the absolute renewal
+// deadline has passed, independent of keepalive or idle state: busy streams
+// whose frames arrive sub-second apart never reach the idle heartbeat and
+// would otherwise starve the lease until the slot expired. It returns false
+// when the lease was lost or a refresh failed and the stream must stop. Busy
+// refresh results (SQLite global write lock held) are retried on a
+// rate-limited cadence instead of once per frame.
+func (c *Connection) EnsureLease(ctx context.Context) bool {
 	if ctx.Err() != nil {
-		return "stop"
+		return false
 	}
 	c.mu.Lock()
 	closed := c.closed
 	lease := c.lease
 	lastRefresh := c.lastRefresh
+	busyNotBefore := c.busyNotBefore
 	c.mu.Unlock()
 	if closed || lease == nil {
-		return "stop"
+		return false
 	}
 
 	now := c.limiter.nowFn()
-	if now.Sub(lastRefresh) >= c.limiter.refreshInterval() {
-		exp := now.Add(time.Duration(c.limiter.leaseSeconds()) * time.Second)
-		res, err := c.limiter.coord.RefreshSSESlot(ctx, lease.ConnectionID, exp, now)
-		if c.limiter.metrics != nil {
-			switch {
-			case err != nil:
-				c.limiter.metrics.Increment("sse.refresh.sqlite_errors", 1)
-			case res == coordination.SSESlotRefreshed:
-				c.limiter.metrics.Increment("sse.refreshed", 1)
-			case res == coordination.SSESlotMissing:
-				c.limiter.metrics.Increment("sse.refresh_missed", 1)
-			}
-		}
-		if err != nil || res == coordination.SSESlotMissing {
-			return "stop"
-		}
-		// SSESlotRefreshBusy: the global write lock was held; leave lastRefresh
-		// untouched so the next heartbeat retries within the lease window.
-		if res == coordination.SSESlotRefreshed {
-			c.mu.Lock()
-			c.lastRefresh = now
-			c.mu.Unlock()
+	if now.Before(busyNotBefore) || now.Sub(lastRefresh) < c.limiter.refreshInterval() {
+		return true
+	}
+	exp := now.Add(time.Duration(c.limiter.leaseSeconds()) * time.Second)
+	res, err := c.limiter.coord.RefreshSSESlot(ctx, lease.ConnectionID, exp, now)
+	if c.limiter.metrics != nil {
+		switch {
+		case err != nil:
+			c.limiter.metrics.Increment("sse.refresh.sqlite_errors", 1)
+		case res == coordination.SSESlotRefreshed:
+			c.limiter.metrics.Increment("sse.refreshed", 1)
+		case res == coordination.SSESlotMissing:
+			c.limiter.metrics.Increment("sse.refresh_missed", 1)
 		}
 	}
+	switch {
+	case err != nil || res == coordination.SSESlotMissing:
+		return false
+	case res == coordination.SSESlotRefreshBusy:
+		// The global write lock was held; retry no sooner than the bounded
+		// busy cadence so a busy stream cannot spam the write lock per frame.
+		c.mu.Lock()
+		c.busyNotBefore = now.Add(c.limiter.busyRetryInterval())
+		c.mu.Unlock()
+		return true
+	}
+	c.mu.Lock()
+	c.lastRefresh = now
+	c.mu.Unlock()
+	return true
+}
 
+// HeartbeatWithIdle performs lease refresh and cancellation checks, checking TTL/keepalive only when idle is true (or idleTTLOnly is false).
+func (c *Connection) HeartbeatWithIdle(ctx context.Context, idle bool) string {
+	if ctx.Err() != nil {
+		return "stop"
+	}
+	if !c.EnsureLease(ctx) {
+		return "stop"
+	}
 	if !idle {
 		return "continue"
 	}
@@ -287,6 +337,40 @@ func (c *Connection) Close(ctx context.Context) {
 	c.lease = nil
 	c.mu.Unlock()
 	c.limiter.Release(ctx, lease)
+}
+
+// DefaultFrameWriteTimeout bounds a single SSE frame write: a client that
+// stops reading only wedges the connection until the deadline fires instead of
+// holding the stream (and its slot) indefinitely. It is a per-frame deadline,
+// not a whole-request timeout: no deadline is outstanding between frames.
+const DefaultFrameWriteTimeout = 10 * time.Second
+
+// FrameWriter writes SSE frames under an updatable per-frame write deadline
+// installed through the Unwrap-able response writer chain. Writers whose chain
+// cannot set deadlines (recorders and other test doubles) are tolerated and
+// written without one.
+type FrameWriter struct {
+	w       http.ResponseWriter
+	rc      *http.ResponseController
+	timeout time.Duration
+}
+
+// NewFrameWriter wraps w with per-frame write deadlines of DefaultFrameWriteTimeout.
+func NewFrameWriter(w http.ResponseWriter) *FrameWriter {
+	return &FrameWriter{w: w, rc: http.NewResponseController(w), timeout: DefaultFrameWriteTimeout}
+}
+
+// WriteFrame installs a fresh write deadline, writes and flushes one frame,
+// then clears the deadline again so nothing survives between frames. A write
+// that outlasts the deadline fails and the caller tears the stream down.
+func (fw *FrameWriter) WriteFrame(b []byte) error {
+	if err := fw.rc.SetWriteDeadline(time.Now().Add(fw.timeout)); err == nil {
+		defer func() { _ = fw.rc.SetWriteDeadline(time.Time{}) }()
+	}
+	if _, err := fw.w.Write(b); err != nil {
+		return err
+	}
+	return fw.rc.Flush()
 }
 
 // EncodeEventPayload encodes SSE data exactly as the wire frames do.

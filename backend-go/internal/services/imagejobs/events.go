@@ -56,6 +56,25 @@ func (s *Service) ensureSSEFeeds() (*ssefeed.KeyedFeed, *ssefeed.KeyedFeed) {
 				}
 				return ssefeed.Event{Event: "job", Data: row.ToGenerateJobStatus()}, nil
 			},
+			ssefeed.WithBatchReadEvents(func(ctx context.Context, keys []string) (map[string]ssefeed.Event, error) {
+				// Batch the same round's changed keys through the existing
+				// batch fetch; absent rows keep the Missing close-frame
+				// semantics of the single-key read.
+				rows, err := s.store.GetGenerateJobsByIDs(ctx, keys)
+				if err != nil {
+					return nil, err
+				}
+				out := make(map[string]ssefeed.Event, len(keys))
+				for _, id := range keys {
+					row := rows[id]
+					if row == nil {
+						out[id] = ssefeed.Event{Missing: true}
+						continue
+					}
+					out[id] = ssefeed.Event{Event: "job", Data: row.ToGenerateJobStatus()}
+				}
+				return out, nil
+			}),
 			ssefeed.WithBaseIntervalFn(func() time.Duration {
 				return imageJobPollBaseInterval(s.cfgStore)
 			}),

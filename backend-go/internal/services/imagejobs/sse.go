@@ -21,11 +21,8 @@ func setSSEHeaders(w http.ResponseWriter) {
 	w.WriteHeader(http.StatusOK)
 }
 
-func writeSSEBytes(w http.ResponseWriter, conn *ssefeed.Connection, b []byte) error {
-	if _, err := w.Write(b); err != nil {
-		return err
-	}
-	if err := http.NewResponseController(w).Flush(); err != nil {
+func writeSSEBytes(fw *ssefeed.FrameWriter, conn *ssefeed.Connection, b []byte) error {
+	if err := fw.WriteFrame(b); err != nil {
 		return err
 	}
 	conn.MarkSent()
@@ -54,6 +51,7 @@ func (s *Service) StreamGenerateJobs(ctx context.Context, clientIP string, w htt
 	}
 
 	setSSEHeaders(w)
+	fw := ssefeed.NewFrameWriter(w)
 	initialPayload, err := ssefeed.EncodeEventPayload(initialJobs)
 	if err != nil {
 		return err
@@ -63,7 +61,7 @@ func (s *Service) StreamGenerateJobs(ctx context.Context, clientIP string, w htt
 	if err != nil {
 		return err
 	}
-	if err := writeSSEBytes(w, conn, frame); err != nil {
+	if err := writeSSEBytes(fw, conn, frame); err != nil {
 		return nil
 	}
 
@@ -83,6 +81,11 @@ func (s *Service) StreamGenerateJobs(ctx context.Context, clientIP string, w htt
 		}
 
 		if got {
+			// Activity path: renew the slot by absolute deadline even when
+			// frames keep flowing and the idle heartbeat never fires.
+			if !conn.EnsureLease(ctx) {
+				return nil
+			}
 			if ev.Missing {
 				continue
 			}
@@ -93,7 +96,7 @@ func (s *Service) StreamGenerateJobs(ctx context.Context, clientIP string, w htt
 					if serr != nil {
 						return serr
 					}
-					if err := writeSSEBytes(w, conn, b); err != nil {
+					if err := writeSSEBytes(fw, conn, b); err != nil {
 						return nil
 					}
 				}
@@ -114,7 +117,7 @@ func (s *Service) StreamGenerateJobs(ctx context.Context, clientIP string, w htt
 				if serr != nil {
 					return serr
 				}
-				if err := writeSSEBytes(w, conn, b); err != nil {
+				if err := writeSSEBytes(fw, conn, b); err != nil {
 					return nil
 				}
 			}
@@ -125,7 +128,7 @@ func (s *Service) StreamGenerateJobs(ctx context.Context, clientIP string, w htt
 		case "stop":
 			return nil
 		case "keepalive":
-			if err := writeSSEBytes(w, conn, []byte(ssefeed.KeepAliveFrame)); err != nil {
+			if err := writeSSEBytes(fw, conn, []byte(ssefeed.KeepAliveFrame)); err != nil {
 				return nil
 			}
 		}
@@ -165,6 +168,7 @@ func (s *Service) StreamGenerateJob(ctx context.Context, jobID, clientIP string,
 	}
 
 	setSSEHeaders(w)
+	fw := ssefeed.NewFrameWriter(w)
 	initialPayload, err := ssefeed.EncodeEventPayload(current)
 	if err != nil {
 		return err
@@ -174,7 +178,7 @@ func (s *Service) StreamGenerateJob(ctx context.Context, jobID, clientIP string,
 	if err != nil {
 		return err
 	}
-	if err := writeSSEBytes(w, conn, frame); err != nil {
+	if err := writeSSEBytes(fw, conn, frame); err != nil {
 		return nil
 	}
 	if !ijstore.ActiveStatuses[current.Status] {
@@ -184,7 +188,7 @@ func (s *Service) StreamGenerateJob(ctx context.Context, jobID, clientIP string,
 	for _, cached := range s.GetCachedPreviews(jobID) {
 		pFrame, perr := ssefeed.SerializeSSEEvent("preview", cached, nil)
 		if perr == nil {
-			if err := writeSSEBytes(w, conn, pFrame); err != nil {
+			if err := writeSSEBytes(fw, conn, pFrame); err != nil {
 				return nil
 			}
 		}
@@ -206,6 +210,11 @@ func (s *Service) StreamGenerateJob(ctx context.Context, jobID, clientIP string,
 		}
 
 		if got {
+			// Activity path: renew the slot by absolute deadline even when
+			// frames keep flowing and the idle heartbeat never fires.
+			if !conn.EnsureLease(ctx) {
+				return nil
+			}
 			if ev.Missing {
 				return nil
 			}
@@ -214,7 +223,7 @@ func (s *Service) StreamGenerateJob(ctx context.Context, jobID, clientIP string,
 				if _, ok := ev.Data.(PreviewFrame); ok {
 					b, perr := ssefeed.SerializeEventFrame(ev)
 					if perr == nil {
-						if err := writeSSEBytes(w, conn, b); err != nil {
+						if err := writeSSEBytes(fw, conn, b); err != nil {
 							return nil
 						}
 					}
@@ -236,7 +245,7 @@ func (s *Service) StreamGenerateJob(ctx context.Context, jobID, clientIP string,
 				if jerr != nil {
 					return jerr
 				}
-				if err := writeSSEBytes(w, conn, b); err != nil {
+				if err := writeSSEBytes(fw, conn, b); err != nil {
 					return nil
 				}
 				if !ijstore.ActiveStatuses[job.Status] {
@@ -250,7 +259,7 @@ func (s *Service) StreamGenerateJob(ctx context.Context, jobID, clientIP string,
 		case "stop":
 			return nil
 		case "keepalive":
-			if err := writeSSEBytes(w, conn, []byte(ssefeed.KeepAliveFrame)); err != nil {
+			if err := writeSSEBytes(fw, conn, []byte(ssefeed.KeepAliveFrame)); err != nil {
 				return nil
 			}
 		}

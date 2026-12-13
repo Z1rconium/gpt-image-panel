@@ -3,6 +3,7 @@ package ssefeed
 import (
 	"context"
 	"log/slog"
+	"math/rand/v2"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -12,6 +13,25 @@ import (
 )
 
 const DefaultQueueMaxsize = 20
+
+// detailReadChunkSize bounds one batched detail read so a very wide round
+// cannot monopolize the poller and one failing chunk does not stall keys in
+// the next chunk (the store layer chunks its SQL IN clauses internally too).
+const detailReadChunkSize = 128
+
+// keyRetryJitter widens the per-key detail-read retry backoff by ±20% so keys
+// failing in the same round do not retry in lockstep.
+const keyRetryJitter = 0.2
+
+// keyPollState is poller-local per-key state. processed only advances after
+// the detail read, encode and publish for that edge version all succeeded; a
+// failed detail read keeps the previous value and schedules a bounded, jittered
+// retry while the remaining keys continue.
+type keyPollState struct {
+	processed string    // edge version of the last fully published round
+	failures  int       // consecutive detail-read failures for the pending version
+	notBefore time.Time // earliest next retry after a failure (zero = due now)
+}
 
 // Event represents an internal keyed SSE message (Missing=true closes subscriber streams).
 //
@@ -41,6 +61,20 @@ type KeyedFeed struct {
 	baseIntervalFn func() time.Duration
 	readEdges      func(ctx context.Context, keys []string) (map[string]string, error)
 	readEvent      func(ctx context.Context, key string) (Event, error)
+	// readEvents optionally batch-reads details for changed keys; nil falls
+	// back to one readEvent call per key.
+	readEvents func(ctx context.Context, keys []string) (map[string]Event, error)
+
+	// keyRetryBase/keyRetryMax override the per-key detail-read retry backoff
+	// (tests); zero values fall back to the poll interval and the configured
+	// idle backoff maximum.
+	keyRetryBase time.Duration
+	keyRetryMax  time.Duration
+
+	// pollerExitHook is a test-only barrier invoked with f.mu held inside the
+	// poller's final exit critical section, forcing last-unsubscribe vs
+	// new-subscribe interleaves; it must not call f methods itself.
+	pollerExitHook func()
 
 	mu            sync.Mutex
 	subscribers   map[string]map[chan Event]struct{}
@@ -126,6 +160,20 @@ func WithBaseIntervalFn(fn func() time.Duration) Option {
 func WithPollContext(fn func() context.Context) Option {
 	return func(f *KeyedFeed) {
 		f.pollCtxFn = fn
+	}
+}
+
+// WithBatchReadEvents enables the batched detail-read path: when several
+// subscribed keys changed in the same poll round their details are fetched in
+// one call per chunk instead of one call per key. Implementations return one
+// entry per fetched key; a key absent from the result (or carrying Missing)
+// publishes the Missing close frame, matching readEvent semantics. Store
+// implementations chunk large key sets internally (e.g. GetGenerateJobsByIDs).
+func WithBatchReadEvents(fn func(ctx context.Context, keys []string) (map[string]Event, error)) Option {
+	return func(f *KeyedFeed) {
+		if fn != nil {
+			f.readEvents = fn
+		}
 	}
 }
 
@@ -247,32 +295,172 @@ func (f *KeyedFeed) Publish(key string, ev Event) {
 	}
 }
 
-func (f *KeyedFeed) snapshotSubscribers() map[string][]chan Event {
-	f.mu.Lock()
-	defer f.mu.Unlock()
-	snap := make(map[string][]chan Event, len(f.subscribers))
-	for k, set := range f.subscribers {
-		if len(set) == 0 {
+// nextKeyRetryDelay computes the bounded, jittered backoff before the next
+// detail-read attempt after `failures` consecutive failures: the poll base
+// interval doubling per failure, capped at the configured idle backoff max.
+func (f *KeyedFeed) nextKeyRetryDelay(failures int) time.Duration {
+	base := f.currentBaseInterval()
+	if f.keyRetryBase > 0 {
+		base = f.keyRetryBase
+	}
+	maxDelay := 2 * time.Second
+	if f.cfgStore != nil {
+		if cfg := f.cfgStore.Load(); cfg != nil && cfg.SSEIdleBackoffMaxSeconds > 0 {
+			maxDelay = time.Duration(cfg.SSEIdleBackoffMaxSeconds * float64(time.Second))
+		}
+	}
+	if f.keyRetryMax > 0 {
+		maxDelay = f.keyRetryMax
+	}
+	delay := base
+	for i := 1; i < failures && delay < maxDelay; i++ {
+		delay = min(delay*2, maxDelay)
+	}
+	jittered := float64(delay) * (1.0 + (rand.Float64()*2-1)*keyRetryJitter)
+	return max(time.Millisecond, time.Duration(jittered))
+}
+
+// readDetails reads, encodes and publishes the detail events for one chunk of
+// changed keys, returning per-key success. Absent entries and Missing results
+// publish the Missing close frame and count as published, matching the
+// single-key readEvent path. A whole-chunk read error is returned for the
+// caller's per-key retry bookkeeping.
+func (f *KeyedFeed) readDetails(
+	ctx context.Context,
+	snap map[string][]chan Event,
+	keys []string,
+) (map[string]bool, error) {
+	published := make(map[string]bool, len(keys))
+	if f.readEvents != nil {
+		events, err := f.readEvents(ctx, keys)
+		if err != nil {
+			return published, err
+		}
+		for _, k := range keys {
+			ev, ok := events[k]
+			if !ok || ev.Missing {
+				for _, ch := range snap[k] {
+					publishChan(ch, Event{Missing: true})
+				}
+				published[k] = true
+				continue
+			}
+			ev = f.Prepare(ev)
+			for _, ch := range snap[k] {
+				publishChan(ch, ev)
+			}
+			published[k] = true
+		}
+		return published, nil
+	}
+	for _, k := range keys {
+		if ctx.Err() != nil {
+			return published, nil
+		}
+		ev, err := f.readEvent(ctx, k)
+		if err != nil {
 			continue
 		}
-		list := make([]chan Event, 0, len(set))
-		for ch := range set {
-			list = append(list, ch)
+		if ev.Missing {
+			for _, ch := range snap[k] {
+				publishChan(ch, Event{Missing: true})
+			}
+			published[k] = true
+			continue
 		}
-		snap[k] = list
+		ev = f.Prepare(ev)
+		for _, ch := range snap[k] {
+			publishChan(ch, ev)
+		}
+		published[k] = true
 	}
-	return snap
+	return published, nil
+}
+
+// publishEdgeChanges delivers one round of edge-version changes: keys that
+// vanished from the edges map publish the Missing close frame and drop their
+// state; changed keys get a batched detail read, and the processed version
+// only advances after the detail read, encode and publish all succeeded.
+// Failed keys keep the previous processed version and retry after a bounded,
+// jittered backoff while the remaining keys continue.
+func (f *KeyedFeed) publishEdgeChanges(
+	ctx context.Context,
+	snap map[string][]chan Event,
+	keys []string,
+	edges map[string]string,
+	keyState map[string]*keyPollState,
+) bool {
+	now := time.Now()
+	changed := false
+	var due []string
+	for _, k := range keys {
+		edgeVal, ok := edges[k]
+		if !ok {
+			for _, ch := range snap[k] {
+				publishChan(ch, Event{Missing: true})
+			}
+			delete(keyState, k)
+			changed = true
+			continue
+		}
+		st := keyState[k]
+		if st == nil {
+			st = &keyPollState{}
+			keyState[k] = st
+		}
+		if st.processed == edgeVal {
+			continue
+		}
+		if st.failures > 0 && now.Before(st.notBefore) {
+			continue
+		}
+		due = append(due, k)
+	}
+
+	for start := 0; start < len(due) && ctx.Err() == nil; start += detailReadChunkSize {
+		chunk := due[start:min(start+detailReadChunkSize, len(due))]
+		published, err := f.readDetails(ctx, snap, chunk)
+		if err != nil && f.logger != nil {
+			f.logger.Debug("SSE feed batched detail read failed; scheduling per-key retries",
+				slog.String("feed", f.name),
+				slog.Int("keys", len(chunk)),
+				slog.String("error", err.Error()),
+			)
+		}
+		for _, k := range chunk {
+			st := keyState[k]
+			if published[k] {
+				st.processed = edges[k]
+				st.failures = 0
+				st.notBefore = time.Time{}
+				changed = true
+				continue
+			}
+			// Keep processed at the last fully published version and schedule
+			// a bounded, jittered retry so the same edge version — often a
+			// terminal state that never updates again — is retried, not
+			// skipped.
+			st.failures++
+			st.notBefore = now.Add(f.nextKeyRetryDelay(st.failures))
+			if f.metrics != nil {
+				f.metrics.Increment("sse.detail_retry_scheduled", 1)
+			}
+			if f.logger != nil {
+				f.logger.Debug("SSE feed detail read failed; per-key retry scheduled",
+					slog.String("feed", f.name),
+					slog.String("key", k),
+					slog.Int("attempt", st.failures),
+				)
+			}
+		}
+	}
+	return changed
 }
 
 func (f *KeyedFeed) runPoller(ctx context.Context) {
-	defer func() {
-		f.mu.Lock()
-		f.pollerRunning = false
-		f.mu.Unlock()
-		f.pollerWg.Done()
-	}()
+	defer f.pollerWg.Done()
 
-	lastEdges := make(map[string]string)
+	keyState := make(map[string]*keyPollState)
 	delay := f.currentBaseInterval().Seconds()
 
 	f.mu.Lock()
@@ -301,17 +489,44 @@ func (f *KeyedFeed) runPoller(ctx context.Context) {
 	}
 
 	for {
-		snap := f.snapshotSubscribers()
-		if len(snap) == 0 {
+		// The exit decision and the running-flag clear share one critical
+		// section: a Subscribe landing concurrently either completes before
+		// this check (this poller serves it) or after the clear (it then sees
+		// pollerRunning==false and starts a fresh poller). The previous shape
+		// — snapshot under the lock, deferred clear after return — let a
+		// subscribe observe the stale running flag and never start a poller,
+		// stranding the feed.
+		f.mu.Lock()
+		if ctx.Err() != nil || len(f.subscribers) == 0 {
+			if f.pollerExitHook != nil {
+				f.pollerExitHook()
+			}
+			f.pollerRunning = false
+			f.mu.Unlock()
 			return
 		}
+		snap := make(map[string][]chan Event, len(f.subscribers))
+		for k, set := range f.subscribers {
+			if len(set) == 0 {
+				continue
+			}
+			list := make([]chan Event, 0, len(set))
+			for ch := range set {
+				list = append(list, ch)
+			}
+			snap[k] = list
+		}
+		f.mu.Unlock()
+
 		if f.isInProcessBusActive() {
-			// Single-instance in-process bus active: zero SQLite edge polling while staying ready to resume if a peer joins.
-			clear(lastEdges)
+			// Single-instance in-process bus active: zero SQLite edge polling
+			// while staying ready to resume if a peer joins. Stale per-key
+			// state is dropped so resumed polling re-reads every key.
+			clear(keyState)
 			resetTimer(5 * time.Second)
 			select {
 			case <-ctx.Done():
-				return
+				continue
 			case <-topoWake:
 			case <-timer.C:
 			}
@@ -325,7 +540,7 @@ func (f *KeyedFeed) runPoller(ctx context.Context) {
 		edges, err := f.readEdges(ctx, keys)
 		if err != nil {
 			if ctx.Err() != nil {
-				return
+				continue
 			}
 			if f.logger != nil {
 				f.logger.Warn("SSE poller edge query error; backing off and retrying",
@@ -345,7 +560,7 @@ func (f *KeyedFeed) runPoller(ctx context.Context) {
 			resetTimer(time.Duration(delay * float64(time.Second)))
 			select {
 			case <-ctx.Done():
-				return
+				continue
 			case <-topoWake:
 			case <-timer.C:
 			}
@@ -355,32 +570,14 @@ func (f *KeyedFeed) runPoller(ctx context.Context) {
 			f.metrics.Increment(f.pollMetricName, 1)
 		}
 
-		changed := false
-		for _, k := range keys {
-			if _, ok := edges[k]; !ok {
-				for _, ch := range snap[k] {
-					publishChan(ch, Event{Missing: true})
-				}
-				delete(lastEdges, k)
-				changed = true
+		changed := f.publishEdgeChanges(ctx, snap, keys, edges, keyState)
+
+		// Drop state for keys without subscribers: unsubscribe (and any other
+		// key loss) must not leave stale processed versions behind.
+		for k := range keyState {
+			if _, ok := snap[k]; !ok {
+				delete(keyState, k)
 			}
-		}
-		for k, edgeVal := range edges {
-			if prev, seen := lastEdges[k]; !seen || prev != edgeVal {
-				ev, err := f.readEvent(ctx, k)
-				if err == nil {
-					ev = f.Prepare(ev)
-					for _, ch := range snap[k] {
-						publishChan(ch, ev)
-					}
-					changed = true
-				}
-			}
-		}
-		// Reuse the edge map instead of rebuilding it every round.
-		clear(lastEdges)
-		for k, v := range edges {
-			lastEdges[k] = v
 		}
 
 		maxBackoff := 2.0
@@ -396,7 +593,7 @@ func (f *KeyedFeed) runPoller(ctx context.Context) {
 		resetTimer(time.Duration(delay * float64(time.Second)))
 		select {
 		case <-ctx.Done():
-			return
+			continue
 		case <-topoWake:
 		case <-timer.C:
 		}
