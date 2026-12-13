@@ -102,11 +102,14 @@ func EditSourceFromPayload(m map[string]any) EditImageSource {
 	}
 }
 
-// EditInputs groups staged source images, mask, and markup.
+// EditInputs groups staged source images, mask, and markup. UploadReservation
+// carries the pre-enqueue staging reservation (P1-10) for router-driven edit
+// requests; agent-driven requests leave it nil.
 type EditInputs struct {
-	Sources []EditImageSource
-	Mask    *EditImageSource
-	Markup  *EditImageSource
+	Sources           []EditImageSource
+	Mask              *EditImageSource
+	Markup            *EditImageSource
+	UploadReservation *EditUploadReservation
 }
 
 // AllSources returns Sources followed by optional Mask and Markup.

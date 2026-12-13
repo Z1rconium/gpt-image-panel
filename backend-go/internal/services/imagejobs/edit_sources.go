@@ -138,6 +138,13 @@ func (s *Service) CopyEditSourceStreamToTemp(
 			break
 		}
 		if rerr != nil {
+			// Streaming readers may inject their own admission errors (e.g. the
+			// P1-10 upload reservation); those carry their response status and
+			// must not be downgraded to a generic read failure.
+			var domErr *domainerr.DomainError
+			if errors.As(rerr, &domErr) {
+				return EditImageSource{}, domErr
+			}
 			return EditImageSource{}, &domainerr.DomainError{Status: http.StatusInternalServerError, Detail: readErrDetail, Err: rerr}
 		}
 	}
@@ -151,18 +158,11 @@ func (s *Service) CopyEditSourceStreamToTemp(
 
 	var w, h int
 	if validateDecode {
-		cfg := s.cfgStore.Load()
-		maxPixels := int64(100_000_000)
-		if cfg != nil && cfg.MaxImagePixels > 0 {
-			maxPixels = int64(cfg.MaxImagePixels)
-		}
-		_, decW, decH, decBytes, verr := imaging.ValidateAndNormalizeImageFile(
-			tempPath, filename, contentType, maxPixels, orientationMaskSize,
-		)
+		normW, normH, normBytes, verr := s.NormalizeStagedEditSource(tempPath, filename, contentType, orientationMaskSize)
 		if verr != nil {
-			return EditImageSource{}, &domainerr.DomainError{Status: http.StatusBadRequest, Detail: verr.Error(), Err: verr}
+			return EditImageSource{}, verr
 		}
-		w, h, total = decW, decH, decBytes
+		w, h, total = normW, normH, normBytes
 	}
 
 	cleanup = false
@@ -201,6 +201,24 @@ func (s *Service) CopyEditSourceFileToTemp(
 	return s.CopyEditSourceStreamToTemp(
 		f, filename, contentType, emptyDetail, tooLargeDetail, readErrDetail, maxBytes, true, orientationMaskSize, galleryImageID,
 	)
+}
+
+// NormalizeStagedEditSource runs the decode validation for an already spooled
+// edit-source temp file (P1-10): full-decode integrity check plus EXIF
+// autorotation (unless maskSize suppresses the rewrite), writing W/H and the
+// possibly re-encoded size back into src. Streaming staging defers this call
+// until every part is staged, so out-of-order mask parts still bound the first
+// image's EXIF/mask relationship.
+func (s *Service) NormalizeStagedEditSource(tempPath, filename, contentType string, maskSize *[2]int) (int, int, int64, error) {
+	maxPixels := int64(100_000_000)
+	if cfg := s.cfgStore.Load(); cfg != nil && cfg.MaxImagePixels > 0 {
+		maxPixels = int64(cfg.MaxImagePixels)
+	}
+	_, w, h, byteSize, err := imaging.ValidateAndNormalizeImageFile(tempPath, filename, contentType, maxPixels, maskSize)
+	if err != nil {
+		return 0, 0, 0, &domainerr.DomainError{Status: http.StatusBadRequest, Detail: err.Error(), Err: err}
+	}
+	return w, h, byteSize, nil
 }
 
 // CleanupEditSources removes staged temporary edit-source files.
@@ -318,6 +336,9 @@ func (s *Service) ReadGalleryReferenceEditSources(
 }
 
 // CleanupStaleEditSources deletes orphaned staged temp files not referenced by any queued/running unit.
+// It also sweeps pre-enqueue upload reservation rows (P1-10) left behind by
+// crashed requests; this is best-effort because the sweep self-heals on the
+// next tick and the temp-file sweep below must still run.
 func (s *Service) CleanupStaleEditSources(ctx context.Context) error {
 	dir := s.EditSourcesTempDir()
 	entries, err := os.ReadDir(dir)
@@ -326,6 +347,9 @@ func (s *Service) CleanupStaleEditSources(ctx context.Context) error {
 			return nil
 		}
 		return err
+	}
+	if s.store != nil {
+		_, _ = s.store.CleanupStaleEditUploadReservations(ctx, ijstore.EditUploadReservationTTL, time.Now())
 	}
 	activeJobs, err := s.store.ListGenerateJobs(ctx, activeStatusSlice, 500, 0, "", "")
 	if err != nil {
@@ -367,23 +391,34 @@ func (s *Service) CleanupStaleEditSources(ctx context.Context) error {
 
 // ResolveUploadContentType resolves an uploaded multipart file's normalized image MIME type.
 func ResolveUploadContentType(fh *multipart.FileHeader) string {
-	ct := strings.TrimSpace(fh.Header.Get("Content-Type"))
+	return ResolveUploadContentTypeMeta(fh.Filename, fh.Header.Get("Content-Type"))
+}
+
+// ResolveUploadContentTypeMeta is ResolveUploadContentType for raw part metadata,
+// so streaming multipart parsing classifies parts identically (P1-10).
+func ResolveUploadContentTypeMeta(filename, contentType string) string {
+	ct := strings.TrimSpace(contentType)
 	if i := strings.IndexByte(ct, ';'); i >= 0 {
 		ct = strings.TrimSpace(ct[:i])
 	}
 	if strings.HasPrefix(strings.ToLower(ct), "image/") {
 		return strings.ToLower(ct)
 	}
-	return media.ImageContentTypeForFilename(fh.Filename)
+	return media.ImageContentTypeForFilename(filename)
 }
 
 // IsRasterImageUpload reports whether fh has an accepted raster image extension and non-SVG MIME type.
 func IsRasterImageUpload(fh *multipart.FileHeader) bool {
-	ext := strings.ToLower(filepath.Ext(fh.Filename))
+	return IsRasterImageUploadMeta(fh.Filename, fh.Header.Get("Content-Type"))
+}
+
+// IsRasterImageUploadMeta is IsRasterImageUpload for raw part metadata (P1-10).
+func IsRasterImageUploadMeta(filename, contentType string) bool {
+	ext := strings.ToLower(filepath.Ext(filename))
 	if !media.ImageFileExtensions[ext] {
 		return false
 	}
-	ct := ResolveUploadContentType(fh)
+	ct := ResolveUploadContentTypeMeta(filename, contentType)
 	return ct != "image/svg+xml" && strings.HasPrefix(ct, "image/") && ct != "application/octet-stream"
 }
 

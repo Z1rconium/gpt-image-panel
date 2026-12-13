@@ -23,7 +23,7 @@ import (
 	settingsstore "github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/settings"
 )
 
-func newTestAssistantRouter(t *testing.T) (*AssistantHandler, *http.ServeMux) {
+func newTestAssistantRouter(t *testing.T) (*AssistantHandler, *http.ServeMux, *config.Store) {
 	t.Helper()
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "app.sqlite3")
@@ -87,11 +87,11 @@ func newTestAssistantRouter(t *testing.T) (*AssistantHandler, *http.ServeMux) {
 	mux.HandleFunc("POST /api/assistant/gallery/batch/analyze", h.BatchAnalyzeGallery)
 	mux.HandleFunc("GET /api/assistant/gallery/batch/analyze/{job_id}", h.GetBatchAnalyzeJob)
 	mux.HandleFunc("GET /api/assistant/gallery/batch/analyze/{job_id}/events", h.StreamBatchAnalyzeJob)
-	return h, mux
+	return h, mux, cfgStore
 }
 
 func TestAssistantRoutesValidationAndHealth(t *testing.T) {
-	_, mux := newTestAssistantRouter(t)
+	_, mux, _ := newTestAssistantRouter(t)
 
 	// 1. Health returns 200 JSON even when disabled/unconfigured, and rejects unknown draft keys with 422.
 	rec := httptest.NewRecorder()

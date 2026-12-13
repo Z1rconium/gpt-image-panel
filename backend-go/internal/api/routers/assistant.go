@@ -2,8 +2,11 @@ package routers
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"net/http"
+	"net/textproto"
+	"net/url"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -38,18 +41,35 @@ func validateTargetLanguageBinary(raw string) (string, bool) {
 	return "", false
 }
 
-func (h *AssistantHandler) readAssistantUploadImage(r *http.Request) ([]byte, string, string, int, string) {
-	if r.MultipartForm == nil {
-		return nil, "", "", http.StatusUnprocessableEntity, "Image upload is required"
-	}
-	files := r.MultipartForm.File["image"]
-	if len(files) == 0 {
-		return nil, "", "", http.StatusUnprocessableEntity, "Field required"
-	}
-	fh := files[0]
-	ext := strings.ToLower(filepath.Ext(fh.Filename))
-	if ext == ".svg" || !isRasterImageUpload(fh) {
-		return nil, "", "", http.StatusBadRequest, "Upload must be a supported raster image file"
+// assistantUpload holds the streamed result of reading one assistant image
+// upload: collected form values plus the image bytes or a deferred error.
+// handled reports that the streaming parse already wrote the response.
+type assistantUpload struct {
+	vals      url.Values
+	data      []byte
+	fname     string
+	ct        string
+	errStatus int
+	errMsg    string
+	handled   bool
+}
+
+// assistantMultipartFileFields is the file field the assistant upload routes consume.
+var assistantMultipartFileFields = map[string]bool{"image": true}
+
+// readAssistantUploadImage streams the multipart body and spools the first
+// "image" file part directly into memory under maxBytes+1 (P1-10), replacing
+// the ParseMultipartForm spool copy and second full read. An over-limit part
+// is drained rather than buffered in full; its 413 is reported through
+// errStatus after the caller's target_language/prompt checks, matching the
+// previous validation order.
+func (h *AssistantHandler) readAssistantUploadImage(w http.ResponseWriter, r *http.Request) assistantUpload {
+	dl := newFormReadDeadlines(w, h.cfgStore.Load())
+	defer dl.clear()
+
+	mr, err := r.MultipartReader()
+	if err != nil {
+		return assistantUpload{errStatus: http.StatusBadRequest, errMsg: "Invalid multipart form data"}
 	}
 	cfg := h.cfgStore.Load()
 	maxMB := 50
@@ -58,27 +78,70 @@ func (h *AssistantHandler) readAssistantUploadImage(r *http.Request) ([]byte, st
 	}
 	maxBytes := int64(maxMB) * 1024 * 1024
 
-	f, err := fh.Open()
-	if err != nil {
-		return nil, "", "", http.StatusBadRequest, "Failed to read uploaded image"
+	out := assistantUpload{vals: make(url.Values)}
+	var (
+		imageSeen bool
+		overSize  bool
+		overValue bool
+		rawCT     string
+	)
+	visit := func(_ context.Context, _ string, filename, contentType string, _ textproto.MIMEHeader, body io.Reader) error {
+		if imageSeen {
+			// Only the first image part is used, matching files[0]; the rest
+			// are drained without buffering.
+			_, _ = io.Copy(io.Discard, body)
+			return nil
+		}
+		imageSeen = true
+		out.fname = filename
+		rawCT = contentType
+		data, rerr := io.ReadAll(io.LimitReader(body, maxBytes+1))
+		if rerr != nil {
+			return rerr
+		}
+		if int64(len(data)) > maxBytes {
+			// Drain the remainder of the over-limit part instead of buffering
+			// it; the violation is reported after the caller's value checks.
+			overSize = true
+			_, _ = io.Copy(io.Discard, body)
+			return nil
+		}
+		out.data = data
+		out.ct = resolveUploadContentTypeMeta(filename, contentType)
+		return nil
 	}
-	defer func() { _ = f.Close() }()
 
-	data, rerr := io.ReadAll(io.LimitReader(f, maxBytes+1))
-	if rerr != nil {
-		return nil, "", "", http.StatusBadRequest, "Failed to read uploaded image"
+	vals, perr := streamMultipartForm(r, mr, dl, assistantMultipartFileFields, func() { overValue = true }, visit)
+	if perr != nil {
+		writeMultipartParseError(w, r, h.cfgStore, perr)
+		return assistantUpload{handled: true}
 	}
-	if int64(len(data)) > maxBytes {
-		return nil, "", "", http.StatusRequestEntityTooLarge, "Uploaded image is too large. Max size is " + strconv.Itoa(maxMB) + " MB"
+	dl.clear()
+	out.vals = vals
+
+	// Deferred checks in the previous order: presence, classification, size,
+	// emptiness; the new value bound is reported last so the old contract
+	// statuses keep their precedence.
+	if !imageSeen {
+		return assistantUpload{vals: vals, errStatus: http.StatusUnprocessableEntity, errMsg: "Field required"}
 	}
-	if len(data) == 0 {
-		return nil, "", "", http.StatusBadRequest, "Uploaded image is empty"
+	ext := strings.ToLower(filepath.Ext(out.fname))
+	if ext == ".svg" || !IsRasterImageUploadMeta(out.fname, rawCT) {
+		return assistantUpload{vals: vals, errStatus: http.StatusBadRequest, errMsg: "Upload must be a supported raster image file"}
 	}
-	fname := fh.Filename
-	if strings.TrimSpace(fname) == "" {
-		fname = "image"
+	if overSize {
+		return assistantUpload{vals: vals, errStatus: http.StatusRequestEntityTooLarge, errMsg: "Uploaded image is too large. Max size is " + strconv.Itoa(maxMB) + " MB"}
 	}
-	return data, fname, resolveUploadContentType(fh), 0, ""
+	if len(out.data) == 0 {
+		return assistantUpload{vals: vals, errStatus: http.StatusBadRequest, errMsg: "Uploaded image is empty"}
+	}
+	if strings.TrimSpace(out.fname) == "" {
+		out.fname = "image"
+	}
+	if overValue {
+		return assistantUpload{vals: vals, errStatus: http.StatusRequestEntityTooLarge, errMsg: "Request body too large"}
+	}
+	return out
 }
 
 // Health handles POST /api/assistant/health.
@@ -207,28 +270,24 @@ func (h *AssistantHandler) PlanEdit(w http.ResponseWriter, r *http.Request) {
 
 // UploadedImagePrompt handles POST /api/assistant/image/prompt.
 func (h *AssistantHandler) UploadedImagePrompt(w http.ResponseWriter, r *http.Request) {
-	if err := r.ParseMultipartForm(32 << 20); err != nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusBadRequest, "", "Invalid multipart form data", nil)
+	up := h.readAssistantUploadImage(w, r)
+	if up.handled {
 		return
 	}
-	if r.MultipartForm != nil {
-		defer func() { _ = r.MultipartForm.RemoveAll() }()
-	}
-	lang, ok := validateTargetLanguageBinary(r.FormValue("target_language"))
+	lang, ok := validateTargetLanguageBinary(formValuePreferred(up.vals, r, "target_language"))
 	if !ok {
 		writeRouteError(w, r, h.cfgStore, http.StatusUnprocessableEntity, "validation_error", "target_language must be 'en' or 'zh-CN'", nil)
 		return
 	}
-	imgBytes, fname, ct, errStatus, errMsg := h.readAssistantUploadImage(r)
-	if errStatus != 0 {
+	if up.errStatus != 0 {
 		code := ""
-		if errStatus == http.StatusUnprocessableEntity {
+		if up.errStatus == http.StatusUnprocessableEntity {
 			code = "validation_error"
 		}
-		writeRouteError(w, r, h.cfgStore, errStatus, code, errMsg, nil)
+		writeRouteError(w, r, h.cfgStore, up.errStatus, code, up.errMsg, nil)
 		return
 	}
-	res, err := h.svc.PromptFromUploadedImage(r.Context(), imgBytes, fname, ct, lang)
+	res, err := h.svc.PromptFromUploadedImage(r.Context(), up.data, up.fname, up.ct, lang)
 	if err != nil {
 		writeServiceError(w, r, h.cfgStore, err)
 		return
@@ -238,34 +297,30 @@ func (h *AssistantHandler) UploadedImagePrompt(w http.ResponseWriter, r *http.Re
 
 // OptimizeUploadedImagePrompt handles POST /api/assistant/image/prompt/optimize.
 func (h *AssistantHandler) OptimizeUploadedImagePrompt(w http.ResponseWriter, r *http.Request) {
-	if err := r.ParseMultipartForm(32 << 20); err != nil {
-		writeRouteError(w, r, h.cfgStore, http.StatusBadRequest, "", "Invalid multipart form data", nil)
+	up := h.readAssistantUploadImage(w, r)
+	if up.handled {
 		return
 	}
-	if r.MultipartForm != nil {
-		defer func() { _ = r.MultipartForm.RemoveAll() }()
-	}
-	lang, ok := validateTargetLanguageBinary(r.FormValue("target_language"))
+	lang, ok := validateTargetLanguageBinary(formValuePreferred(up.vals, r, "target_language"))
 	if !ok {
 		writeRouteError(w, r, h.cfgStore, http.StatusUnprocessableEntity, "validation_error", "target_language must be 'en' or 'zh-CN'", nil)
 		return
 	}
-	prompt := r.FormValue("prompt")
+	prompt := formValuePreferred(up.vals, r, "prompt")
 	nRunes := len([]rune(prompt))
 	if nRunes < 1 || nRunes > imagemodels.MaxPromptChars {
 		writeRouteError(w, r, h.cfgStore, http.StatusUnprocessableEntity, "validation_error", "prompt must be between 1 and 32000 characters", nil)
 		return
 	}
-	imgBytes, fname, ct, errStatus, errMsg := h.readAssistantUploadImage(r)
-	if errStatus != 0 {
+	if up.errStatus != 0 {
 		code := ""
-		if errStatus == http.StatusUnprocessableEntity {
+		if up.errStatus == http.StatusUnprocessableEntity {
 			code = "validation_error"
 		}
-		writeRouteError(w, r, h.cfgStore, errStatus, code, errMsg, nil)
+		writeRouteError(w, r, h.cfgStore, up.errStatus, code, up.errMsg, nil)
 		return
 	}
-	res, err := h.svc.OptimizeUploadedImagePrompt(r.Context(), imgBytes, fname, ct, prompt, lang)
+	res, err := h.svc.OptimizeUploadedImagePrompt(r.Context(), up.data, up.fname, up.ct, prompt, lang)
 	if err != nil {
 		writeServiceError(w, r, h.cfgStore, err)
 		return

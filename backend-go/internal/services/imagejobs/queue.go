@@ -324,6 +324,12 @@ func (s *Service) Enqueue(
 	}
 
 	reqPayload := BuildRequestPayload(admitted)
+	// P1-10: hand the pre-enqueue upload reservation to the formal
+	// edit_source reservation atomically inside the enqueue transaction.
+	handoffID := ""
+	if admitted.Inputs != nil && admitted.Inputs.UploadReservation != nil {
+		handoffID = admitted.Inputs.UploadReservation.ID()
+	}
 	storedJob, _, err := s.store.EnqueueImageJob(
 		ctx,
 		parent,
@@ -338,6 +344,7 @@ func (s *Service) Enqueue(
 		maxActive,
 		maxQueued,
 		maxPendingBytes,
+		handoffOpts(handoffID)...,
 	)
 	if err != nil {
 		if errors.Is(err, ijstore.ErrImageJobQueueFull) {
@@ -363,6 +370,14 @@ func (s *Service) Enqueue(
 		Message:   &msg,
 		Operation: &op,
 	}, nil
+}
+
+// handoffOpts returns the enqueue options carrying the P1-10 upload handoff.
+func handoffOpts(reservationID string) []ijstore.EnqueueImageJobOption {
+	if reservationID == "" {
+		return nil
+	}
+	return []ijstore.EnqueueImageJobOption{ijstore.WithEditUploadHandoff(reservationID)}
 }
 
 // QueueImageGeneration validates, admits, enqueues, and dispatches POST /api/generate.

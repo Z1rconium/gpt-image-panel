@@ -596,6 +596,228 @@ func (s *Store) ReleaseEditSourceReservation(ctx context.Context, jobID string) 
 	return released, err
 }
 
+// EditUploadReservationPrefix marks pre-enqueue staging reservations held while
+// an edit multipart request is parsed and validated (P1-10). Job IDs are
+// UUIDv4 (media.GenerateImageID) and never carry this prefix, so a GLOB on it
+// separates upload reservations from formal job reservations.
+const EditUploadReservationPrefix = "upload-"
+
+// EditUploadReservationTTL bounds how long a crashed upload's reservation row
+// may keep holding budget before the stale sweep deletes it. It mirrors the
+// staged-file retention window in services.CleanupStaleEditSources.
+const EditUploadReservationTTL = 2 * time.Hour
+
+// Edit upload reservation admission reasons, mirroring the gallery import
+// reservation's reserved/reason contract.
+const (
+	EditUploadReasonReserved        = "reserved"
+	EditUploadReasonTooLarge        = "too_large"
+	EditUploadReasonTempSpaceFull   = "temp_space"
+	EditUploadReasonTooManyInFlight = "too_many"
+	EditUploadReasonInvalid         = "invalid"
+)
+
+func isEditUploadReservationID(id string) bool {
+	return strings.HasPrefix(id, EditUploadReservationPrefix)
+}
+
+// purgeStaleEditUploadReservationsOnConn deletes upload reservation rows whose
+// created_at is older than the TTL. Rows for enqueued jobs are never prefixed
+// and are released by terminal settlement instead.
+func purgeStaleEditUploadReservationsOnConn(ctx context.Context, conn *sql.Conn, cutoff string) error {
+	if _, err := conn.ExecContext(
+		ctx,
+		`DELETE FROM edit_source_reservations WHERE job_id GLOB ? AND created_at < ?`,
+		EditUploadReservationPrefix+"*", cutoff,
+	); err != nil {
+		return err
+	}
+	return nil
+}
+
+// AcquireEditUploadReservation reserves staging bytes for one in-flight edit
+// upload before any temp file is written (P1-10). maxPendingBytes caps the
+// combined outstanding bytes of in-flight validating requests and enqueued
+// jobs' formal reservations; a request whose own reservation can never fit is
+// reported as "too_large" while contention with current usage is reported as
+// "temp_space". maxInFlight caps the number of concurrent validating requests.
+// byteCount is an initial estimate (e.g. clamped Content-Length): streamed
+// bytes are counted and correct it via SetEditUploadReservationSize.
+func (s *Store) AcquireEditUploadReservation(
+	ctx context.Context,
+	reservationID string,
+	byteCount, maxPendingBytes int64,
+	maxInFlight int,
+	now time.Time,
+) (bool, string, error) {
+	normID := strings.TrimSpace(reservationID)
+	if normID == "" || !isEditUploadReservationID(normID) || byteCount < 0 {
+		return false, EditUploadReasonInvalid, nil
+	}
+	nowStr := utils.UTCNow(now)
+	cutoff := utils.UTCNow(now.Add(-EditUploadReservationTTL))
+	unlimited := maxPendingBytes <= 0
+	inFlightLimit := max(1, maxInFlight)
+
+	var reserved bool
+	var reason string
+	err := s.db.WriteTx(ctx, func(conn *sql.Conn) error {
+		if err := purgeStaleEditUploadReservationsOnConn(ctx, conn, cutoff); err != nil {
+			return err
+		}
+		if !unlimited {
+			var totalBytes int64
+			if err := conn.QueryRowContext(
+				ctx,
+				`SELECT COALESCE(SUM(byte_count), 0) FROM edit_source_reservations`,
+			).Scan(&totalBytes); err != nil {
+				return err
+			}
+			if byteCount > maxPendingBytes {
+				reserved = false
+				reason = EditUploadReasonTooLarge
+				return nil
+			}
+			if totalBytes+byteCount > maxPendingBytes {
+				reserved = false
+				reason = EditUploadReasonTempSpaceFull
+				return nil
+			}
+		}
+		var inFlight int64
+		if err := conn.QueryRowContext(
+			ctx,
+			`SELECT COUNT(*) FROM edit_source_reservations WHERE job_id GLOB ?`,
+			EditUploadReservationPrefix+"*",
+		).Scan(&inFlight); err != nil {
+			return err
+		}
+		if int64(inFlightLimit) <= inFlight {
+			reserved = false
+			reason = EditUploadReasonTooManyInFlight
+			return nil
+		}
+		if _, err := conn.ExecContext(
+			ctx,
+			`INSERT INTO edit_source_reservations (job_id, byte_count, created_at, updated_at)
+			 VALUES (?, ?, ?, ?)`,
+			normID, byteCount, nowStr, nowStr,
+		); err != nil {
+			return err
+		}
+		reserved = true
+		reason = EditUploadReasonReserved
+		return nil
+	}, db.WithMetricName("acquire_edit_upload_reservation"))
+	return reserved, reason, err
+}
+
+// SetEditUploadReservationSize corrects a live upload reservation to the
+// received byte count (P1-10). Growing re-verifies the pending-byte budget
+// inside the write transaction; shrinking is unconditional so the final
+// correction to actual staged size never fails.
+func (s *Store) SetEditUploadReservationSize(
+	ctx context.Context,
+	reservationID string,
+	byteCount, maxPendingBytes int64,
+	now time.Time,
+) (bool, string, error) {
+	normID := strings.TrimSpace(reservationID)
+	if normID == "" || !isEditUploadReservationID(normID) || byteCount < 0 {
+		return false, EditUploadReasonInvalid, nil
+	}
+	nowStr := utils.UTCNow(now)
+	cutoff := utils.UTCNow(now.Add(-EditUploadReservationTTL))
+	unlimited := maxPendingBytes <= 0
+
+	var ok bool
+	var reason string
+	err := s.db.WriteTx(ctx, func(conn *sql.Conn) error {
+		if err := purgeStaleEditUploadReservationsOnConn(ctx, conn, cutoff); err != nil {
+			return err
+		}
+		var current int64
+		err := conn.QueryRowContext(
+			ctx,
+			`SELECT byte_count FROM edit_source_reservations WHERE job_id = ?`,
+			normID,
+		).Scan(&current)
+		if errors.Is(err, sql.ErrNoRows) {
+			ok = false
+			reason = EditUploadReasonInvalid
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if byteCount > current && !unlimited {
+			if byteCount > maxPendingBytes {
+				ok = false
+				reason = EditUploadReasonTooLarge
+				return nil
+			}
+			var totalBytes int64
+			if err := conn.QueryRowContext(
+				ctx,
+				`SELECT COALESCE(SUM(byte_count), 0) FROM edit_source_reservations`,
+			).Scan(&totalBytes); err != nil {
+				return err
+			}
+			if totalBytes-current+byteCount > maxPendingBytes {
+				ok = false
+				reason = EditUploadReasonTempSpaceFull
+				return nil
+			}
+		}
+		if _, err := conn.ExecContext(
+			ctx,
+			`UPDATE edit_source_reservations SET byte_count = ?, updated_at = ? WHERE job_id = ?`,
+			byteCount, nowStr, normID,
+		); err != nil {
+			return err
+		}
+		ok = true
+		reason = EditUploadReasonReserved
+		return nil
+	}, db.WithMetricName("set_edit_upload_reservation_size"))
+	return ok, reason, err
+}
+
+// CleanupStaleEditUploadReservations deletes upload reservation rows older
+// than ttl. Enqueued jobs' formal reservations are not prefixed and survive.
+func (s *Store) CleanupStaleEditUploadReservations(ctx context.Context, ttl time.Duration, now time.Time) (int64, error) {
+	cutoff := utils.UTCNow(now.Add(-ttl))
+	var removed int64
+	err := s.db.WriteTx(ctx, func(conn *sql.Conn) error {
+		res, err := conn.ExecContext(
+			ctx,
+			`DELETE FROM edit_source_reservations WHERE job_id GLOB ? AND created_at < ?`,
+			EditUploadReservationPrefix+"*", cutoff,
+		)
+		if err != nil {
+			return err
+		}
+		removed, _ = res.RowsAffected()
+		return nil
+	}, db.WithMetricName("cleanup_stale_edit_upload_reservations"))
+	return removed, err
+}
+
+// EnqueueImageJobOption adjusts optional EnqueueImageJob behavior.
+type EnqueueImageJobOption func(*enqueueImageJobOptions)
+
+type enqueueImageJobOptions struct {
+	editUploadHandoffID string
+}
+
+// WithEditUploadHandoff releases the pre-enqueue upload reservation with the
+// given ID inside the enqueue transaction (P1-10), so its staged bytes move
+// from in-flight validation accounting to the formal edit_source reservation
+// atomically: no window exists where the bytes are counted twice or not at all.
+func WithEditUploadHandoff(reservationID string) EnqueueImageJobOption {
+	return func(o *enqueueImageJobOptions) { o.editUploadHandoffID = reservationID }
+}
+
 // EnqueueImageJob atomically validates capacity & edit-source byte budgets, upserts the parent job, and inserts imageUnits.
 func (s *Store) EnqueueImageJob(
 	ctx context.Context,
@@ -608,7 +830,12 @@ func (s *Store) EnqueueImageJob(
 	pendingEditSourceBytes int64,
 	maxActiveJobs, maxQueuedJobs int,
 	maxPendingEditSourceBytes int64,
+	opts ...EnqueueImageJobOption,
 ) (*JobRecord, []*UnitRecord, error) {
+	var o enqueueImageJobOptions
+	for _, opt := range opts {
+		opt(&o)
+	}
 	if imageUnits < 1 {
 		imageUnits = 1
 	}
@@ -670,6 +897,16 @@ func (s *Store) EnqueueImageJob(
 		}
 		if runningCnt+queuedCnt+int64(len(units)) > capacity {
 			return ErrImageJobQueueFull
+		}
+
+		// Atomic handoff (P1-10): release the pre-enqueue upload reservation
+		// inside this transaction so its staged bytes move from in-flight
+		// validation accounting to the formal reservation below without a
+		// gap where they are counted twice or not at all.
+		if o.editUploadHandoffID != "" {
+			if _, err := conn.ExecContext(ctx, `DELETE FROM edit_source_reservations WHERE job_id = ?`, o.editUploadHandoffID); err != nil {
+				return err
+			}
 		}
 
 		var existingBytes int64

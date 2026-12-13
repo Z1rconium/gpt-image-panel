@@ -4,6 +4,7 @@ import (
 	"container/list"
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -150,6 +151,13 @@ type Service struct {
 	flights     map[flightKey]*inflightCall
 
 	directWg sync.WaitGroup
+
+	// Test hooks (P1-10): onRawReserved fires once the raw-byte reservation is
+	// held and before the file is read; onDecodeStart fires immediately before
+	// a decode begins. Both receive the currently held budget units. Nil in
+	// production.
+	onRawReserved func(held int64)
+	onDecodeStart func(held int64)
 }
 
 // NewService constructs a visionpreviews Service.
@@ -378,30 +386,137 @@ func (s *Service) LoadPreviewDataURL(ctx context.Context, path string) (*LoadedP
 	}
 }
 
+// rawFileRead is the outcome of a bounded preview file read (P1-10).
+type rawFileRead struct {
+	raw     []byte
+	lease   *previewBudgetLease
+	skipped bool // file alone exceeds the budget: caller returns its skip result
+}
+
+var (
+	errPreviewFileTooHeavy = errors.New("vision preview file exceeds the decode memory budget")
+	errPreviewFileChanged  = errors.New("vision preview file changed while it was being read")
+)
+
+// previewBudgetLease holds raw-byte or decode-weight units of the vision
+// memory budget. The raw reservation is taken before the file is read
+// (P1-10) and upgraded to the full decode weight before decoding, so the
+// held units always cover the bytes actually resident. release is safe to
+// call from the owning goroutine after handoff; held transitions are
+// confined to one goroutine at a time (owner passes it to the decode
+// goroutine exactly once, or releases it on error paths).
+type previewBudgetLease struct {
+	s    *Service
+	held int64
+}
+
+func (l *previewBudgetLease) release() {
+	if l == nil || l.held == 0 {
+		return
+	}
+	l.s.releaseBudget(l.held)
+	l.held = 0
+}
+
+// upgrade grows the raw reservation to the decode weight before decoding
+// (P1-10). The raw units already held count toward the new total, so only the
+// difference is acquired; the raw bytes are never under-accounted.
+func (l *previewBudgetLease) upgrade(ctx context.Context, weight int64) bool {
+	if weight <= l.held {
+		return true
+	}
+	if !l.s.acquireBudget(ctx, weight-l.held) {
+		return false
+	}
+	l.held = weight
+	return true
+}
+
+// readPreviewFileBounded performs pre-read admission for one preview file
+// read (P1-10): the file-size check and the raw-byte reservation happen
+// BEFORE the file is opened, and the read is bounded at size+1 so a file
+// that grew since the stat is rejected instead of being buffered in full.
+// The cache-key mtime/size revalidation still drives retries for changed
+// files.
+func (s *Service) readPreviewFileBounded(ctx context.Context, path string, size int64) (rawFileRead, error) {
+	if err := ctx.Err(); err != nil {
+		return rawFileRead{}, err
+	}
+	// File-size check before reading: a file that can never be reserved
+	// under the budget is rejected without reading it at all.
+	if size > s.capacityBytes() {
+		s.incMetric("vision_preview.budget_skips", 1)
+		return rawFileRead{skipped: true}, nil
+	}
+	if !s.acquireBudget(ctx, size) {
+		if ctx.Err() != nil {
+			return rawFileRead{}, ctx.Err()
+		}
+		s.incMetric("vision_preview.budget_skips", 1)
+		return rawFileRead{skipped: true}, nil
+	}
+	lease := &previewBudgetLease{s: s, held: size}
+	if s.onRawReserved != nil {
+		s.onRawReserved(s.budget.usedNow())
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		lease.release()
+		return rawFileRead{}, err
+	}
+	raw, readErr := io.ReadAll(io.LimitReader(f, size+1))
+	closeErr := f.Close()
+	if readErr != nil {
+		lease.release()
+		return rawFileRead{}, readErr
+	}
+	if closeErr != nil {
+		lease.release()
+		return rawFileRead{}, closeErr
+	}
+	if int64(len(raw)) > size {
+		// The file changed between stat and read: reject rather than buffer
+		// unreserved bytes. The cache key (mtime+size) revalidation drives
+		// the retry on the next call.
+		lease.release()
+		return rawFileRead{}, errPreviewFileChanged
+	}
+	return rawFileRead{raw: raw, lease: lease}, nil
+}
+
 func (s *Service) decodeForCache(ctx context.Context, absPath string, key cacheKey, gen uint64) (*LoadedPreview, error) {
-	raw, err := os.ReadFile(absPath)
+	read, err := s.readPreviewFileBounded(ctx, absPath, key.fileSize)
 	if err != nil {
 		return nil, &coreerrors.DomainError{Status: http.StatusBadRequest, Detail: "Gallery image could not be decoded for AI analysis", Err: err}
 	}
-	weight, probe, err := estimateWeight(raw, absPath, "", key.maxSide, key.maxBytes, key.maxPixels)
-	if err != nil {
-		msg := "Gallery image could not be decoded for AI analysis"
-		if errors.Is(err, imaging.ErrAnimatedImageRejected) {
-			msg = err.Error()
-		}
-		return nil, &coreerrors.DomainError{Status: http.StatusBadRequest, Detail: msg, Err: err}
-	}
-	if !s.acquireBudget(ctx, weight) {
+	if read.skipped {
 		return nil, nil
 	}
-	defer s.releaseBudget(weight)
+	defer read.lease.release()
+
+	weight, probe, werr := estimateWeight(read.raw, absPath, "", key.maxSide, key.maxBytes, key.maxPixels)
+	if werr != nil {
+		msg := "Gallery image could not be decoded for AI analysis"
+		if errors.Is(werr, imaging.ErrAnimatedImageRejected) {
+			msg = werr.Error()
+		}
+		return nil, &coreerrors.DomainError{Status: http.StatusBadRequest, Detail: msg, Err: werr}
+	}
+	// Reserve the full decode weight BEFORE decoding (P1-10); the raw-byte
+	// reservation is folded into it.
+	if !read.lease.upgrade(ctx, weight) {
+		return nil, nil
+	}
 	if !s.acquireCPU(ctx) {
 		return nil, nil
 	}
 	defer s.releaseCPU()
 
 	s.incMetric("vision_preview.decodes", 1)
-	preview, err := imaging.EncodeVisionPreviewProbed(raw, probe, key.maxSide, key.maxBytes, key.maxPixels, "Gallery image preview could not fit within the size limit")
+	if s.onDecodeStart != nil {
+		s.onDecodeStart(s.budget.usedNow())
+	}
+	preview, err := imaging.EncodeVisionPreviewProbed(read.raw, probe, key.maxSide, key.maxBytes, key.maxPixels, "Gallery image preview could not fit within the size limit")
 	if err != nil {
 		msg := "Gallery image could not be decoded for AI analysis"
 		if errors.Is(err, imaging.ErrAnimatedImageRejected) {
@@ -450,26 +565,58 @@ func (s *Service) decodeForCache(ctx context.Context, absPath string, key cacheK
 
 // PreparePreviewFromPath decodes and fits a gallery image file under the vision memory budget.
 func (s *Service) PreparePreviewFromPath(ctx context.Context, path string) (imaging.VisionPreviewResult, error) {
-	raw, err := os.ReadFile(path)
+	const decodeFailDetail = "Gallery image could not be decoded for AI analysis"
+	st, err := os.Stat(path)
 	if err != nil {
 		return imaging.VisionPreviewResult{}, &coreerrors.DomainError{
 			Status: http.StatusBadRequest,
-			Detail: "Gallery image could not be decoded for AI analysis",
+			Detail: decodeFailDetail,
 			Err:    err,
 		}
 	}
-	return s.preparePreview(ctx, raw, path, "", "Gallery image could not be decoded for AI analysis")
+	read, err := s.readPreviewFileBounded(ctx, path, st.Size())
+	if err != nil {
+		return imaging.VisionPreviewResult{}, &coreerrors.DomainError{
+			Status: http.StatusBadRequest,
+			Detail: decodeFailDetail,
+			Err:    err,
+		}
+	}
+	if read.skipped {
+		return imaging.VisionPreviewResult{}, &coreerrors.DomainError{
+			Status: http.StatusBadRequest,
+			Detail: "Image preview exceeds the vision decode memory budget",
+		}
+	}
+	return s.preparePreviewLeased(ctx, read.raw, path, "", decodeFailDetail, read.lease)
 }
 
 // PreparePreviewFromBytes decodes and fits uploaded or generated image bytes under the vision memory budget.
 func (s *Service) PreparePreviewFromBytes(ctx context.Context, raw []byte, filename, contentType string) (imaging.VisionPreviewResult, error) {
-	return s.preparePreview(ctx, raw, filename, contentType, "Image data must be a fully decodable supported raster image")
+	// Reserve the raw bytes before probing (P1-10): the bytes are resident
+	// from here on, so they count against the budget for the whole call.
+	held := int64(len(raw))
+	if !s.acquireBudget(ctx, held) {
+		if ctx.Err() != nil {
+			return imaging.VisionPreviewResult{}, ctx.Err()
+		}
+		return imaging.VisionPreviewResult{}, &coreerrors.DomainError{
+			Status: http.StatusBadRequest,
+			Detail: "Image preview exceeds the vision decode memory budget",
+		}
+	}
+	lease := &previewBudgetLease{s: s, held: held}
+	if s.onRawReserved != nil {
+		s.onRawReserved(s.budget.usedNow())
+	}
+	return s.preparePreviewLeased(ctx, raw, filename, contentType, "Image data must be a fully decodable supported raster image", lease)
 }
 
-func (s *Service) preparePreview(ctx context.Context, raw []byte, filename, contentType, fallbackDecodeMsg string) (imaging.VisionPreviewResult, error) {
+func (s *Service) preparePreviewLeased(ctx context.Context, raw []byte, filename, contentType, fallbackDecodeMsg string, lease *previewBudgetLease) (imaging.VisionPreviewResult, error) {
 	maxSide, maxBytes, maxPixels := s.limits()
 	weight, probe, err := estimateWeight(raw, filename, contentType, maxSide, maxBytes, maxPixels)
 	if err != nil {
+		lease.release()
 		msg := err.Error()
 		if errors.Is(err, imaging.ErrInvalidVisionImage) {
 			msg = fallbackDecodeMsg
@@ -480,7 +627,10 @@ func (s *Service) preparePreview(ctx context.Context, raw []byte, filename, cont
 			Err:    err,
 		}
 	}
-	if !s.acquireBudget(ctx, weight) {
+	// Reserve the full decode weight BEFORE decoding (P1-10); the raw-byte
+	// reservation is folded into it.
+	if !lease.upgrade(ctx, weight) {
+		lease.release()
 		if ctx.Err() != nil {
 			return imaging.VisionPreviewResult{}, ctx.Err()
 		}
@@ -498,12 +648,15 @@ func (s *Service) preparePreview(ctx context.Context, raw []byte, filename, cont
 	s.directWg.Add(1)
 	go func() {
 		defer s.directWg.Done()
-		defer s.releaseBudget(weight)
+		defer lease.release()
 		if !s.acquireCPU(ctx) {
 			ch <- result{err: errors.New("vision preview cpu slot unavailable")}
 			return
 		}
 		defer s.releaseCPU()
+		if s.onDecodeStart != nil {
+			s.onDecodeStart(s.budget.usedNow())
+		}
 		res, e := imaging.EncodeVisionPreviewProbed(raw, probe, maxSide, maxBytes, maxPixels, "Image preview could not fit within the size limit")
 		ch <- result{res: res, err: e}
 	}()
