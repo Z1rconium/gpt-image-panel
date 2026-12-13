@@ -103,6 +103,69 @@ func sleepWithContext(ctx context.Context, d time.Duration) error {
 	}
 }
 
+// acquireWritePermit takes the capacity-1 write admission permit. It checks
+// ctx before waiting, selects on ctx.Done() while waiting, and re-checks after
+// acquisition, so a queued writer whose deadline expired while it sat first in
+// line returns here instead of entering its transaction callback. Callers must
+// pair the call with releaseWritePermit.
+func (d *DB) acquireWritePermit(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case d.writePermit <- struct{}{}:
+		if err := ctx.Err(); err != nil {
+			<-d.writePermit
+			return err
+		}
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
+
+// tryAcquireWritePermit reports whether the write permit was free, without
+// queueing. Best-effort writers skip instead of waiting when it is held.
+func (d *DB) tryAcquireWritePermit() bool {
+	select {
+	case d.writePermit <- struct{}{}:
+		return true
+	default:
+		return false
+	}
+}
+
+// releaseWritePermit hands the write permit back. It must be called exactly
+// once per successful acquisition.
+func (d *DB) releaseWritePermit() {
+	<-d.writePermit
+}
+
+func (d *DB) observeMs(name string, started time.Time) {
+	if d.metrics != nil {
+		d.metrics.ObserveMs(name, float64(time.Since(started).Nanoseconds())/1e6)
+	}
+}
+
+func (d *DB) incMetric(name string, n int64) {
+	if d.metrics != nil && n > 0 {
+		d.metrics.Increment(name, n)
+	}
+}
+
+// retryBudgetLeft reports whether ctx still has room for one more attempt:
+// the backoff sleep plus one full busy-timeout window. Retrying into an
+// expired deadline would only delay the caller's own failure, and would let a
+// discardable maintenance write consume the retry window a critical write
+// behind it needs.
+func retryBudgetLeft(ctx context.Context, busyMs int, delay time.Duration) bool {
+	deadline, ok := ctx.Deadline()
+	if !ok {
+		return true
+	}
+	return time.Until(deadline) >= delay+time.Duration(busyMs)*time.Millisecond
+}
+
 // Read executes fn against a read-only pooled connection with busy/locked retry policy.
 // On SQLITE_BUSY/LOCKED the whole fn may be re-invoked after a backoff sleep, so
 // fn must be idempotent: reset any accumulator state it appends to instead of
@@ -167,6 +230,10 @@ func (d *DB) readOnce(ctx context.Context, cfg *config.Config, busyMs int, fn fu
 }
 
 // WriteTx executes fn inside a serialized BEGIN IMMEDIATE transaction on the single write connection.
+//
+// Admission goes through the capacity-1 write permit: a queued writer waits
+// with cancellation, so a caller whose deadline expires while it sits behind a
+// long transaction holder returns without ever entering fn.
 func (d *DB) WriteTx(ctx context.Context, fn func(conn *sql.Conn) error, opts ...RunOption) error {
 	if d == nil || d.writeDB == nil {
 		return errors.New("database is not open")
@@ -182,6 +249,9 @@ func (d *DB) WriteTx(ctx context.Context, fn func(conn *sql.Conn) error, opts ..
 		label = "write"
 	}
 
+	requestStarted := time.Now()
+	defer d.observeMs("sqlite.write_request_wait_ms", requestStarted)
+
 	for attempt := 0; attempt <= attempts; attempt++ {
 		started := time.Now()
 		err := d.writeTxOnce(ctx, cfg, busyMs, label, fn)
@@ -194,10 +264,16 @@ func (d *DB) WriteTx(ctx context.Context, fn func(conn *sql.Conn) error, opts ..
 		if !IsSQLiteBusy(err) || attempt >= attempts {
 			return err
 		}
-		if d.metrics != nil {
-			d.metrics.Increment("sqlite.busy_retries", 1)
+		d.incMetric("sqlite.busy_retries", 1)
+		d.incMetric("sqlite.write_retries", 1)
+		delay := retryDelay(cfg.SQLiteBusyRetryBaseMs, attempt)
+		// The permit is released during the backoff sleep (writeTxOnce scope),
+		// so a critical write behind a retrying maintenance write can slip in
+		// here instead of waiting for the whole retry cycle.
+		if !retryBudgetLeft(ctx, busyMs, delay) {
+			return err
 		}
-		if sleepErr := sleepWithContext(ctx, retryDelay(cfg.SQLiteBusyRetryBaseMs, attempt)); sleepErr != nil {
+		if sleepErr := sleepWithContext(ctx, delay); sleepErr != nil {
 			return sleepErr
 		}
 	}
@@ -211,17 +287,23 @@ func (d *DB) writeTxOnce(
 	label string,
 	fn func(conn *sql.Conn) error,
 ) error {
-	d.writeMu.Lock()
-	defer d.writeMu.Unlock()
-
-	if err := ctx.Err(); err != nil {
+	permitStarted := time.Now()
+	if err := d.acquireWritePermit(ctx); err != nil {
+		d.observeMs("sqlite.write_permit_wait_ms", permitStarted)
 		return err
 	}
+	d.observeMs("sqlite.write_permit_wait_ms", permitStarted)
+	// Registered before the connection is taken so the pooled connection is
+	// returned before the next queued writer starts on it.
+	defer d.releaseWritePermit()
 
+	connStarted := time.Now()
 	conn, err := d.writeDB.Conn(ctx)
 	if err != nil {
+		d.observeMs("sqlite.write_conn_wait_ms", connStarted)
 		return err
 	}
+	d.observeMs("sqlite.write_conn_wait_ms", connStarted)
 	defer func() { _ = conn.Close() }()
 
 	// busy_timeout is per physical connection. The connector's generation
@@ -237,17 +319,13 @@ func (d *DB) writeTxOnce(
 
 	beginStarted := time.Now()
 	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
-		if d.metrics != nil {
-			d.metrics.ObserveMs("sqlite.write_lock_wait_ms", float64(time.Since(beginStarted).Nanoseconds())/1e6)
-			if IsSQLiteBusy(err) {
-				d.metrics.Increment("sqlite.busy", 1)
-			}
+		d.observeBeginLockWait(beginStarted)
+		if d.metrics != nil && IsSQLiteBusy(err) {
+			d.metrics.Increment("sqlite.busy", 1)
 		}
 		return err
 	}
-	if d.metrics != nil {
-		d.metrics.ObserveMs("sqlite.write_lock_wait_ms", float64(time.Since(beginStarted).Nanoseconds())/1e6)
-	}
+	d.observeBeginLockWait(beginStarted)
 
 	// A panic inside fn must not leave the transaction open: the write pool
 	// is a single recycled connection and go-sqlite3 does not reset
@@ -260,8 +338,13 @@ func (d *DB) writeTxOnce(
 		}
 	}()
 
+	// The hold covers the true lock-hold time: BEGIN has already succeeded,
+	// so the database write lock is held from here until COMMIT/ROLLBACK
+	// ends. The BEGIN lock wait itself is sqlite.write_begin_lock_wait_ms.
+	holdStarted := time.Now()
+
 	observeHold := func() {
-		holdMs := float64(time.Since(beginStarted).Nanoseconds()) / 1e6
+		holdMs := float64(time.Since(holdStarted).Nanoseconds()) / 1e6
 		if d.metrics != nil {
 			d.metrics.ObserveMs("sqlite.write_txn_hold_ms", holdMs)
 		}
@@ -273,28 +356,39 @@ func (d *DB) writeTxOnce(
 		}
 	}
 
+	bodyStarted := time.Now()
 	if err := fn(conn); err != nil {
-		if IsSQLiteBusy(err) && d.metrics != nil {
+		d.observeMs("sqlite.write_txn_body_ms", bodyStarted)
+		if d.metrics != nil && IsSQLiteBusy(err) {
 			d.metrics.Increment("sqlite.busy", 1)
 		}
 		_, _ = conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
 		observeHold()
 		return err
 	}
+	d.observeMs("sqlite.write_txn_body_ms", bodyStarted)
 
-	if _, err := conn.ExecContext(context.WithoutCancel(ctx), "COMMIT"); err != nil {
-		if IsSQLiteBusy(err) && d.metrics != nil {
+	commitStarted := time.Now()
+	_, err = conn.ExecContext(context.WithoutCancel(ctx), "COMMIT")
+	d.observeMs("sqlite.write_commit_ms", commitStarted)
+	if err != nil {
+		if d.metrics != nil && IsSQLiteBusy(err) {
 			d.metrics.Increment("sqlite.busy", 1)
 		}
 		_, _ = conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
 		observeHold()
 		return err
 	}
-	if d.metrics != nil {
-		d.metrics.Increment("sqlite.write_txn", 1)
-	}
+	d.incMetric("sqlite.write_txn", 1)
 	observeHold()
 	return nil
+}
+
+// observeBeginLockWait records the BEGIN IMMEDIATE wait under both the stage
+// name and the legacy sqlite.write_lock_wait_ms name.
+func (d *DB) observeBeginLockWait(beginStarted time.Time) {
+	d.observeMs("sqlite.write_begin_lock_wait_ms", beginStarted)
+	d.observeMs("sqlite.write_lock_wait_ms", beginStarted)
 }
 
 // BestEffortWriteTx attempts a non-blocking BEGIN IMMEDIATE (busy_timeout=0) and silently ignores busy/locked errors.
@@ -302,10 +396,13 @@ func (d *DB) BestEffortWriteTx(ctx context.Context, fn func(conn *sql.Conn) erro
 	if d == nil || d.writeDB == nil {
 		return nil
 	}
-	if !d.writeMu.TryLock() {
+	// Non-blocking admission policy: when the write permit is held the
+	// caller's update is skippable, so it never queues behind a running txn.
+	if !d.tryAcquireWritePermit() {
+		d.incMetric("sqlite.write_best_effort_fallbacks", 1)
 		return nil
 	}
-	defer d.writeMu.Unlock()
+	defer d.releaseWritePermit()
 
 	if err := ctx.Err(); err != nil {
 		return err
@@ -328,6 +425,7 @@ func (d *DB) BestEffortWriteTx(ctx context.Context, fn func(conn *sql.Conn) erro
 	}
 
 	if _, err := conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		d.incMetric("sqlite.write_best_effort_fallbacks", 1)
 		return nil
 	}
 	// See writeTxOnce: a panic in fn must not strand the single write
@@ -341,6 +439,7 @@ func (d *DB) BestEffortWriteTx(ctx context.Context, fn func(conn *sql.Conn) erro
 	if err := fn(conn); err != nil {
 		_, _ = conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
 		if IsSQLiteBusy(err) {
+			d.incMetric("sqlite.write_best_effort_fallbacks", 1)
 			return nil
 		}
 		return err
@@ -348,6 +447,7 @@ func (d *DB) BestEffortWriteTx(ctx context.Context, fn func(conn *sql.Conn) erro
 	if _, err := conn.ExecContext(context.WithoutCancel(ctx), "COMMIT"); err != nil {
 		_, _ = conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK")
 		if IsSQLiteBusy(err) {
+			d.incMetric("sqlite.write_best_effort_fallbacks", 1)
 			return nil
 		}
 		return err
@@ -370,8 +470,12 @@ func (d *DB) OptimizeIfDue(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 
-	d.writeMu.Lock()
-	defer d.writeMu.Unlock()
+	// Blocking admission like EnsureSchema: the optimize pass waits its turn
+	// behind the running writer, but stays cancellable through the permit.
+	if err := d.acquireWritePermit(ctx); err != nil {
+		return false, err
+	}
+	defer d.releaseWritePermit()
 
 	conn, err := d.writeDB.Conn(ctx)
 	if err != nil {

@@ -9,7 +9,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"sync"
 	"sync/atomic"
 
 	"github.com/mattn/go-sqlite3"
@@ -56,10 +55,14 @@ func (c *sqliteConnector) Driver() driver.Driver {
 
 // DB manages a read connection pool and a serialized single write connection to SQLite.
 type DB struct {
-	readPool         *sql.DB
-	writeDB          *sql.DB
-	writeConnector   *sqliteConnector
-	writeMu          sync.Mutex
+	readPool       *sql.DB
+	writeDB        *sql.DB
+	writeConnector *sqliteConnector
+	// writePermit is the capacity-1 write admission gate. Unlike a mutex it can
+	// be awaited with cancellation (see acquireWritePermit), so a queued writer
+	// whose deadline expires returns instead of blocking behind a long
+	// transaction holder. Holding it also guards lastWriteGen/lastWriteBusyMs.
+	writePermit      chan struct{}
 	lastWriteGen     int64
 	lastWriteBusyMs  int
 	cfgStore         *config.Store
@@ -165,6 +168,7 @@ func Open(cfgStore *config.Store, metrics *observability.MetricsStore, logger *s
 		readPool:       readPool,
 		writeDB:        writeDB,
 		writeConnector: writeConn,
+		writePermit:    make(chan struct{}, 1),
 		cfgStore:       cfgStore,
 		metrics:        metrics,
 		logger:         logger,

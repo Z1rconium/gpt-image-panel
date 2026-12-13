@@ -24,8 +24,22 @@ type Store struct {
 // NewStore creates an imagejobs Store.
 func NewStore(database *db.DB, metrics *observability.MetricsStore) *Store {
 	s := &Store{db: database, metrics: metrics}
-	s.batcher = NewProgressBatcher(s, defaultProgressBatchWindow, defaultProgressMaxBatch)
+	s.batcher = NewProgressBatcher(s, progressBatchWindow(database), defaultProgressMaxBatch)
 	return s
+}
+
+// progressBatchWindow resolves the group-commit coalesce window cap from
+// config. It is read once at construction: the supported 0.25/0.5/2 ms set
+// is snapped at load, and the default keeps the pre-P1-8 fixed window.
+func progressBatchWindow(database *db.DB) time.Duration {
+	if database == nil {
+		return defaultProgressBatchWindow
+	}
+	cfg := database.Config()
+	if cfg == nil || cfg.GoProgressGroupCommitWindowMs <= 0 {
+		return defaultProgressBatchWindow
+	}
+	return time.Duration(cfg.GoProgressGroupCommitWindowMs * float64(time.Millisecond))
 }
 
 func (s *Store) incMetric(name string, delta int64) {
@@ -454,22 +468,49 @@ func (s *Store) ClearGenerateJobHistory(ctx context.Context) (int, error) {
 }
 
 // TrimGenerateJobs deletes oldest terminal jobs beyond maxJobs and cleans their persisted masks.
+//
+// Duplicate settlement-time invocations are merged cheaply: a count read skips
+// the write transaction entirely while the table sits at or under the cap, so
+// a recent trim makes the following ones no-ops unless the count has climbed
+// back over the cap. The authoritative excess recomputation and row selection
+// happen inside ONE write transaction: counting outside it and deleting by
+// the stale delta let concurrent completions or deletions trim more history
+// than the excess. Active (queued/running) rows are never selected.
 func (s *Store) TrimGenerateJobs(ctx context.Context, maxJobs int) error {
+	if s == nil || s.db == nil || maxJobs <= 0 {
+		return nil
+	}
 	cfg := s.db.Config()
-	var total int
+
+	// Cheap pre-filter merging duplicate settlement invocations: skip the
+	// write transaction entirely while the table sits at or under the cap
+	// (a recent trim makes the following calls no-ops). When it shows an
+	// excess, the write transaction recomputes everything authoritatively.
+	var preCount int
 	err := s.db.Read(ctx, func(conn *sql.Conn) error {
-		return conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM generate_jobs`).Scan(&total)
+		return conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM generate_jobs`).Scan(&preCount)
 	}, db.WithMetricName("count_generate_jobs"))
-	if err != nil || total <= maxJobs {
+	if err != nil {
 		return err
 	}
+	if preCount <= maxJobs {
+		return nil
+	}
+
 	var jobIDs []string
 	err = s.db.WriteTx(ctx, func(conn *sql.Conn) error {
-		rem := total - maxJobs
+		jobIDs = jobIDs[:0]
+		var total int
+		if err := conn.QueryRowContext(ctx, `SELECT COUNT(*) FROM generate_jobs`).Scan(&total); err != nil {
+			return err
+		}
+		if total <= maxJobs {
+			return nil
+		}
 		rows, qerr := conn.QueryContext(
 			ctx,
 			`SELECT job_id FROM generate_jobs WHERE status NOT IN ('queued', 'running') ORDER BY updated_at ASC, created_at ASC LIMIT ?`,
-			rem,
+			total-maxJobs,
 		)
 		if qerr != nil {
 			return qerr
@@ -481,6 +522,10 @@ func (s *Store) TrimGenerateJobs(ctx context.Context, maxJobs int) error {
 				return serr
 			}
 			jobIDs = append(jobIDs, id)
+		}
+		if rerr := rows.Err(); rerr != nil {
+			_ = rows.Close()
+			return rerr
 		}
 		_ = rows.Close()
 		return deleteGenerateJobsCascadeOnConn(ctx, conn, jobIDs)

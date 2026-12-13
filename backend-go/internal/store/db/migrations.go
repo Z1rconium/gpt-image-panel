@@ -596,12 +596,12 @@ func (d *DB) EnsureSchema(ctx context.Context) error {
 	}
 	cfg := d.cfgStore.Load()
 
-	d.writeMu.Lock()
-	defer d.writeMu.Unlock()
-
-	if err := ctx.Err(); err != nil {
+	// Blocking admission through the write permit, like before with the
+	// mutex, but cancellable while waiting behind a running transaction.
+	if err := d.acquireWritePermit(ctx); err != nil {
 		return err
 	}
+	defer d.releaseWritePermit()
 	conn, err := d.writeDB.Conn(ctx)
 	if err != nil {
 		return err

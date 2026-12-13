@@ -472,7 +472,26 @@ func (s *Store) DeleteGalleryImages(ctx context.Context, imageIDs []string) (int
 	return len(removedIDs), deletedFiles, nil
 }
 
-// DeleteGalleryImagesByFilters deletes matching entries in keyset batches and removes unreferenced files after commit.
+// deleteFilterSetDDL is the temp ID set DeleteGalleryImagesByFilters fills in
+// keyset batches before running the delete as one set-based statement. It
+// lives on the single pooled write connection; the write permit serializes its
+// users, and every attempt clears it on entry and drops it on the way out.
+const deleteFilterSetDDL = `CREATE TEMP TABLE IF NOT EXISTS delete_filter_ids (
+	id TEXT PRIMARY KEY,
+	sort_seq INTEGER,
+	filename TEXT NOT NULL DEFAULT '',
+	model TEXT,
+	api_preset_name TEXT,
+	size TEXT
+)`
+
+// DeleteGalleryImagesByFilters deletes matching entries and removes unreferenced files after commit.
+//
+// The delete stays one atomic write transaction (the sync API contract), but
+// the lock hold is shortened: matching IDs are collected into a temp set with
+// one INSERT..SELECT per keyset batch, then the counter updates, the row
+// delete and the file-name work all run as set-based SQL against the set
+// instead of paging full row metadata through Go and deleting chunk by chunk.
 func (s *Store) DeleteGalleryImagesByFilters(ctx context.Context, filters *Filters) (int, int, error) {
 	whereSQL, params := BuildGalleryFilterWhere(filters, s.db.FTSAvailable())
 	cfg := s.db.Config()
@@ -480,12 +499,24 @@ func (s *Store) DeleteGalleryImagesByFilters(ctx context.Context, filters *Filte
 	var filesToDelete []string
 
 	err := s.db.WriteTx(ctx, func(conn *sql.Conn) error {
+		// SQLite-busy retries re-invoke this closure from scratch: clear the
+		// temp set and the collected results before refilling.
+		if _, err := conn.ExecContext(ctx, deleteFilterSetDDL); err != nil {
+			return err
+		}
+		if _, err := conn.ExecContext(ctx, `DELETE FROM delete_filter_ids`); err != nil {
+			return err
+		}
+		defer func() {
+			_, _ = conn.ExecContext(context.WithoutCancel(ctx), `DROP TABLE IF EXISTS temp.delete_filter_ids`)
+		}()
+		removedCount = 0
+		filesToDelete = nil
+
 		const batchSize = 500
 		var lastSeq *int64
 		var lastID *string
-		var removedFNs []string
-		deltas := make(map[filterOptionKey]int)
-
+		collected := 0
 		for {
 			curWhere := whereSQL
 			curArgs := append([]any(nil), params...)
@@ -494,66 +525,89 @@ func (s *Store) DeleteGalleryImagesByFilters(ctx context.Context, filters *Filte
 				curArgs = append(curArgs, *lastSeq, *lastID)
 			}
 			curArgs = append(curArgs, batchSize)
-			rows, err := conn.QueryContext(
+			res, err := conn.ExecContext(
 				ctx,
-				`SELECT id, filename, model, api_preset_name, size, sort_seq FROM gallery_entries`+curWhere+` ORDER BY sort_seq DESC, id DESC LIMIT ?`,
+				`INSERT INTO delete_filter_ids (id, sort_seq, filename, model, api_preset_name, size)
+				 SELECT id, sort_seq, filename, model, api_preset_name, size FROM gallery_entries`+curWhere+` ORDER BY sort_seq DESC, id DESC LIMIT ?`,
 				curArgs...,
 			)
 			if err != nil {
 				return err
 			}
-			type delRow struct {
-				id, fn              string
-				model, preset, size sql.NullString
-				seq                 int64
+			inserted, _ := res.RowsAffected()
+			collected += int(inserted)
+			if inserted < batchSize {
+				break
 			}
-			var batch []delRow
-			for rows.Next() {
-				var dr delRow
-				if err := rows.Scan(&dr.id, &dr.fn, &dr.model, &dr.preset, &dr.size, &dr.seq); err != nil {
-					_ = rows.Close()
-					return err
-				}
-				batch = append(batch, dr)
+			// Batches run in descending key order, so the set's minimum is the
+			// tail of the batch just inserted.
+			var tailSeq sql.NullInt64
+			var tailID string
+			if err := conn.QueryRowContext(
+				ctx,
+				`SELECT sort_seq, id FROM delete_filter_ids ORDER BY sort_seq ASC, id ASC LIMIT 1`,
+			).Scan(&tailSeq, &tailID); err != nil {
+				return err
 			}
-			if err := rows.Err(); err != nil {
+			if !tailSeq.Valid {
+				// A NULL sort_seq cannot take part in the row-value keyset
+				// predicate; stop paging rather than re-selecting the batch.
+				break
+			}
+			seq := tailSeq.Int64
+			lastSeq, lastID = &seq, &tailID
+		}
+		if collected == 0 {
+			return nil
+		}
+
+		deltas := make(map[filterOptionKey]int)
+		rows, err := conn.QueryContext(ctx,
+			`SELECT model, api_preset_name, size, COUNT(*) FROM delete_filter_ids GROUP BY model, api_preset_name, size`)
+		if err != nil {
+			return err
+		}
+		for rows.Next() {
+			var model, preset, size sql.NullString
+			var n int64
+			if err := rows.Scan(&model, &preset, &size, &n); err != nil {
 				_ = rows.Close()
 				return err
 			}
+			addFilterOptionDeltas(deltas, model, preset, size, -int(n))
+		}
+		if err := rows.Err(); err != nil {
 			_ = rows.Close()
-			if len(batch) == 0 {
-				break
-			}
-			ids := make([]string, 0, len(batch))
-			for _, dr := range batch {
-				ids = append(ids, dr.id)
-				if dr.fn != "" {
-					removedFNs = append(removedFNs, dr.fn)
-				}
-				addFilterOptionDeltas(deltas, dr.model, dr.preset, dr.size, -1)
-			}
-			for _, chunk := range db.IterSQLiteInChunks(ids, db.DefaultInClauseChunkSize) {
-				placeholders := strings.Repeat("?,", len(chunk)-1) + "?"
-				args := make([]any, len(chunk))
-				for i, id := range chunk {
-					args[i] = id
-				}
-				if _, err := conn.ExecContext(ctx, `DELETE FROM gallery_entries WHERE id IN (`+placeholders+`)`, args...); err != nil {
-					return err
-				}
-			}
-			removedCount += len(ids)
-			if len(batch) < batchSize {
-				break
-			}
-			last := batch[len(batch)-1]
-			lastSeq = &last.seq
-			idCopy := last.id
-			lastID = &idCopy
+			return err
 		}
-		if removedCount == 0 {
-			return nil
+		_ = rows.Close()
+
+		var removedFNs []string
+		fnRows, err := conn.QueryContext(ctx, `SELECT DISTINCT filename FROM delete_filter_ids WHERE filename != ''`)
+		if err != nil {
+			return err
 		}
+		for fnRows.Next() {
+			var fn string
+			if err := fnRows.Scan(&fn); err != nil {
+				_ = fnRows.Close()
+				return err
+			}
+			removedFNs = append(removedFNs, fn)
+		}
+		if err := fnRows.Err(); err != nil {
+			_ = fnRows.Close()
+			return err
+		}
+		_ = fnRows.Close()
+
+		del, err := conn.ExecContext(ctx, `DELETE FROM gallery_entries WHERE id IN (SELECT id FROM delete_filter_ids)`)
+		if err != nil {
+			return err
+		}
+		removed, _ := del.RowsAffected()
+		removedCount = int(removed)
+
 		if err := applyFilterOptionDeltasOnConn(ctx, conn, deltas); err != nil {
 			return err
 		}
@@ -562,7 +616,6 @@ func (s *Store) DeleteGalleryImagesByFilters(ctx context.Context, filters *Filte
 		if err := bumpGalleryVersionOnConn(ctx, conn); err != nil {
 			return err
 		}
-		var err error
 		filesToDelete, err = findUnreferencedFilenamesOnConn(ctx, conn, removedFNs)
 		if err != nil {
 			return err

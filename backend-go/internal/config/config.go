@@ -225,22 +225,23 @@ type Config struct {
 	ThumbnailCPUConcurrency int
 
 	// Go Gateway, Runtime Optimizations & Rollback Switches
-	EffectiveGOMAXPROCS       int
-	GranianHost               string
-	GranianPort               int
-	GoPythonSupervise         bool
-	GoPythonHost              string
-	GoPythonPort              int
-	GoPythonCmd               string
-	GoDispatchersEnabled      bool
-	GoDispatchersDisabled     map[string]bool
-	GoSSEInProcessBus         bool
-	GoProgressGroupCommit     bool
-	GoStaticPrecompressed     bool
-	GoStaticEmbedded          bool
-	GoAutoConcurrencyDefaults bool
-	GoSettingsCacheDisabled   bool
-	GoPprofAddr               string
+	EffectiveGOMAXPROCS           int
+	GranianHost                   string
+	GranianPort                   int
+	GoPythonSupervise             bool
+	GoPythonHost                  string
+	GoPythonPort                  int
+	GoPythonCmd                   string
+	GoDispatchersEnabled          bool
+	GoDispatchersDisabled         map[string]bool
+	GoSSEInProcessBus             bool
+	GoProgressGroupCommit         bool
+	GoProgressGroupCommitWindowMs float64
+	GoStaticPrecompressed         bool
+	GoStaticEmbedded              bool
+	GoAutoConcurrencyDefaults     bool
+	GoSettingsCacheDisabled       bool
+	GoPprofAddr                   string
 }
 
 // Store provides lock-free atomic reads and atomic swaps of immutable Config snapshots.
@@ -317,6 +318,19 @@ func envFloat(lookup func(string) (string, bool), name string, def float64) floa
 		return def
 	}
 	return parsed
+}
+
+// envProgressGroupCommitWindow loads the progress group-commit coalesce
+// window cap in milliseconds. Only the measured 0.25/0.5/2 set is accepted;
+// anything else keeps the default so a typo cannot select an untested window.
+func envProgressGroupCommitWindow(lookup func(string) (string, bool), name string, def float64) float64 {
+	raw := envFloat(lookup, name, def)
+	switch raw {
+	case 0.25, 0.5, 2:
+		return raw
+	default:
+		return def
+	}
 }
 
 func validateGitHubRepo(value string) (string, error) {
@@ -616,22 +630,23 @@ func LoadWithProcs(lookup func(string) (string, bool), procs int) (*Config, erro
 		NodeImageAPIKey:     strings.TrimSpace(envOrDefault(lookup, "NODEIMAGE_API_KEY", "")),
 		ImageCostRatesJSON:  strings.TrimSpace(envOrDefault(lookup, "IMAGE_COST_RATES_JSON", "")),
 
-		EffectiveGOMAXPROCS:       procs,
-		GranianHost:               granianHost,
-		GranianPort:               granianPort,
-		GoPythonSupervise:         envFlag(lookup, "GO_PYTHON_SUPERVISE", "false"),
-		GoPythonHost:              goPythonHost,
-		GoPythonPort:              goPythonPort,
-		GoPythonCmd:               strings.TrimSpace(envOrDefault(lookup, "GO_PYTHON_CMD", "")),
-		ThumbnailMaxSide:          512,
-		ThumbnailCPUConcurrency:   thumbCPU,
-		GoDispatchersEnabled:      envFlag(lookup, "GO_DISPATCHERS_ENABLED", "true"),
-		GoDispatchersDisabled:     parseDisabledSet(envOrDefault(lookup, "GO_DISPATCHERS_DISABLED", "")),
-		GoSSEInProcessBus:         envFlag(lookup, "GO_SSE_INPROCESS_BUS", "true"),
-		GoProgressGroupCommit:     envFlag(lookup, "GO_PROGRESS_GROUP_COMMIT", "true"),
-		GoStaticPrecompressed:     envFlag(lookup, "GO_STATIC_PRECOMPRESSED", "true"),
-		GoStaticEmbedded:          envFlag(lookup, "GO_STATIC_EMBEDDED", "true"),
-		GoAutoConcurrencyDefaults: autoConcurrency,
+		EffectiveGOMAXPROCS:           procs,
+		GranianHost:                   granianHost,
+		GranianPort:                   granianPort,
+		GoPythonSupervise:             envFlag(lookup, "GO_PYTHON_SUPERVISE", "false"),
+		GoPythonHost:                  goPythonHost,
+		GoPythonPort:                  goPythonPort,
+		GoPythonCmd:                   strings.TrimSpace(envOrDefault(lookup, "GO_PYTHON_CMD", "")),
+		ThumbnailMaxSide:              512,
+		ThumbnailCPUConcurrency:       thumbCPU,
+		GoDispatchersEnabled:          envFlag(lookup, "GO_DISPATCHERS_ENABLED", "true"),
+		GoDispatchersDisabled:         parseDisabledSet(envOrDefault(lookup, "GO_DISPATCHERS_DISABLED", "")),
+		GoSSEInProcessBus:             envFlag(lookup, "GO_SSE_INPROCESS_BUS", "true"),
+		GoProgressGroupCommit:         envFlag(lookup, "GO_PROGRESS_GROUP_COMMIT", "true"),
+		GoProgressGroupCommitWindowMs: envProgressGroupCommitWindow(lookup, "GO_PROGRESS_GROUP_COMMIT_WINDOW_MS", 2),
+		GoStaticPrecompressed:         envFlag(lookup, "GO_STATIC_PRECOMPRESSED", "true"),
+		GoStaticEmbedded:              envFlag(lookup, "GO_STATIC_EMBEDDED", "true"),
+		GoAutoConcurrencyDefaults:     autoConcurrency,
 		// Rollback switch for the P1-4 version-validated settings cache:
 		// true reads settings_kv/api_presets through to SQLite on every call.
 		GoSettingsCacheDisabled: envFlag(lookup, "GO_SETTINGS_CACHE_DISABLED", "false"),

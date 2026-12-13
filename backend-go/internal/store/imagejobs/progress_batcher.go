@@ -30,6 +30,13 @@ type progressReq struct {
 }
 
 // ProgressBatcher coalesces concurrent image_job_units progress writes into single SQLite transactions.
+//
+// The commit window is adaptive: a loop that has not flushed yet (idle
+// batcher) waits only a short grace — one eighth of the window — so a lone
+// progress write pays a fraction of the window while same-tick arrivals of a
+// burst still merge; once a flush has run, arrivals on top of it coalesce for
+// the full window cap before the next group commit. A terminal-state flush
+// (FlushPending) cuts the wait short entirely.
 type ProgressBatcher struct {
 	store    *Store
 	window   time.Duration
@@ -40,6 +47,16 @@ type ProgressBatcher struct {
 	index   map[progressKey]int
 	running bool
 	wakeCh  chan struct{}
+
+	// flushNow marks the next batch as immediate even while coalescing;
+	// drainWaiters are closed once the pending set is empty.
+	flushNow     bool
+	drainWaiters []chan struct{}
+
+	// flushFn is the write the loop uses; NewProgressBatcher binds it to
+	// store.BatchUpdateImageJobUnitProgress. It is a field so tests can make
+	// a flush slow or observe batching deterministically.
+	flushFn func(ctx context.Context, items []ProgressBatchItem) ([]*UnitLeaseState, error)
 }
 
 // NewProgressBatcher constructs a ProgressBatcher bound to store.
@@ -56,6 +73,7 @@ func NewProgressBatcher(store *Store, window time.Duration, maxBatch int) *Progr
 		maxBatch: maxBatch,
 		index:    make(map[progressKey]int),
 		wakeCh:   make(chan struct{}, 1),
+		flushFn:  store.BatchUpdateImageJobUnitProgress,
 	}
 }
 
@@ -122,45 +140,87 @@ func (b *ProgressBatcher) Submit(ctx context.Context, item ProgressBatchItem) (*
 	}
 }
 
-func (b *ProgressBatcher) runLoop() {
-	timer := time.NewTimer(b.window)
-	defer timer.Stop()
-	for {
-		b.mu.Lock()
-		n := len(b.pending)
-		if n == 0 {
-			b.running = false
-			b.mu.Unlock()
-			return
-		}
-		needWait := n < b.maxBatch
+// FlushPending commits everything currently queued immediately and waits until
+// the batcher is drained. Terminal-state callers use it so their last progress
+// write never waits out the coalesce window. It reports ctx errors only; flush
+// failures are delivered to the individual submitters as before.
+func (b *ProgressBatcher) FlushPending(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	b.mu.Lock()
+	if len(b.pending) == 0 {
 		b.mu.Unlock()
+		return nil
+	}
+	b.flushNow = true
+	drained := make(chan struct{})
+	b.drainWaiters = append(b.drainWaiters, drained)
+	b.mu.Unlock()
 
-		if needWait {
-			timer.Reset(b.window)
-			select {
-			case <-timer.C:
-			case <-b.wakeCh:
-				if !timer.Stop() {
-					// Drain a concurrent expiry: without this, the stale tick
-					// left in the channel could make the next Reset fire
-					// immediately and collapse the group-commit window.
-					select {
-					case <-timer.C:
-					default:
-					}
-				}
-			}
-		}
+	select {
+	case b.wakeCh <- struct{}{}:
+	default:
+	}
+	select {
+	case <-drained:
+		return nil
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+}
 
+func (b *ProgressBatcher) runLoop() {
+	writerActive := false
+	for {
 		b.mu.Lock()
 		if len(b.pending) == 0 {
 			b.running = false
+			b.flushNow = false
+			waiters := b.drainWaiters
+			b.drainWaiters = nil
 			b.mu.Unlock()
+			for _, ch := range waiters {
+				close(ch)
+			}
 			return
 		}
+		// Adaptive window: a loop that has not flushed yet (idle batcher)
+		// waits only a short grace — one eighth of the window — so a lone
+		// progress write commits without the full window latency while the
+		// stragglers of a burst still merge; once a flush has run, arrivals
+		// on top of it wait the full window so they merge into the next
+		// transaction. A full batch or a terminal flush cuts it short.
+		needWait := len(b.pending) < b.maxBatch
+		wait := b.window
+		if !writerActive {
+			wait = b.window / 8
+		}
+		if b.flushNow {
+			b.flushNow = false
+			needWait = false
+		}
+		b.mu.Unlock()
+
+		if needWait {
+			b.store.incMetric("sqlite.progress_batch.window_waits", 1)
+			timer := time.NewTimer(wait)
+			select {
+			case <-timer.C:
+			case <-b.wakeCh:
+				// A full batch or an explicit flush cut the window short.
+			}
+			timer.Stop()
+		}
+		writerActive = true
+
+		b.mu.Lock()
+		if len(b.pending) == 0 {
+			continue
+		}
 		// Take at most maxBatch entries per flush; anything left over stays
-		// queued and its index is rebuilt for the next window.
+		// queued and its index is rebuilt for the next window, so a full
+		// batch never drops queued items.
 		take := min(len(b.pending), b.maxBatch)
 		batch := b.pending[:take]
 		rest := b.pending[take:]
@@ -180,7 +240,7 @@ func (b *ProgressBatcher) runLoop() {
 		}
 
 		writeCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		recs, err := b.store.BatchUpdateImageJobUnitProgress(writeCtx, items)
+		recs, err := b.flushFn(writeCtx, items)
 		cancel()
 
 		b.store.incMetric("sqlite.progress_batch.flushes", 1)

@@ -496,6 +496,13 @@ func (s *Store) CompleteImageJobUnit(
 ) (*UnitRecord, error) {
 	now := utils.UTCNow(time.Now().UTC())
 	var out *UnitRecord
+	// Terminal-state flush: commit the queued progress writes now instead of
+	// letting the terminal write queue behind a coalesce window. Best-effort,
+	// so a failed drain never blocks completion; a progress update that still
+	// lands later is fenced out by the status/claim_token filter anyway.
+	if s.batcher != nil {
+		_ = s.batcher.FlushPending(ctx)
+	}
 	err := s.db.WriteTx(ctx, func(conn *sql.Conn) error {
 		row := conn.QueryRowContext(ctx, `
 			UPDATE image_job_units
@@ -537,6 +544,10 @@ func (s *Store) FailImageJobUnit(
 		stageTimings = map[string]float64{}
 	}
 	var out *UnitRecord
+	// See CompleteImageJobUnit: drain queued progress before the terminal write.
+	if s.batcher != nil {
+		_ = s.batcher.FlushPending(ctx)
+	}
 	err := s.db.WriteTx(ctx, func(conn *sql.Conn) error {
 		row := conn.QueryRowContext(ctx, `
 			UPDATE image_job_units
