@@ -2,6 +2,7 @@ package r2
 
 import (
 	"context"
+	"sync/atomic"
 	"fmt"
 	"sort"
 	"strings"
@@ -11,8 +12,8 @@ import (
 // listCountingClient records LIST pages served and HEAD calls, letting the
 // session tests assert the request-amplification fix (P2-3).
 type listCountingClient struct {
-	lists   int
-	heads   int
+	lists   atomic.Int64
+	heads   atomic.Int64
 	objects []ListedObject
 	denied  bool
 }
@@ -20,7 +21,7 @@ type listCountingClient struct {
 func (c *listCountingClient) HeadBucket(context.Context, string) error { return nil }
 
 func (c *listCountingClient) ListObjectsV2(_ context.Context, _ string, prefix, token string, _ int) (ListObjectsResult, error) {
-	c.lists++
+	c.lists.Add(1)
 	if c.denied {
 		return ListObjectsResult{}, fmt.Errorf("ListObjectsV2 failed: HTTP 403 Forbidden")
 	}
@@ -39,7 +40,7 @@ func (c *listCountingClient) ListObjectsV2(_ context.Context, _ string, prefix, 
 }
 
 func (c *listCountingClient) HeadObject(context.Context, string, string) (string, error) {
-	c.heads++
+	c.heads.Add(1)
 	return "", ErrObjectNotFound
 }
 
@@ -116,11 +117,11 @@ func TestRemoteListSessionCoversBatches(t *testing.T) {
 		}
 	}
 	// 5 remote objects / 3 per page = 2 LIST calls total, not one per batch.
-	if client.lists != 2 {
-		t.Fatalf("expected 2 LIST calls for 4 batches, got %d", client.lists)
+	if client.lists.Load() != 2 {
+		t.Fatalf("expected 2 LIST calls for 4 batches, got %d", client.lists.Load())
 	}
-	if client.heads != 0 {
-		t.Fatalf("expected 0 HEAD calls, got %d", client.heads)
+	if client.heads.Load() != 0 {
+		t.Fatalf("expected 0 HEAD calls, got %d", client.heads.Load())
 	}
 }
 
@@ -135,7 +136,7 @@ func TestRemoteListSessionAfterLastObject(t *testing.T) {
 	if _, err := session.lookupForBatch(context.Background(), keysFor(prefix, "a.png"), 2); err != nil {
 		t.Fatal(err)
 	}
-	listsAfterFirst := client.lists
+	listsAfterFirst := client.lists.Load()
 	lookup, err := session.lookupForBatch(context.Background(), keysFor(prefix, "z.png"), 2)
 	if err != nil {
 		t.Fatal(err)
@@ -143,8 +144,8 @@ func TestRemoteListSessionAfterLastObject(t *testing.T) {
 	if len(lookup.keys) != 0 {
 		t.Fatalf("expected absent key to stay absent, got %v", lookup.keys)
 	}
-	if client.lists != listsAfterFirst {
-		t.Fatalf("expected no extra LIST after exhaustion, got %d -> %d", listsAfterFirst, client.lists)
+	if client.lists.Load() != listsAfterFirst {
+		t.Fatalf("expected no extra LIST after exhaustion, got %d -> %d", listsAfterFirst, client.lists.Load())
 	}
 }
 
@@ -160,8 +161,8 @@ func TestRemoteListSessionDeniedFallsBackToHead(t *testing.T) {
 	if err != nil {
 		t.Fatalf("denied listing must fall back to HEAD, got %v", err)
 	}
-	if len(lookup.keys) != 0 || client.heads != 2 {
-		t.Fatalf("expected HEAD fallback for 2 keys, heads=%d keys=%v", client.heads, lookup.keys)
+	if len(lookup.keys) != 0 || client.heads.Load() != 2 {
+		t.Fatalf("expected HEAD fallback for 2 keys, heads=%d keys=%v", client.heads.Load(), lookup.keys)
 	}
 	if !session.listDenied {
 		t.Fatal("expected denial latch")
@@ -169,8 +170,8 @@ func TestRemoteListSessionDeniedFallsBackToHead(t *testing.T) {
 	if _, err := session.lookupForBatch(context.Background(), keysFor(prefix, "c.png"), 4); err != nil {
 		t.Fatal(err)
 	}
-	if client.lists != 1 {
-		t.Fatalf("expected 1 denied LIST attempt, got %d", client.lists)
+	if client.lists.Load() != 1 {
+		t.Fatalf("expected 1 denied LIST attempt, got %d", client.lists.Load())
 	}
 }
 
@@ -194,8 +195,8 @@ func TestRemoteListSessionThresholdFallsBackToHead(t *testing.T) {
 	if !lookup.keys[prefix+"remote-0000"] {
 		t.Fatalf("expected in-range key resolved, got %v", lookup.keys)
 	}
-	if client.heads != 1 {
-		t.Fatalf("expected 1 HEAD for the unresolved far key, got %d", client.heads)
+	if client.heads.Load() != 1 {
+		t.Fatalf("expected 1 HEAD for the unresolved far key, got %d", client.heads.Load())
 	}
 	if !strings.Contains(lookupKeySet(lookup)[0], "remote-0000") {
 		t.Fatalf("unexpected key set %v", lookupKeySet(lookup))
