@@ -1278,7 +1278,6 @@ func (s *Store) importGalleryBatch(ctx context.Context, batch []ImportRecord, im
 		defer func() { _ = stmt.Close() }()
 
 		deltas := make(map[filterOptionKey]int)
-		fNames := make([]string, 0, len(items))
 		for _, it := range items {
 			if it.entry["sort_seq"] == nil {
 				it.entry["sort_seq"] = nextSeq
@@ -1306,7 +1305,6 @@ func (s *Store) importGalleryBatch(ctx context.Context, batch []ImportRecord, im
 				return err
 			}
 			addFilterOptionMapDeltas(deltas, it.entry, 1)
-			fNames = append(fNames, it.filename)
 		}
 		if err := thumbnails.EnqueuePreparedOnConn(ctx, conn, enqueueCandidates, time.Now().UTC()); err != nil {
 			return err

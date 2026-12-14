@@ -393,10 +393,7 @@ type rawFileRead struct {
 	skipped bool // file alone exceeds the budget: caller returns its skip result
 }
 
-var (
-	errPreviewFileTooHeavy = errors.New("vision preview file exceeds the decode memory budget")
-	errPreviewFileChanged  = errors.New("vision preview file changed while it was being read")
-)
+var errPreviewFileChanged = errors.New("vision preview file changed while it was being read")
 
 // previewBudgetLease holds raw-byte or decode-weight units of the vision
 // memory budget. The raw reservation is taken before the file is read

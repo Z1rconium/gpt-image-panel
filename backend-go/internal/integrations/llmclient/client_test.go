@@ -131,7 +131,7 @@ func TestWrapIdleTimeoutCancelsStalledRead(t *testing.T) {
 		t.Fatal("expected stalled read to be cancelled by the idle deadline")
 	}
 	close(release)
-	_ = <-done
+	<-done
 }
 
 type aReaderFunc func([]byte) (int, error)

@@ -814,42 +814,40 @@ func (s *Store) resolveGalleryStatsMiss(
 	queryKey string,
 	timingsMs map[string]float64,
 ) (galleryStatsValues, error) {
-	for {
-		flight, cached, hit, leader := s.beginGalleryStatsFlight(dbFile, galleryVersion, kind, queryKey)
-		if hit {
-			markGalleryStatsCacheHit(timingsMs, kind)
-			return cached, nil
-		}
-		if !leader {
-			waitStart := time.Now()
-			select {
-			case <-flight.done:
-				if flight.err != nil {
-					return galleryStatsValues{}, flight.err
-				}
-				markGalleryStatsTiming(timingsMs, kind, time.Since(waitStart))
-				return flight.vals, nil
-			case <-ctx.Done():
-				return galleryStatsValues{}, ctx.Err()
-			}
-		}
-
-		started := time.Now()
-		vals, measured, straddled, loadErr := s.loadGalleryStats(ctx, whereSQL, params, kind)
-		s.finishGalleryStatsFlight(dbFile, galleryVersion, measured, !straddled, kind, queryKey, flight, vals, loadErr)
-		if loadErr != nil {
-			return galleryStatsValues{}, loadErr
-		}
-		markGalleryStatsTiming(timingsMs, kind, time.Since(started))
-		if straddled {
-			// Hand the values to this request's waiters but keep them out of
-			// the cache: they do not belong to either bracketing version.
-			vals.version = galleryStatsVersionUnknown
-		} else {
-			vals.version = measured
-		}
-		return vals, nil
+	flight, cached, hit, leader := s.beginGalleryStatsFlight(dbFile, galleryVersion, kind, queryKey)
+	if hit {
+		markGalleryStatsCacheHit(timingsMs, kind)
+		return cached, nil
 	}
+	if !leader {
+		waitStart := time.Now()
+		select {
+		case <-flight.done:
+			if flight.err != nil {
+				return galleryStatsValues{}, flight.err
+			}
+			markGalleryStatsTiming(timingsMs, kind, time.Since(waitStart))
+			return flight.vals, nil
+		case <-ctx.Done():
+			return galleryStatsValues{}, ctx.Err()
+		}
+	}
+
+	started := time.Now()
+	vals, measured, straddled, loadErr := s.loadGalleryStats(ctx, whereSQL, params, kind)
+	s.finishGalleryStatsFlight(dbFile, galleryVersion, measured, !straddled, kind, queryKey, flight, vals, loadErr)
+	if loadErr != nil {
+		return galleryStatsValues{}, loadErr
+	}
+	markGalleryStatsTiming(timingsMs, kind, time.Since(started))
+	if straddled {
+		// Hand the values to this request's waiters but keep them out of
+		// the cache: they do not belong to either bracketing version.
+		vals.version = galleryStatsVersionUnknown
+	} else {
+		vals.version = measured
+	}
+	return vals, nil
 }
 
 func (s *Store) getFilterOptionsOnConn(

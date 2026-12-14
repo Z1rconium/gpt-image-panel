@@ -28,7 +28,7 @@ func (c *listCountingClient) ListObjectsV2(_ context.Context, _ string, prefix, 
 	// Serve one ascending page of 3 objects per call, emulating key order.
 	start := 0
 	if token != "" {
-		fmt.Sscanf(token, "%d", &start)
+		_, _ = fmt.Sscanf(token, "%d", &start)
 	}
 	end := min(start+3, len(c.objects))
 	page := ListObjectsResult{Objects: append([]ListedObject{}, c.objects[start:end]...)}
