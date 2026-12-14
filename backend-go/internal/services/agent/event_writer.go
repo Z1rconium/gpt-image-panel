@@ -120,11 +120,11 @@ func cloneBlocks(src []map[string]any) []map[string]any {
 
 // EventWriter owns Agent message blocks, streamed text deltas, and replayable turn events.
 type EventWriter struct {
-	run           *RunContext
-	mu            sync.Mutex
-	blocks        []map[string]any
-	blockSeq      int
-	textBlock     map[string]any
+	run       *RunContext
+	mu        sync.Mutex
+	blocks    []map[string]any
+	blockSeq  int
+	textBlock map[string]any
 	// P2-2: streamed text accumulates as immutable chunks instead of
 	// re-concatenating the full string on every delta (`cur + delta` copied
 	// the whole text per shard: 4096 shards of a 16KiB text copied ~34MiB).

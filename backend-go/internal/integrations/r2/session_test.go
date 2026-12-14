@@ -2,10 +2,10 @@ package r2
 
 import (
 	"context"
-	"sync/atomic"
 	"fmt"
 	"sort"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 

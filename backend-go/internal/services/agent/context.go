@@ -15,10 +15,10 @@ import (
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/media"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/integrations/agentclient"
 	agentschema "github.com/Z1rconium/gpt-image-panel/backend-go/internal/schemas/agent"
+	galleryschema "github.com/Z1rconium/gpt-image-panel/backend-go/internal/schemas/gallery"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/services/visionpreviews"
 	agentstore "github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/agent"
 	gallerystore "github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/gallery"
-	galleryschema "github.com/Z1rconium/gpt-image-panel/backend-go/internal/schemas/gallery"
 )
 
 const (
