@@ -237,6 +237,41 @@ func BenchmarkDboptGalleryStatsReload(b *testing.B) {
 	}
 }
 
+// BenchmarkDboptGalleryPageColdDeep covers plan item 05's primary metric: the
+// FIRST deep jump with no usable anchor (anchor miss). Each iteration clears
+// gallery_page_anchors outside the timed region, forcing the cold seed-probe
+// path that item 05 narrows to a covering-index probe.
+func BenchmarkDboptGalleryPageColdDeep(b *testing.B) {
+	ctx := context.Background()
+	for _, rows := range dboptScales() {
+		b.Run(fmt.Sprintf("rows=%d", rows), func(b *testing.B) {
+			s, d := seedDboptGallery(b, rows)
+			const pageSize = 100
+			deep := (rows / pageSize) * 9 / 10
+			if deep < 1 {
+				deep = 1
+			}
+			clearAnchors := func() {
+				if err := d.WriteTx(ctx, func(conn *sql.Conn) error {
+					_, err := conn.ExecContext(ctx, `DELETE FROM gallery_page_anchors`)
+					return err
+				}); err != nil {
+					b.Fatal(err)
+				}
+			}
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				b.StopTimer()
+				clearAnchors()
+				b.StartTimer()
+				if _, err := s.GetGalleryPage(ctx, PageOptions{Page: deep, PageSize: pageSize, IncludeCounts: true}); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 // BenchmarkDboptGalleryPage covers plan item 05: first page vs deep pages
 // (50%, 90%, last) with counts, separating anchor hit from anchor miss by
 // warming anchors on a first pass.

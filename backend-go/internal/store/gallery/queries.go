@@ -1196,26 +1196,36 @@ func (s *Store) getGalleryPageRowsByAnchorOnConn(
 			seedPage = max(1, page-1)
 		}
 		seedOffset := (seedPage - 1) * pageSize
-		seedArgs := append(append([]any{}, plan.execParams...), 1, seedOffset)
-		seedRows, err := queryGalleryRowsOnConn(
+		// Narrow index-only probe for the anchor boundary (dbopt 05). The
+		// previous shape selected every gallery column with LIMIT 1 OFFSET
+		// seedOffset, so a first deep jump scanned seedOffset full rows.
+		// Reading only (sort_seq, id) lets the OFFSET skip ride the covering
+		// (sort_seq DESC, id DESC) index. The probed (sort_seq, id) is the
+		// same row the full-column query returned (identical WHERE/ORDER BY/
+		// OFFSET), so the seeded anchor and all downstream keyset reads are
+		// unchanged. sort_seq scans as NullInt64 to preserve the NULL -> 0
+		// semantics of galleryRowScanner.materialize.
+		var seedSortSeq sql.NullInt64
+		var seedID string
+		seedArgs := append(append([]any{}, plan.execParams...), seedOffset)
+		err := conn.QueryRowContext(
 			ctx,
-			conn,
-			`SELECT `+galleryColumnsSQL+` FROM gallery_entries `+plan.execWhereSQL+` ORDER BY sort_seq DESC, id DESC LIMIT ? OFFSET ?`,
-			seedArgs,
-			1,
-		)
-		if err != nil {
-			return nil, err
-		}
-		if len(seedRows) == 0 {
+			`SELECT sort_seq, id FROM gallery_entries `+plan.execWhereSQL+` ORDER BY sort_seq DESC, id DESC LIMIT 1 OFFSET ?`,
+			seedArgs...,
+		).Scan(&seedSortSeq, &seedID)
+		if errors.Is(err, sql.ErrNoRows) {
 			timingsMs["anchor_ms"] = roundMs(time.Since(started))
 			timingsMs["anchor_scan_rows"] = 0
 			return nil, nil
 		}
-		s.storeGalleryPageAnchorBestEffort(ctx, queryKey, pageSize, galleryVersion, seedPage, seedRows[0])
+		if err != nil {
+			return nil, err
+		}
+		anchorRow := galleryRow{sortSeq: seedSortSeq.Int64, entry: galleryschema.GalleryEntry{ID: seedID}}
+		s.storeGalleryPageAnchorBestEffort(ctx, queryKey, pageSize, galleryVersion, seedPage, anchorRow)
 		anchorPage = seedPage
-		anchorSortSeq = seedRows[0].sortSeq
-		anchorID = seedRows[0].entry.ID
+		anchorSortSeq = seedSortSeq.Int64
+		anchorID = seedID
 		anchoredByOffset = true
 	}
 
