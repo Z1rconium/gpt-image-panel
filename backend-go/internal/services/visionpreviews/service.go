@@ -645,8 +645,9 @@ func (s *Service) preparePreviewLeased(ctx context.Context, raw []byte, filename
 	s.directWg.Add(1)
 	go func() {
 		defer s.directWg.Done()
-		defer lease.release()
+		defer lease.release() // idempotent backstop for the ctx-cancel/panic paths
 		if !s.acquireCPU(ctx) {
+			lease.release()
 			ch <- result{err: errors.New("vision preview cpu slot unavailable")}
 			return
 		}
@@ -655,6 +656,12 @@ func (s *Service) preparePreviewLeased(ctx context.Context, raw []byte, filename
 			s.onDecodeStart(s.budget.usedNow())
 		}
 		res, e := imaging.EncodeVisionPreviewProbed(raw, probe, maxSide, maxBytes, maxPixels, "Image preview could not fit within the size limit")
+		// Release the budget BEFORE delivering the result. The decode working
+		// set is already freed once EncodeVisionPreviewProbed returns, so the
+		// units no longer correspond to resident memory; releasing here (rather
+		// than in a defer that runs after the send) lets callers observe a
+		// fully-drained budget the moment this call returns.
+		lease.release()
 		ch <- result{res: res, err: e}
 	}()
 
