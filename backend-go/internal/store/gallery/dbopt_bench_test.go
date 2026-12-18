@@ -214,6 +214,29 @@ func BenchmarkDboptGalleryStats(b *testing.B) {
 	}
 }
 
+// BenchmarkDboptGalleryStatsReload covers plan item 04 end to end: the first
+// GetGalleryPage read after a stats-cache invalidation. Each iteration uses a
+// fresh Store (empty caches) over the same seeded DB, forcing the stats
+// cache-miss reload path that item 04 optimizes. Page 1 keeps the row read
+// small so the stats aggregation dominates.
+func BenchmarkDboptGalleryStatsReload(b *testing.B) {
+	ctx := context.Background()
+	for _, rows := range dboptScales() {
+		b.Run(fmt.Sprintf("rows=%d", rows), func(b *testing.B) {
+			_, d := seedDboptGallery(b, rows)
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				fresh := NewStore(d) // empty caches -> stats cache miss
+				if _, err := fresh.GetGalleryPage(ctx, PageOptions{
+					Page: 1, PageSize: 20, IncludeCounts: true, IncludeTotalBytes: true,
+				}); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 // BenchmarkDboptGalleryPage covers plan item 05: first page vs deep pages
 // (50%, 90%, last) with counts, separating anchor hit from anchor miss by
 // warming anchors on a first pass.

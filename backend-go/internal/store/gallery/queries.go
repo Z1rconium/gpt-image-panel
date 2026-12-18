@@ -645,18 +645,33 @@ func (s *Store) loadGalleryStats(
 		case statsKindTotalBytes:
 			err = scanGalleryTotalBytesRow(loadCtx, conn, whereSQL, params, &vals.totalBytes)
 		case statsKindBoth:
-			// One grouped pass: sum of per-filename counts plus SUM over
-			// MAX(bytes) per filename. NULL bytes only make MAX ignore them,
-			// preserving the bytes IS NOT NULL semantics of the split queries.
-			row := conn.QueryRowContext(loadCtx, `SELECT COALESCE(SUM(cnt), 0) AS total, COALESCE(SUM(mx), 0) AS total_bytes
-				 FROM (
-				   SELECT filename, COUNT(*) AS cnt, MAX(bytes) AS mx
-				   FROM gallery_entries
-				   `+whereSQL+`
-				   GROUP BY filename
-				 )`,
-				params...)
-			err = row.Scan(&vals.count, &vals.totalBytes)
+			if strings.TrimSpace(whereSQL) == "" {
+				// Unfiltered: two covering-index queries beat one combined
+				// GROUP BY pass. The combined pass must scan every row for the
+				// count, so it cannot use the partial covering index on
+				// (filename, bytes) and pays a per-row table lookup for bytes;
+				// COUNT(*) rides the sort_seq covering index and totalBytes
+				// rides the (filename, bytes) covering index. Results are
+				// identical (per-filename MAX(bytes) ignores NULLs exactly like
+				// the bytes IS NOT NULL split) and ~2x faster at 100k rows
+				// (plan dbopt 04). Filtered/search stats keep the original SQL.
+				if err = conn.QueryRowContext(loadCtx, `SELECT COUNT(*) FROM gallery_entries`).Scan(&vals.count); err == nil {
+					err = scanGalleryTotalBytesRow(loadCtx, conn, "", nil, &vals.totalBytes)
+				}
+			} else {
+				// One grouped pass: sum of per-filename counts plus SUM over
+				// MAX(bytes) per filename. NULL bytes only make MAX ignore them,
+				// preserving the bytes IS NOT NULL semantics of the split queries.
+				row := conn.QueryRowContext(loadCtx, `SELECT COALESCE(SUM(cnt), 0) AS total, COALESCE(SUM(mx), 0) AS total_bytes
+					 FROM (
+					   SELECT filename, COUNT(*) AS cnt, MAX(bytes) AS mx
+					   FROM gallery_entries
+					   `+whereSQL+`
+					   GROUP BY filename
+					 )`,
+					params...)
+				err = row.Scan(&vals.count, &vals.totalBytes)
+			}
 		}
 		if err != nil {
 			return err
