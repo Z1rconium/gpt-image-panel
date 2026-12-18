@@ -42,3 +42,12 @@ backend-go/perf/
 backend-go/spikes/
 backend-go/testdata/
 backend-go/scripts/
+
+# Benchmark scratch output (mirrors .gitignore). These are local, gitignored
+# artifacts — run logs and per-ref worktrees can total hundreds of MB — and are
+# never part of the image. Keeping them out of the build context avoids
+# shipping that bulk to the builder on every release build.
+/bench/.out/
+/bench/.worktrees/
+/bench/loadgen/loadgen
+/bench/.out-*.log
