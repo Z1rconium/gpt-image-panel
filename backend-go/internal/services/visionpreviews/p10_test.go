@@ -234,6 +234,32 @@ func TestVisionPreviewSameKeySharingPreserved(t *testing.T) {
 		resB <- result{p, err}
 	}()
 
+	// Hold the CPU slot until B has actually JOINED A's in-flight decode.
+	// Releasing it as soon as the raw budget appeared let A finish and cache
+	// before B looked, turning the expected shared decode into a cache hit
+	// (flaky under load). While the slot is held A cannot finish, so its
+	// flight stays open for B to join.
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		svc.cacheMu.Lock()
+		joined := false
+		for _, call := range svc.flights {
+			if call.waiters >= 2 {
+				joined = true
+				break
+			}
+		}
+		svc.cacheMu.Unlock()
+		if joined {
+			break
+		}
+		if time.Now().After(deadline) {
+			svc.releaseCPU()
+			t.Fatal("timed out waiting for the second caller to join the in-flight decode")
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+
 	svc.releaseCPU()
 	gotA := <-resA
 	gotB := <-resB

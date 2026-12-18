@@ -88,11 +88,36 @@ func TestWeightSemaphoreCancellationAndWake(t *testing.T) {
 	}
 	waitCtx, waitCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer waitCancel()
+	// Acquire the last unit from a goroutine: with the semaphore full it must
+	// block. Release only AFTER the waiter has actually blocked (registered its
+	// notify channel); releasing earlier let the acquire succeed immediately
+	// with waited=false, which made this test flaky under load.
+	type acquireOutcome struct {
+		res    semResult
+		waited bool
+	}
+	outcomeCh := make(chan acquireOutcome, 1)
 	go func() {
-		sem.release(2)
+		res, waited := sem.acquire(waitCtx, 1, func() int64 { return 2 })
+		outcomeCh <- acquireOutcome{res, waited}
 	}()
-	if res, waited := sem.acquire(waitCtx, 1, func() int64 { return 2 }); res != semAcquired || !waited {
-		t.Fatalf("expected woken semAcquired, got %v waited=%v", res, waited)
+	blockedDeadline := time.Now().Add(5 * time.Second)
+	for {
+		sem.mu.Lock()
+		blocked := sem.notify != nil
+		sem.mu.Unlock()
+		if blocked {
+			break
+		}
+		if time.Now().After(blockedDeadline) {
+			t.Fatal("waiter never blocked on the full semaphore")
+		}
+		time.Sleep(time.Millisecond)
+	}
+	sem.release(2)
+	outcome := <-outcomeCh
+	if outcome.res != semAcquired || !outcome.waited {
+		t.Fatalf("expected woken semAcquired, got %v waited=%v", outcome.res, outcome.waited)
 	}
 	sem.release(1)
 	if sem.usedNow() != 0 {

@@ -41,7 +41,7 @@ func TestSessionLifecycleRenewalCoversWholeUnit(t *testing.T) {
 	// keeps pushing the stored claim expiry forward: the claim would have
 	// expired without lifecycle-wide renewal.
 	deadline := time.Now().Add(3 * time.Second)
-	var lastSeen string
+	var firstSeen, lastSeen string
 	for time.Now().Before(deadline) {
 		select {
 		case <-lifeCtx.Done():
@@ -63,13 +63,27 @@ func TestSessionLifecycleRenewalCoversWholeUnit(t *testing.T) {
 				t.Fatalf("claim expired at %s while the worker was still running: renewal stopped", stored.String)
 			}
 		}
-		if lastSeen != "" && stored.String <= lastSeen {
-			t.Fatalf("claim expiry did not advance: %s -> %s", lastSeen, stored.String)
+		// The expiry must never move backward. Consecutive polls may read the
+		// SAME value when the renewal goroutine is descheduled under load
+		// (race detector / busy CI runner) and no renewal lands inside one
+		// 150ms poll window, so equality is tolerated per-poll; the strict
+		// advance is asserted once across the whole window below.
+		if lastSeen != "" && stored.String < lastSeen {
+			t.Fatalf("claim expiry moved backward: %s -> %s", lastSeen, stored.String)
+		}
+		if firstSeen == "" {
+			firstSeen = stored.String
 		}
 		lastSeen = stored.String
 	}
 	if lastSeen == "" {
 		t.Fatal("claim expiry never observed")
+	}
+	// Across a 3s window with a 1s lease and a ~100ms renewal cadence the
+	// expiry must have advanced; a renewal that never extends the claim is a
+	// real bug and must still fail here.
+	if lastSeen <= firstSeen {
+		t.Fatalf("claim expiry never advanced across the window: %s -> %s (renewal not extending the claim)", firstSeen, lastSeen)
 	}
 }
 
