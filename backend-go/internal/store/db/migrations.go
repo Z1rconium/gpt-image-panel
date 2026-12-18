@@ -658,6 +658,15 @@ func (d *DB) EnsureSchema(ctx context.Context) error {
 		return err
 	}
 
+	// dbopt 02: idempotent covering index for the collection-item ordering
+	// queries. Added as a repeatable ensure (not a schema_migrations version)
+	// because the shared schema version is pinned at ExpectedSchemaVersion by
+	// HandshakeSchema; IF NOT EXISTS makes repeated startups and old-database
+	// upgrades safe. It coexists with idx_gallery_collection_items_order.
+	if err := ensureGalleryCollectionItemsOrderV2Index(ctx, conn); err != nil {
+		return err
+	}
+
 	ftsOK, err := ensureGalleryFTS(ctx, conn, d.logger)
 	if err != nil {
 		return err
@@ -935,6 +944,30 @@ func ensureGallerySortSeqFilterIndexes(ctx context.Context, conn *sql.Conn) erro
 		}
 	}
 	return nil
+}
+
+// ensureGalleryCollectionItemsOrderV2Index idempotently creates the covering
+// index that serves the collection-item ordering queries (reference list,
+// detail ID list, full export) without a temporary sort (dbopt 02). It is a
+// repeatable ensure rather than a schema_migrations version because
+// HandshakeSchema pins the shared schema version at ExpectedSchemaVersion;
+// CREATE INDEX IF NOT EXISTS keeps repeated startups and old-database
+// upgrades safe. It coexists with idx_gallery_collection_items_order. The
+// position column (added by migration 42) is required, so older databases are
+// skipped until that migration has run.
+func ensureGalleryCollectionItemsOrderV2Index(ctx context.Context, conn *sql.Conn) error {
+	cols, err := tableColumns(ctx, conn, "gallery_collection_items")
+	if err != nil {
+		return err
+	}
+	if !cols["position"] {
+		return nil
+	}
+	_, err = conn.ExecContext(ctx, `
+		CREATE INDEX IF NOT EXISTS idx_gallery_collection_items_order_v2
+			ON gallery_collection_items(collection_id, (position IS NULL), position, added_at, image_id)
+	`)
+	return err
 }
 
 func rebuildGalleryFilterOptions(ctx context.Context, conn *sql.Conn) error {

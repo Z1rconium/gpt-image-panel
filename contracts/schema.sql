@@ -471,6 +471,9 @@ CREATE INDEX idx_gallery_collection_items_image
 CREATE INDEX idx_gallery_collection_items_order
                 ON gallery_collection_items(collection_id, position);
 
+CREATE INDEX idx_gallery_collection_items_order_v2
+                ON gallery_collection_items(collection_id, (position IS NULL), position, added_at, image_id);
+
 CREATE UNIQUE INDEX idx_gallery_collections_asset_alias
                 ON gallery_collections(asset_alias COLLATE NOCASE)
                 WHERE asset_alias IS NOT NULL;
