@@ -23,9 +23,10 @@ func indexExists(t *testing.T, ctx context.Context, d *DB, name string) bool {
 }
 
 // TestEnsureSchemaCollectionItemsOrderV2Index guards the dbopt 02 migration
-// lifecycle: the covering index must exist on a fresh database, be recreated
-// on an old-database upgrade that lacks it, and remain a single idempotent
-// index across repeated startups. It coexists with the older order index.
+// lifecycle in replace mode: the covering v2 index must exist on a fresh
+// database while the superseded idx_gallery_collection_items_order is absent,
+// stay a single idempotent index across repeated startups, and an old database
+// that still carries the old index must be converged to v2-only on upgrade.
 func TestEnsureSchemaCollectionItemsOrderV2Index(t *testing.T) {
 	t.Parallel()
 	ctx := context.Background()
@@ -41,18 +42,18 @@ func TestEnsureSchemaCollectionItemsOrderV2Index(t *testing.T) {
 	const v2 = "idx_gallery_collection_items_order_v2"
 	const old = "idx_gallery_collection_items_order"
 
-	// 1. Fresh database: index present after EnsureSchema, old index kept.
+	// 1. Fresh database: v2 present after EnsureSchema, old index replaced (absent).
 	if err := d.EnsureSchema(ctx); err != nil {
 		t.Fatalf("EnsureSchema (fresh): %v", err)
 	}
 	if !indexExists(t, ctx, d, v2) {
 		t.Fatalf("fresh DB missing %s", v2)
 	}
-	if !indexExists(t, ctx, d, old) {
-		t.Fatalf("fresh DB missing coexisting %s", old)
+	if indexExists(t, ctx, d, old) {
+		t.Fatalf("fresh DB still has replaced %s (replace mode)", old)
 	}
 
-	// 2. Repeated startup: idempotent, still exactly one v2 index.
+	// 2. Repeated startup: idempotent, still exactly one v2 index, old still absent.
 	for i := 0; i < 3; i++ {
 		if err := d.EnsureSchema(ctx); err != nil {
 			t.Fatalf("EnsureSchema (repeat %d): %v", i, err)
@@ -68,23 +69,35 @@ func TestEnsureSchemaCollectionItemsOrderV2Index(t *testing.T) {
 	if cnt != 1 {
 		t.Fatalf("expected exactly one %s after repeated startups, got %d", v2, cnt)
 	}
+	if indexExists(t, ctx, d, old) {
+		t.Fatalf("repeated startups resurrected replaced %s", old)
+	}
 
-	// 3. Old-database upgrade: drop the index to simulate a pre-02 database,
-	// then re-run EnsureSchema and require it to be recreated.
+	// 3. Old-database upgrade: simulate a pre-02 database that still carries the
+	// old index (and lacks v2), then re-run EnsureSchema and require convergence
+	// to v2-only (old dropped, v2 created).
 	if err := d.WriteTx(ctx, func(conn *sql.Conn) error {
-		_, err := conn.ExecContext(ctx, `DROP INDEX IF EXISTS `+v2)
+		if _, err := conn.ExecContext(ctx, `DROP INDEX IF EXISTS `+v2); err != nil {
+			return err
+		}
+		_, err := conn.ExecContext(ctx, `
+			CREATE INDEX IF NOT EXISTS idx_gallery_collection_items_order
+				ON gallery_collection_items(collection_id, position)`)
 		return err
 	}); err != nil {
-		t.Fatalf("drop v2: %v", err)
+		t.Fatalf("simulate pre-02 db: %v", err)
 	}
-	if indexExists(t, ctx, d, v2) {
-		t.Fatalf("v2 still present after drop")
+	if !indexExists(t, ctx, d, old) || indexExists(t, ctx, d, v2) {
+		t.Fatalf("pre-02 simulation wrong: old=%v v2=%v", indexExists(t, ctx, d, old), indexExists(t, ctx, d, v2))
 	}
 	if err := d.EnsureSchema(ctx); err != nil {
 		t.Fatalf("EnsureSchema (upgrade): %v", err)
 	}
 	if !indexExists(t, ctx, d, v2) {
-		t.Fatalf("old-database upgrade did not recreate %s", v2)
+		t.Fatalf("old-database upgrade did not create %s", v2)
+	}
+	if indexExists(t, ctx, d, old) {
+		t.Fatalf("old-database upgrade did not drop replaced %s", old)
 	}
 
 	// 4. The index must be usable by the target ordering queries: the detail

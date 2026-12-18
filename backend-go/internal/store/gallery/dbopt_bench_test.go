@@ -7,6 +7,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/db"
@@ -306,6 +307,51 @@ func BenchmarkDboptGalleryPage(b *testing.B) {
 						}
 					}
 				})
+			}
+		})
+	}
+}
+
+// BenchmarkDboptCollectionItemWrites covers the dbopt 02 write cost on the
+// production pooled path: a mixed batch of collection-item inserts, position
+// updates and deletes through db.WriteTx. A/B this benchmark between the
+// coexist and replace commits to isolate the index-maintenance cost of the
+// old ordering index versus the v2 covering index.
+func BenchmarkDboptCollectionItemWrites(b *testing.B) {
+	ctx := context.Background()
+	for _, rows := range dboptScales() {
+		b.Run(fmt.Sprintf("rows=%d", rows), func(b *testing.B) {
+			_, d := seedDboptGallery(b, rows)
+			spec := dboptGallerySpec(rows)
+			colID := storetest.CollectionID(1, spec)
+			var counter atomic.Int64
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				base := counter.Add(1) * 30
+				err := d.WriteTx(ctx, func(conn *sql.Conn) error {
+					for k := 0; k < 10; k++ {
+						img := storetest.ImageID(int((base + int64(k)) % int64(rows)))
+						if _, err := conn.ExecContext(ctx, `INSERT OR IGNORE INTO gallery_collection_items (collection_id, image_id, added_at, position) VALUES (?, ?, '2026-05-18T12:00:00+00:00', ?)`, colID, img, k); err != nil {
+							return err
+						}
+					}
+					for k := 0; k < 10; k++ {
+						img := storetest.ImageID(int((base + int64(k)) % int64(rows)))
+						if _, err := conn.ExecContext(ctx, `UPDATE gallery_collection_items SET position = ? WHERE collection_id = ? AND image_id = ?`, k, colID, img); err != nil {
+							return err
+						}
+					}
+					for k := 0; k < 10; k++ {
+						img := storetest.ImageID(int((base + int64(k)) % int64(rows)))
+						if _, err := conn.ExecContext(ctx, `DELETE FROM gallery_collection_items WHERE collection_id = ? AND image_id = ?`, colID, img); err != nil {
+							return err
+						}
+					}
+					return nil
+				}, db.WithMetricName("bench_collection_item_writes"))
+				if err != nil {
+					b.Fatal(err)
+				}
 			}
 		})
 	}

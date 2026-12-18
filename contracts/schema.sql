@@ -468,9 +468,6 @@ CREATE INDEX idx_background_leases_expires
 CREATE INDEX idx_gallery_collection_items_image
             ON gallery_collection_items(image_id);
 
-CREATE INDEX idx_gallery_collection_items_order
-                ON gallery_collection_items(collection_id, position);
-
 CREATE INDEX idx_gallery_collection_items_order_v2
                 ON gallery_collection_items(collection_id, (position IS NULL), position, added_at, image_id);
 

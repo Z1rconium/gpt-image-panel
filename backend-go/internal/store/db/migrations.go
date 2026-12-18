@@ -662,7 +662,7 @@ func (d *DB) EnsureSchema(ctx context.Context) error {
 	// queries. Added as a repeatable ensure (not a schema_migrations version)
 	// because the shared schema version is pinned at ExpectedSchemaVersion by
 	// HandshakeSchema; IF NOT EXISTS makes repeated startups and old-database
-	// upgrades safe. It coexists with idx_gallery_collection_items_order.
+	// upgrades safe. Replace mode: it supersedes idx_gallery_collection_items_order.
 	if err := ensureGalleryCollectionItemsOrderV2Index(ctx, conn); err != nil {
 		return err
 	}
@@ -946,15 +946,26 @@ func ensureGallerySortSeqFilterIndexes(ctx context.Context, conn *sql.Conn) erro
 	return nil
 }
 
-// ensureGalleryCollectionItemsOrderV2Index idempotently creates the covering
-// index that serves the collection-item ordering queries (reference list,
-// detail ID list, full export) without a temporary sort (dbopt 02). It is a
-// repeatable ensure rather than a schema_migrations version because
+// ensureGalleryCollectionItemsOrderV2Index idempotently converges the
+// collection-item ordering index to the covering v2 index (dbopt 02, replace
+// mode). It creates idx_gallery_collection_items_order_v2, which serves the
+// reference-list, detail-ID-list and full-export ordering queries without a
+// temporary sort, then drops the superseded idx_gallery_collection_items_order.
+//
+// Replace mode is safe because every ordering query on gallery_collection_items
+// uses the full (position IS NULL, position, added_at, image_id) sequence that
+// v2 covers, and the reorder UPDATE filters by the (collection_id, image_id)
+// primary key — no query relies on the old (collection_id, position) shape or
+// on a bare ORDER BY position. Net write cost is ~0% (one index replaced by
+// another) versus +12% when the two coexist.
+//
+// It is a repeatable ensure rather than a schema_migrations version because
 // HandshakeSchema pins the shared schema version at ExpectedSchemaVersion;
-// CREATE INDEX IF NOT EXISTS keeps repeated startups and old-database
-// upgrades safe. It coexists with idx_gallery_collection_items_order. The
-// position column (added by migration 42) is required, so older databases are
-// skipped until that migration has run.
+// CREATE/DROP INDEX IF NOT EXISTS keep repeated startups and old-database
+// upgrades safe. The position column (added by migration 42) is required, so
+// older databases are skipped until that migration has run. Rollback requires
+// recreating the old index (it was introduced by migration 42) before dropping
+// v2.
 func ensureGalleryCollectionItemsOrderV2Index(ctx context.Context, conn *sql.Conn) error {
 	cols, err := tableColumns(ctx, conn, "gallery_collection_items")
 	if err != nil {
@@ -963,10 +974,13 @@ func ensureGalleryCollectionItemsOrderV2Index(ctx context.Context, conn *sql.Con
 	if !cols["position"] {
 		return nil
 	}
-	_, err = conn.ExecContext(ctx, `
+	if _, err := conn.ExecContext(ctx, `
 		CREATE INDEX IF NOT EXISTS idx_gallery_collection_items_order_v2
 			ON gallery_collection_items(collection_id, (position IS NULL), position, added_at, image_id)
-	`)
+	`); err != nil {
+		return err
+	}
+	_, err = conn.ExecContext(ctx, `DROP INDEX IF EXISTS idx_gallery_collection_items_order`)
 	return err
 }
 
