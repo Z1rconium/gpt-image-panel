@@ -228,7 +228,10 @@ func SeedGallery(ctx context.Context, d *db.DB, spec GallerySpec) error {
 	// not pay a rebuild.
 	if err := d.WriteTx(ctx, func(conn *sql.Conn) error {
 		now := "2026-05-18T12:00:00+00:00"
-		for _, pair := range []struct{ k, v string; c int }{
+		for _, pair := range []struct {
+			k, v string
+			c    int
+		}{
 			{"model", "gpt-image-2", spec.Rows * 85 / 100},
 			{"preset", "Default", spec.Rows},
 			{"size", "1024x1024", spec.Rows / 3},
@@ -293,7 +296,7 @@ func seedCollections(ctx context.Context, d *db.DB, spec GallerySpec) error {
 		for _, c := range cols {
 			for k := 0; k < c.n && k < spec.Rows; k++ {
 				// Spread items across the gallery deterministically.
-				imgIdx := (k * 997 + c.pos*31) % spec.Rows
+				imgIdx := (k*997 + c.pos*31) % spec.Rows
 				// NULL position for ~1/3 of items (never manually ordered),
 				// explicit position otherwise; added_at ties every 10 items.
 				var position any

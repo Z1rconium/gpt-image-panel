@@ -16,7 +16,7 @@ import (
 func BenchmarkDboptGetGenerateSSEEdges(b *testing.B) {
 	ctx := context.Background()
 	shapes := []struct {
-		name           string
+		name            string
 		active, history int
 	}{
 		{"few-active-large-history", 5, 20000},

@@ -51,11 +51,11 @@ func dboptGallerySpec(rows int) storetest.GallerySpec {
 		huge = 50000
 	}
 	return storetest.GallerySpec{
-		Rows:              rows,
-		Collections:       collections,
-		CollectionSize:    1000,
+		Rows:               rows,
+		Collections:        collections,
+		CollectionSize:     1000,
 		HugeCollectionSize: huge,
-		EmptyCollections:  1,
+		EmptyCollections:   1,
 	}
 }
 

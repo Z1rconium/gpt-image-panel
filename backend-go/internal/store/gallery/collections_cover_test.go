@@ -82,10 +82,10 @@ func TestCollectionCoverQueryEquivalence(t *testing.T) {
 	ctx := context.Background()
 
 	// Seed edge-case entries:
-//   - img-a/img-b share sort_seq (tie broken by id DESC).
-//   - img-c has the highest sort_seq but is manually positioned first.
-//   - img-shared belongs to two collections.
-//   - img-gone is the cover of col-del and is then deleted.
+	//   - img-a/img-b share sort_seq (tie broken by id DESC).
+	//   - img-c has the highest sort_seq but is manually positioned first.
+	//   - img-shared belongs to two collections.
+	//   - img-gone is the cover of col-del and is then deleted.
 	err := d.WriteTx(ctx, func(conn *sql.Conn) error {
 		entries := []struct {
 			id, filename string

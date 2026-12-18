@@ -42,7 +42,7 @@ func BenchmarkDboptWriteTx(b *testing.B) {
 							_, err := conn.ExecContext(ctx, `
 								INSERT INTO gallery_entries (id, prompt, size, filename, created_at, favorite, sort_seq)
 								VALUES (?, 'bench write', '1024x1024', ?, '2026-05-18T12:00:00+00:00', 0, ?)`,
-									id, id+".png", n)
+								id, id+".png", n)
 							return err
 						}, db.WithMetricName("bench_write"))
 						if err != nil {
@@ -88,7 +88,7 @@ func BenchmarkDboptWriteCommitLatency(b *testing.B) {
 						_, err := conn.ExecContext(ctx, `
 							INSERT INTO gallery_entries (id, prompt, size, filename, created_at, favorite, sort_seq)
 							VALUES (?, 'bench commit', '1024x1024', ?, '2026-05-18T12:00:00+00:00', 0, ?)`,
-								id, id+".png", n)
+							id, id+".png", n)
 						return err
 					}, db.WithMetricName("bench_commit"))
 					if err != nil {
