@@ -20,6 +20,14 @@ var (
 	ErrCollectionAliasConflict = errors.New("A collection with this asset alias already exists")
 )
 
+// collectionSelectSQL lists collections with their image count and cover.
+// The cover is resolved once per collection through a LEFT JOIN whose ON
+// clause holds the correlated "top item by sort_seq/id" subquery; cover.id
+// and cover.filename are then read off the joined row. This replaces the
+// previous shape that ran the identical correlated subquery twice (once for
+// cover_image_id, once for cover_filename). The image count stays an
+// independent subquery. An empty collection yields NULL cover columns via
+// the LEFT JOIN, preserving the previous NULL cover semantics.
 const collectionSelectSQL = `
 	SELECT
 		c.id,
@@ -34,23 +42,17 @@ const collectionSelectSQL = `
 			FROM gallery_collection_items AS items
 			WHERE items.collection_id = c.id
 		) AS image_count,
-		(
-			SELECT e.id
-			FROM gallery_collection_items AS items
-			JOIN gallery_entries AS e ON e.id = items.image_id
-			WHERE items.collection_id = c.id
-			ORDER BY e.sort_seq DESC, e.id DESC
-			LIMIT 1
-		) AS cover_image_id,
-		(
-			SELECT e.filename
-			FROM gallery_collection_items AS items
-			JOIN gallery_entries AS e ON e.id = items.image_id
-			WHERE items.collection_id = c.id
-			ORDER BY e.sort_seq DESC, e.id DESC
-			LIMIT 1
-		) AS cover_filename
+		cover.id AS cover_image_id,
+		cover.filename AS cover_filename
 	FROM gallery_collections AS c
+	LEFT JOIN gallery_entries AS cover ON cover.id = (
+		SELECT e.id
+		FROM gallery_collection_items AS items
+		JOIN gallery_entries AS e ON e.id = items.image_id
+		WHERE items.collection_id = c.id
+		ORDER BY e.sort_seq DESC, e.id DESC
+		LIMIT 1
+	)
 `
 
 func scanCollection(scanner interface{ Scan(...any) error }) (galleryschema.GalleryCollection, error) {
