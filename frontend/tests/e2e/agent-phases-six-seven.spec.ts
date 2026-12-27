@@ -110,12 +110,18 @@ test('switching away from a running path does not cancel it or show its replay',
 test('search status, real citation positions, and safe Markdown survive reload and path changes', async ({ page }) => {
   await loadAgent(page, { agentScenario: 'search', settings: { ...settings, ai_assistant: { ...settings.ai_assistant, api_path: '/v1/responses', agent_web_search_enabled: true, agent_web_search_supported: true } } });
   await expect(page.getByTestId('agent-search-capability')).toContainText('enabled');
+  await expect(page.getByTestId('agent-allow-image-tools')).toHaveCount(0);
+  const turnRequest = page.waitForRequest((request) => /\/turns$/.test(new URL(request.url()).pathname) && request.method() === 'POST');
   await send(page, 'what is the capital?');
+  expect((await turnRequest).postDataJSON()).not.toHaveProperty('allow_image_tools');
   const markdown = page.getByTestId('agent-markdown');
   await expect(markdown.getByRole('heading', { name: 'Verified answer' })).toBeVisible();
   await expect(markdown.locator('table')).toBeVisible();
   await expect(markdown.locator('pre code')).toContainText('const city');
   await expect(markdown).toContainText('<script>window.agentUnsafe = true</script>');
+  await expect(markdown).toContainText('<img/src="x"/onerror="window.agentUnsafe = true">');
+  await expect(markdown.locator('img, [onerror]')).toHaveCount(0);
+  await page.waitForTimeout(100);
   expect(await page.evaluate(() => (window as Window & { agentUnsafe?: boolean }).agentUnsafe)).toBeUndefined();
   await expect(markdown.locator('a[href^="javascript:"]')).toHaveCount(0);
   await expect(markdown.getByRole('link', { name: '1', exact: true })).toHaveAttribute('href', 'https://example.org/paris');

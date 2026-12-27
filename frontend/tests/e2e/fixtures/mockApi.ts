@@ -124,6 +124,16 @@ type MockOptions = {
   nodeImageCancelReturnsCompleted?: boolean;
   /** How the mocked Agent answers a turn: a full reply, a failure, or a reply that never finishes. */
   agentScenario?: 'reply' | 'fail' | 'hold' | 'search';
+  /** Model ids the mocked assistant model list returns. */
+  assistantModels?: string[];
+  /** Per-call model lists, so a refresh can surface a model that was not there before. */
+  assistantModelsSequence?: string[][];
+  /** Force an error status (and code) for every model list request. */
+  assistantModelsStatus?: number;
+  assistantModelsErrorCode?: string;
+  assistantModelsDelayMs?: number;
+  /** Record the turn request bodies the mocked agent received. */
+  agentTurnRequests?: Record<string, unknown>[];
   agentConversations?: AgentConversationFixture[];
   agentShareState?: boolean;
 };
@@ -573,6 +583,7 @@ async function mockApi(page: Page, options: MockOptions = {}) {
     conversation.branchRevision ??= 0;
   }
   let agentIdSeq = 0;
+  let assistantModelCallIndex = 0;
   const agentScenario = options.agentScenario ?? 'reply';
 
   function agentNow() {
@@ -632,7 +643,7 @@ async function mockApi(page: Page, options: MockOptions = {}) {
       { event: 'block.upsert', data: { block: task('succeeded', 'completed') } }
     ];
     if (agentScenario === 'search') {
-      const text = '# Verified answer\n\n😀 Paris is the capital.\n\n| City | Country |\n| --- | --- |\n| Paris | France |\n\n```js\nconst city = "Paris";\n```\n\n<script>window.agentUnsafe = true</script>\n[unsafe](javascript:alert(1))';
+      const text = '# Verified answer\n\n😀 Paris is the capital.\n\n| City | Country |\n| --- | --- |\n| Paris | France |\n\n```js\nconst city = "Paris";\n```\n\n<script>window.agentUnsafe = true</script>\n[unsafe](javascript:alert(1))\n\nx <code><img/src="x"/onerror="window.agentUnsafe = true">';
       const end = Array.from(text.slice(0, text.indexOf('capital.') + 'capital.'.length)).length;
       events.splice(1, 3,
         { event: 'block.upsert', data: { block: { id: 's1', type: 'search', call_id: 'web-1', status: 'searching', action: 'search', queries: ['capital of France'], url: '' } } },
@@ -1058,6 +1069,35 @@ async function mockApi(page: Page, options: MockOptions = {}) {
             )
           } as typeof mockedSettings;
         }
+        if (body.prompt_optimizer) {
+          const optimizer = body.prompt_optimizer as Record<string, unknown>;
+          mockedSettings = {
+            ...mockedSettings,
+            prompt_optimizer: {
+              ...mockedSettings.prompt_optimizer,
+              ...(typeof optimizer.enabled === 'boolean' ? { enabled: optimizer.enabled } : {}),
+              ...(typeof optimizer.api_url === 'string' ? { api_url: optimizer.api_url } : {}),
+              ...(typeof optimizer.model === 'string' ? { model: optimizer.model } : {}),
+              ...(typeof optimizer.timeout_seconds === 'number' ? { timeout_seconds: optimizer.timeout_seconds } : {}),
+              ...(typeof optimizer.api_key === 'string'
+                ? { api_key_masked: '********', has_api_key: true, api_key_source: 'stored' }
+                : {})
+            }
+          } as typeof mockedSettings;
+        }
+        if (body.ai_assistant) {
+          const assistant = body.ai_assistant as Record<string, unknown>;
+          mockedSettings = {
+            ...mockedSettings,
+            ai_assistant: {
+              ...mockedSettings.ai_assistant,
+              ...(typeof assistant.enabled === 'boolean' ? { enabled: assistant.enabled } : {}),
+              ...(typeof assistant.vision_model === 'string' ? { vision_model: assistant.vision_model } : {}),
+              ...(typeof assistant.agent_enabled === 'boolean' ? { agent_enabled: assistant.agent_enabled } : {}),
+              ...(typeof assistant.agent_model === 'string' ? { agent_model: assistant.agent_model } : {})
+            }
+          } as typeof mockedSettings;
+        }
         if (typeof body.supports_mask === 'boolean') {
           mockedSettings = applyActivePresetFields({
             ...mockedSettings,
@@ -1390,6 +1430,30 @@ async function mockApi(page: Page, options: MockOptions = {}) {
           status_code: 200
         })
       );
+      return;
+    }
+    if (url.pathname === '/api/assistant/models' && request.method() === 'POST') {
+      if (options.assistantModelsDelayMs) {
+        await new Promise((resolve) => setTimeout(resolve, options.assistantModelsDelayMs));
+      }
+      if (options.assistantModelsStatus) {
+        await route.fulfill(
+          json(
+            {
+              status: 'error',
+              error_code: options.assistantModelsErrorCode || 'assistant_models_upstream_error',
+              detail: 'Model list unavailable'
+            },
+            options.assistantModelsStatus
+          )
+        );
+        return;
+      }
+      const sequence = options.assistantModelsSequence;
+      const models = sequence
+        ? sequence[Math.min(assistantModelCallIndex++, sequence.length - 1)]
+        : options.assistantModels ?? ['gpt-4o-mini', 'gpt-4o'];
+      await route.fulfill(json({ models }));
       return;
     }
     if (url.pathname === '/api/assistant/health' && request.method() === 'POST') {
@@ -2058,6 +2122,7 @@ async function mockApi(page: Page, options: MockOptions = {}) {
         return;
       }
       const body = JSON.parse(request.postData() || '{}');
+      options.agentTurnRequests?.push(body as Record<string, unknown>);
       const replay = conversation.turns.find((turn) => turn.clientTurnId === body.client_turn_id);
       if (replay) {
         await route.fulfill(json({ turn_id: replay.id, conversation_id: conversation.id, round_no: replay.roundNo, status: replay.status, user_message_id: conversation.messages.find((message) => message.turn_id === replay.id && message.role === 'user')?.id, assistant_message_id: conversation.messages.find((message) => message.turn_id === replay.id && message.role === 'assistant')?.id, replayed: true }, 202));

@@ -16,6 +16,7 @@ import type {
   SettingsInput,
   SettingsResponse
 } from '$lib/api/types/settings';
+import type { AssistantModelsRequest, AssistantModelsResponse } from '$lib/api/types/assistant';
 
 function jsonInit(method: string, body?: unknown): RequestInit {
   return {
@@ -97,6 +98,23 @@ export function probeAiAssistantHealth(body?: AIAssistantSettingsInput): Promise
       body: body ? JSON.stringify(body) : undefined
     },
     'checking AI Assistant health'
+  );
+}
+
+/**
+ * List the models the configured AI Assistant endpoint advertises.
+ *
+ * The browser only talks to the same-origin backend: the draft connection
+ * travels in a JSON body so a key never lands in a URL or a log.
+ */
+export function listAssistantModels(
+  body: AssistantModelsRequest = {},
+  signal?: AbortSignal
+): Promise<AssistantModelsResponse> {
+  return apiFetch<AssistantModelsResponse>(
+    '/api/assistant/models',
+    { ...jsonInit('POST', body), ...(signal ? { signal } : {}) },
+    'loading assistant models'
   );
 }
 

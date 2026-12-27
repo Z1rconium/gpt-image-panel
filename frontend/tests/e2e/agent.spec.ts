@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test';
-import { loadApp, settingsResponse, type MockOptions } from './fixtures/mockApi';
+import { baseGalleryImages, loadApp, settingsResponse, type MockOptions } from './fixtures/mockApi';
 
 const agentSettings = {
   ...settingsResponse,
@@ -133,6 +133,21 @@ test('attaching gallery images sends them with the message', async ({ page }) =>
   await expect(page.getByTestId('agent-message-user').getByRole('list', { name: 'Attached images' })).toBeVisible();
 });
 
+test('Agent attachment previews use local filenames instead of external thumbnail URLs', async ({ page }) => {
+  const galleryImages = baseGalleryImages.map((image, index) => index === 0
+    ? { ...image, thumbnail_url: 'https://tracker.example/pixel' }
+    : image);
+  await loadAgent(page, { galleryImages });
+
+  await page.getByRole('button', { name: 'Attach from gallery' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Attach gallery images' });
+  const preview = dialog.locator('img').first();
+  await expect(preview).toBeVisible();
+  await expect(preview).toHaveAttribute('src', '/api/thumb/img-1.png');
+  await expect(dialog.locator('img[src="https://tracker.example/pixel"]')).toHaveCount(0);
+  await expect(page.getByTestId('agent-view').locator('img[src="https://tracker.example/pixel"]')).toHaveCount(0);
+});
+
 test('a failed reply shows the error in the thread', async ({ page }) => {
   await loadAgent(page, { agentScenario: 'fail' });
   await sendMessage(page, 'anything');
@@ -217,4 +232,160 @@ test('Agent labels follow the language and the layout fits a phone', async ({ pa
 
   await page.getByRole('button', { name: '显示对话列表' }).click();
   await expect(page.getByRole('navigation', { name: '对话' })).toBeVisible();
+});
+
+function trackTurnModels(page: Page) {
+  const models: unknown[] = [];
+  page.on('request', (request) => {
+    if (/\/api\/agent\/conversations\/[^/]+\/turns$/.test(new URL(request.url()).pathname) && request.method() === 'POST') {
+      models.push(request.postDataJSON()?.model);
+    }
+  });
+  return models;
+}
+
+test('the turn model applies to one message and then follows settings again', async ({ page }) => {
+  const models = trackTurnModels(page);
+  let settingsSaves = 0;
+  page.on('request', (request) => {
+    if (new URL(request.url()).pathname === '/api/settings' && request.method() === 'POST') settingsSaves += 1;
+  });
+  await loadAgent(page, { assistantModels: ['model-c', 'model-b'] });
+
+  const select = page.getByLabel('Model for this turn');
+  await expect(select).toContainText('Follow settings');
+  // The list is lazy: focusing the picker is what loads it.
+  await expect(select).toBeEnabled();
+  await select.focus();
+  await expect(select.locator('option')).toHaveCount(3);
+
+  await select.selectOption('model-c');
+  await sendMessage(page, 'first message');
+  await expect(page.getByTestId('agent-message-assistant').first()).toBeVisible();
+  await expect.poll(() => models.length).toBe(1);
+  expect(models[0]).toBe('model-c');
+  // An accepted message spends the one-turn choice.
+  await expect(select).toHaveValue('');
+
+  await sendMessage(page, 'second message');
+  await expect.poll(() => models.length).toBe(2);
+  expect(models[1]).toBeUndefined();
+
+  // Neither message wrote back to the saved settings.
+  expect(settingsSaves).toBe(0);
+  await expect(select).toHaveValue('');
+});
+
+test('a failed model list still sends with the saved model', async ({ page }) => {
+  const models = trackTurnModels(page);
+  await loadAgent(page, { assistantModelsStatus: 502 });
+
+  const select = page.getByLabel('Model for this turn');
+  await expect(select).toBeEnabled();
+  await select.focus();
+  await expect(page.getByRole('alert').filter({ hasText: 'Model list unavailable; this turn follows settings.' })).toBeVisible();
+  await expect(select.locator('option')).toHaveCount(1);
+  await expect(page.getByTestId('agent-send')).toBeVisible();
+
+  await sendMessage(page, 'works without a list');
+  await expect.poll(() => models.length).toBe(1);
+  expect(models[0]).toBeUndefined();
+});
+
+test('regenerating ignores the pending turn model and follows settings', async ({ page }) => {
+  const models = trackTurnModels(page);
+  await loadAgent(page, { assistantModels: ['model-c'] });
+  await sendMessage(page, 'actual prompt');
+  await expect(page.getByTestId('agent-message-assistant').first()).toBeVisible();
+  await expect.poll(() => models.length).toBe(1);
+  expect(models[0]).toBeUndefined();
+
+  const select = page.getByLabel('Model for this turn');
+  await expect(select).toBeEnabled();
+  await select.focus();
+  await expect(select.locator('option', { hasText: 'model-c' })).toHaveCount(1);
+  await select.selectOption('model-c');
+
+  await page.getByRole('button', { name: 'Regenerate', exact: true }).click();
+  await expect.poll(() => models.length).toBe(2);
+  expect(models[1]).toBeUndefined();
+});
+
+test('switching conversation clears the pending turn model', async ({ page }) => {
+  await loadAgent(page, { assistantModels: ['model-c'] });
+  await sendMessage(page, 'first conversation');
+  await expect(page.getByTestId('agent-message-assistant').first()).toBeVisible();
+
+  const select = page.getByLabel('Model for this turn');
+  await expect(select).toBeEnabled();
+  await select.focus();
+  await expect(select.locator('option', { hasText: 'model-c' })).toHaveCount(1);
+  await select.selectOption('model-c');
+  await expect(select).toHaveValue('model-c');
+
+  await page.getByRole('navigation', { name: 'Conversations' }).getByRole('button', { name: 'New conversation' }).click();
+  await expect(select).toHaveValue('');
+});
+
+test('saving a new key at the same URL clears the pending model and reloads the list', async ({ page }) => {
+  const models = trackTurnModels(page);
+  await loadAgent(page, { assistantModelsSequence: [['old-model'], ['new-model']] });
+  const select = page.getByLabel('Model for this turn');
+  await select.focus();
+  await select.selectOption('old-model');
+  await page.getByRole('button', { name: 'Settings' }).click();
+  const drawer = page.getByRole('dialog', { name: 'Settings' });
+  const assistant = drawer.locator('section').filter({ has: page.getByRole('heading', { name: 'AI Assistant', exact: true }) });
+  await assistant.getByLabel(/^API key/).last().fill('demo-new-key');
+  const save = page.waitForRequest((req) => req.url().endsWith('/api/settings') && req.method() === 'POST');
+  await drawer.getByRole('button', { name: 'Save Preset' }).click();
+  expect((await save).postDataJSON().prompt_optimizer.api_key).toBe('demo-new-key');
+  await expect(drawer).toBeHidden();
+  await expect(select).toHaveValue('');
+  await sendMessage(page, 'follow the new settings');
+  await expect.poll(() => models.length).toBe(1);
+  expect(models[0]).toBeUndefined();
+  await expect(select).toBeEnabled();
+  await select.focus();
+  await expect(select.locator('option', { hasText: 'new-model' })).toHaveCount(1);
+  await expect(select.locator('option', { hasText: 'old-model' })).toHaveCount(0);
+});
+
+test('reopening the Agent picker checks the cache age and preserves a pending choice', async ({ page }) => {
+  const start = Date.now();
+  await page.clock.setFixedTime(start);
+  await loadAgent(page, { assistantModelsSequence: [['model-a'], ['model-b']] });
+  const select = page.getByLabel('Model for this turn');
+  await select.focus();
+  await select.selectOption('model-a');
+  await select.blur();
+  await select.focus();
+  await expect(select.locator('option', { hasText: 'model-b' })).toHaveCount(0);
+  await page.clock.setFixedTime(start + 61_000);
+  await select.blur();
+  await select.focus();
+  await expect(select.locator('option', { hasText: 'model-b' })).toHaveCount(1);
+  await expect(select).toHaveValue('model-a');
+});
+
+test('too many asset mentions block sending until the draft is corrected', async ({ page }) => {
+  const collections = Array.from({ length: 9 }, (_, i) => ({
+    id: `pack-${i}`, name: `Pack ${i}`, asset_alias: `pack${i}`, position: i, is_default: false,
+    created_at: '2026-01-01', updated_at: '2026-01-01'
+  }));
+  const models = trackTurnModels(page);
+  await loadAgent(page, { collections });
+  const composer = page.getByRole('combobox', { name: 'Message to the Agent' });
+  const draft = collections.map((item) => `@${item.asset_alias}`).join(' ');
+  await composer.fill(draft);
+  await expect(page.getByTestId('agent-attachment-limit')).toContainText('up to 8');
+  await expect(page.getByTestId('agent-send')).toBeDisabled();
+  await composer.press('Control+Enter');
+  await expect(composer).toHaveValue(draft);
+  expect(models).toHaveLength(0);
+  await composer.fill(draft.replace(' @pack8', ''));
+  await expect(page.getByTestId('agent-attachment-limit')).toBeHidden();
+  const sent = page.waitForRequest((req) => req.url().endsWith('/turns') && req.method() === 'POST');
+  await composer.press('Control+Enter');
+  expect((await sent).postDataJSON().attachments).toHaveLength(8);
 });

@@ -1,5 +1,14 @@
 <script lang="ts">
+  import { onDestroy } from 'svelte';
+  import { listAssistantModels } from '$lib/api/settings';
+  import {
+    createAssistantModelsController,
+    type AssistantModelsState,
+    type AssistantModelsConnection
+  } from '$lib/features/assistant/models';
+  import { MASKED_API_KEY_VALUE } from '$lib/features/settings/draft';
   import { t } from '$lib/i18n';
+  import AssistantModelPicker from './AssistantModelPicker.svelte';
 
   export let enabled = false;
   export let apiUrl = '';
@@ -17,6 +26,48 @@
   export let onNormalizeTimeout: () => void = () => {};
   export let onOpenSystemPrompt: () => void | Promise<void> = () => {};
   export let onCheck: () => void | Promise<void> = () => {};
+
+  // One list per open drawer: the three dropdowns share a single request and a
+  // single cache entry, and every model of the endpoint is offered for each
+  // field because the list carries no capability metadata.
+  const models = createAssistantModelsController((body, signal) => listAssistantModels(body, signal));
+  let modelsState: AssistantModelsState = models.getState();
+  const unsubscribeModels = models.subscribe((next) => {
+    modelsState = next;
+  });
+
+  // Signing off releases the draft list and cancels anything still in flight.
+  onDestroy(() => {
+    unsubscribeModels();
+    models.dispose();
+  });
+
+  // Any edit to the draft connection cancels the pending request and drops the
+  // cache, so a late answer for the old relay can never land.
+  let connectionSignature = `${apiUrl}\u0000${apiKey}`;
+  $: if (`${apiUrl}\u0000${apiKey}` !== connectionSignature) {
+    connectionSignature = `${apiUrl}\u0000${apiKey}`;
+    models.invalidate();
+  }
+
+  // The mask means "keep the saved credential"; a cleared field must reach the
+  // server as an explicit empty string instead of silently reusing it.
+  function draftConnection(): AssistantModelsConnection {
+    const trimmedKey = apiKey.trim();
+    return {
+      kind: 'draft',
+      apiUrl,
+      apiKey: trimmedKey === MASKED_API_KEY_VALUE ? null : apiKey.trim()
+    };
+  }
+
+  function openModels() {
+    void models.load(draftConnection());
+  }
+
+  function refreshModels() {
+    void models.load(draftConnection(), { force: true });
+  }
 </script>
 
 <section class="border-t border-stone-200 pt-4 dark:border-zinc-800">
@@ -41,25 +92,53 @@
       />
     </label>
 
-    <label class="block {enabled ? '' : 'cursor-not-allowed opacity-75'}">
-      <span class="mb-1.5 block text-xs font-medium text-stone-600 dark:text-zinc-400">{$t.settings.promptOptimizerModel}</span>
-      <input
-        bind:value={model}
-        disabled={!enabled}
-        class="control-focus w-full rounded-md border border-stone-300 bg-stone-50 px-3 py-2.5 font-mono text-sm text-stone-900 focus:border-emerald-500 disabled:cursor-not-allowed disabled:border-stone-200 disabled:bg-stone-100 disabled:text-stone-400 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100 dark:disabled:border-zinc-800 dark:disabled:bg-zinc-900 dark:disabled:text-zinc-600"
-        placeholder="gpt-4o-mini"
-      />
-    </label>
+    <div class="block {enabled ? '' : 'cursor-not-allowed opacity-75'}">
+      <label for="ai-assistant-model" class="mb-1.5 block text-xs font-medium text-stone-600 dark:text-zinc-400">{$t.settings.promptOptimizerModel}</label>
+      <div class="flex items-stretch gap-2">
+        <input
+          id="ai-assistant-model"
+          bind:value={model}
+          disabled={!enabled}
+          class="control-focus w-full rounded-md border border-stone-300 bg-stone-50 px-3 py-2.5 font-mono text-sm text-stone-900 focus:border-emerald-500 disabled:cursor-not-allowed disabled:border-stone-200 disabled:bg-stone-100 disabled:text-stone-400 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100 dark:disabled:border-zinc-800 dark:disabled:bg-zinc-900 dark:disabled:text-zinc-600"
+          placeholder="gpt-4o-mini"
+          aria-describedby="ai-assistant-models-hint"
+        />
+        <AssistantModelPicker
+          buttonId="ai-assistant-model-picker"
+          label={$t.settings.assistantModelPicker}
+          listLabel={$t.settings.promptOptimizerModel}
+          disabled={!enabled}
+          modelsState={modelsState}
+          onOpen={openModels}
+          onRefresh={refreshModels}
+          onSelect={(next) => (model = next)}
+        />
+      </div>
+      <span id="ai-assistant-models-hint" class="mt-1.5 block text-xs text-stone-500 dark:text-zinc-500">{$t.settings.assistantModelsHint}</span>
+    </div>
 
-    <label class="block {enabled ? '' : 'cursor-not-allowed opacity-75'}">
-      <span class="mb-1.5 block text-xs font-medium text-stone-600 dark:text-zinc-400">{$t.settings.aiAssistantVisionModel}</span>
-      <input
-        bind:value={visionModel}
-        disabled={!enabled}
-        class="control-focus w-full rounded-md border border-stone-300 bg-stone-50 px-3 py-2.5 font-mono text-sm text-stone-900 focus:border-emerald-500 disabled:cursor-not-allowed disabled:border-stone-200 disabled:bg-stone-100 disabled:text-stone-400 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100 dark:disabled:border-zinc-800 dark:disabled:bg-zinc-900 dark:disabled:text-zinc-600"
-        placeholder="gpt-4o-mini"
-      />
-    </label>
+    <div class="block {enabled ? '' : 'cursor-not-allowed opacity-75'}">
+      <label for="ai-assistant-vision-model" class="mb-1.5 block text-xs font-medium text-stone-600 dark:text-zinc-400">{$t.settings.aiAssistantVisionModel}</label>
+      <div class="flex items-stretch gap-2">
+        <input
+          id="ai-assistant-vision-model"
+          bind:value={visionModel}
+          disabled={!enabled}
+          class="control-focus w-full rounded-md border border-stone-300 bg-stone-50 px-3 py-2.5 font-mono text-sm text-stone-900 focus:border-emerald-500 disabled:cursor-not-allowed disabled:border-stone-200 disabled:bg-stone-100 disabled:text-stone-400 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100 dark:disabled:border-zinc-800 dark:disabled:bg-zinc-900 dark:disabled:text-zinc-600"
+          placeholder="gpt-4o-mini"
+        />
+        <AssistantModelPicker
+          buttonId="ai-assistant-vision-model-picker"
+          label={$t.settings.assistantVisionModelPicker}
+          listLabel={$t.settings.aiAssistantVisionModel}
+          disabled={!enabled}
+          modelsState={modelsState}
+          onOpen={openModels}
+          onRefresh={refreshModels}
+          onSelect={(next) => (visionModel = next)}
+        />
+      </div>
+    </div>
 
     <label class="block {enabled ? '' : 'cursor-not-allowed opacity-75'}">
       <span class="mb-1.5 block text-xs font-medium text-stone-600 dark:text-zinc-400">{$t.settings.promptOptimizerTimeout}</span>
@@ -109,10 +188,22 @@
       {#if !enabled}
         <p class="text-xs text-stone-500 dark:text-zinc-500">{$t.settings.agentRequiresAssistant}</p>
       {/if}
-      <label class="block {enabled ? '' : 'cursor-not-allowed opacity-75'}">
-        <span class="mb-1.5 block text-xs font-medium text-stone-600 dark:text-zinc-400">{$t.settings.agentModel}</span>
-        <input bind:value={agentModel} disabled={!enabled} class="control-focus w-full rounded-md border border-stone-300 bg-stone-50 px-3 py-2.5 font-mono text-sm text-stone-900 focus:border-emerald-500 disabled:cursor-not-allowed disabled:border-stone-200 disabled:bg-stone-100 disabled:text-stone-400 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100 dark:disabled:border-zinc-800 dark:disabled:bg-zinc-900 dark:disabled:text-zinc-600" placeholder={$t.settings.agentModelPlaceholder} />
-      </label>
+      <div class="block {enabled ? '' : 'cursor-not-allowed opacity-75'}">
+        <label for="ai-assistant-agent-model" class="mb-1.5 block text-xs font-medium text-stone-600 dark:text-zinc-400">{$t.settings.agentModel}</label>
+        <div class="flex items-stretch gap-2">
+          <input id="ai-assistant-agent-model" bind:value={agentModel} disabled={!enabled} class="control-focus w-full rounded-md border border-stone-300 bg-stone-50 px-3 py-2.5 font-mono text-sm text-stone-900 focus:border-emerald-500 disabled:cursor-not-allowed disabled:border-stone-200 disabled:bg-stone-100 disabled:text-stone-400 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100 dark:disabled:border-zinc-800 dark:disabled:bg-zinc-900 dark:disabled:text-zinc-600" placeholder={$t.settings.agentModelPlaceholder} />
+          <AssistantModelPicker
+            buttonId="ai-assistant-agent-model-picker"
+            label={$t.settings.assistantAgentModelPicker}
+            listLabel={$t.settings.agentModel}
+            disabled={!enabled}
+            modelsState={modelsState}
+            onOpen={openModels}
+            onRefresh={refreshModels}
+            onSelect={(next) => (agentModel = next)}
+          />
+        </div>
+      </div>
       <label class="block {enabled ? '' : 'cursor-not-allowed opacity-75'}">
         <span class="mb-1.5 block text-xs font-medium text-stone-600 dark:text-zinc-400">{$t.settings.agentMaxToolRounds}</span>
         <input bind:value={agentMaxToolRounds} disabled={!enabled} type="number" min="1" max="64" inputmode="numeric" class="control-focus w-full rounded-md border border-stone-300 bg-stone-50 px-3 py-2.5 font-mono text-sm text-stone-900 focus:border-emerald-500 disabled:cursor-not-allowed disabled:border-stone-200 disabled:bg-stone-100 disabled:text-stone-400 dark:border-zinc-700 dark:bg-zinc-950 dark:text-zinc-100 dark:disabled:border-zinc-800 dark:disabled:bg-zinc-900 dark:disabled:text-zinc-600" />

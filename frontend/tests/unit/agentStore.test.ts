@@ -23,7 +23,7 @@ vi.mock('$lib/stores/galleryCollections', () => ({ galleryCollectionsStore: {
 vi.mock('$lib/api/agent', () => api);
 vi.mock('$lib/utils/completionNotifications', () => ({ observeAgentTurn: vi.fn() }));
 
-import { agentStore } from '$lib/stores/agent';
+import { AGENT_MAX_ATTACHMENTS, agentStore, buildAgentAttachments } from '$lib/stores/agent';
 
 type Handlers = { onEvent: (event: AgentStreamEvent, id: number) => void; onError?: () => void };
 type Stream = { turnId: string; after: number; handlers: Handlers; close: ReturnType<typeof vi.fn> };
@@ -222,6 +222,65 @@ describe('agent store lifecycle', () => {
     expect(first.client_turn_id).toBe(second.client_turn_id);
     expect(second.allow_image_tools).toBe(true);
   });
+  it('omits the turn model by default and keys a new retry on a changed model', async () => {
+    api.createAgentConversation.mockResolvedValue(conversation('new'));
+    api.startAgentTurn.mockRejectedValueOnce(new TypeError('network')).mockResolvedValue({ turn_id: 't10', replayed: false });
+    api.getAgentConversation.mockResolvedValue(detail('new', []));
+    const base = {
+      text: 'draw',
+      attachmentIds: [],
+      imageParams: { size: 'auto', quality: 'auto', output_format: 'png' } as const
+    };
+    expect(await agentStore.send(base)).toBe(false);
+    expect(await agentStore.send({ ...base, model: 'model-c' })).toBe(true);
+    const [first, second] = api.startAgentTurn.mock.calls.map((call) => call[1]);
+    expect(first.model).toBeUndefined();
+    expect(second.model).toBe('model-c');
+    // A different model is a different submission, so it must not reuse the id.
+    expect(second.client_turn_id).not.toBe(first.client_turn_id);
+  });
+
+  it('keeps the same retry key while the turn model is unchanged', async () => {
+    api.createAgentConversation.mockResolvedValue(conversation('new'));
+    api.startAgentTurn.mockRejectedValueOnce(new TypeError('network')).mockResolvedValue({ turn_id: 't11', replayed: true });
+    api.getAgentConversation.mockResolvedValue(detail('new', []));
+    const input = {
+      text: 'draw',
+      model: 'model-c',
+      attachmentIds: [],
+      imageParams: { size: 'auto', quality: 'auto', output_format: 'png' } as const
+    };
+    expect(await agentStore.send(input)).toBe(false);
+    expect(await agentStore.send(input)).toBe(true);
+    const [first, second] = api.startAgentTurn.mock.calls.map((call) => call[1]);
+    expect(first.client_turn_id).toBe(second.client_turn_id);
+    expect(second.model).toBe('model-c');
+  });
+
+  it('rejects overflow without creating a conversation or dropping asset packs', async () => {
+    await agentStore.open(null);
+    const attachmentIds = Array.from({ length: AGENT_MAX_ATTACHMENTS - 1 }, (_, i) => `g${i}`);
+    const assetCollectionIds = ['pack1', 'pack2'];
+    expect(buildAgentAttachments(attachmentIds, assetCollectionIds)).toHaveLength(AGENT_MAX_ATTACHMENTS + 1);
+    const input = {
+      text: 'draw @pack1 @pack2',
+      attachmentIds, assetCollectionIds,
+      imageParams: { size: 'auto', quality: 'auto', output_format: 'png' } as const
+    };
+    expect(await agentStore.send(input)).toBe(false);
+    expect(get(agentStore).actionError).toContain(String(AGENT_MAX_ATTACHMENTS));
+    expect(api.createAgentConversation).not.toHaveBeenCalled();
+    expect(api.startAgentTurn).not.toHaveBeenCalled();
+
+    api.createAgentConversation.mockResolvedValue(conversation('new'));
+    api.startAgentTurn.mockResolvedValue({ turn_id: 't12', replayed: false });
+    api.getAgentConversation.mockResolvedValue(detail('new', []));
+    expect(await agentStore.send({ ...input, attachmentIds: attachmentIds.slice(1) })).toBe(true);
+    const sent = api.startAgentTurn.mock.calls[0][1].attachments;
+    expect(sent).toHaveLength(AGENT_MAX_ATTACHMENTS);
+    expect(sent.slice(-2)).toEqual(assetCollectionIds.map((collection_id) => ({ kind: 'asset', collection_id })));
+  });
+
   it('edits asset mentions using retained snapshots and expands only newly mentioned packs', async () => {
     collections.items = [{ id: 'kept', asset_alias: 'hero' }, { id: 'removed', asset_alias: 'old' }, { id: 'new', asset_alias: 'new' }];
     const user = message('u', 't', 'user', 1, { text: '@hero @old', blocks: [

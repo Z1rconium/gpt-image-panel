@@ -649,3 +649,126 @@ test('mapping prompt copies and sample extraction verifies the mapping', async (
   await expect(drawer).toContainText('job-1');
   await expect(drawer).toContainText('/jobs/job-1');
 });
+
+const MODEL_PICKER_LABELS = {
+  model: 'Choose the model from the endpoint model list',
+  vision: 'Choose the vision model from the endpoint model list',
+  agent: 'Choose the Agent model from the endpoint model list'
+} as const;
+
+function trackModelListRequests(page: import('@playwright/test').Page) {
+  const bodies: Record<string, unknown>[] = [];
+  page.on('request', (request) => {
+    if (new URL(request.url()).pathname === '/api/assistant/models' && request.method() === 'POST') {
+      bodies.push(request.postDataJSON() ?? {});
+    }
+  });
+  return bodies;
+}
+
+test('the three assistant model dropdowns share one request and only touch their own field', async ({ page }) => {
+  const bodies = trackModelListRequests(page);
+  await loadApp(page, { assistantModels: ['model-b', 'org/model-a'] });
+  await page.getByRole('button', { name: 'Settings' }).click();
+  const drawer = page.getByRole('dialog', { name: 'Settings' });
+
+  // The list is lazy: nothing is requested until a dropdown opens.
+  expect(bodies).toEqual([]);
+
+  await drawer.getByRole('button', { name: MODEL_PICKER_LABELS.model }).click();
+  await expect(drawer.getByRole('option', { name: 'model-b' })).toBeVisible();
+  await expect(drawer.getByRole('option', { name: 'org/model-a' })).toBeVisible();
+  expect(bodies).toHaveLength(1);
+  // The displayed mask becomes null so the server reuses the stored credential.
+  expect(bodies[0]).toEqual({ api_url: 'https://example.com/v1/chat/completions', api_key: null });
+
+  await drawer.getByRole('option', { name: 'model-b' }).click();
+  await expect(page.locator('#ai-assistant-model')).toHaveValue('model-b');
+
+  // The second dropdown reuses the shared list instead of asking again.
+  await drawer.getByRole('button', { name: MODEL_PICKER_LABELS.vision }).click();
+  await expect(drawer.getByRole('option', { name: 'org/model-a' })).toBeVisible();
+  expect(bodies).toHaveLength(1);
+  await drawer.getByRole('option', { name: 'org/model-a' }).click();
+  await expect(page.locator('#ai-assistant-vision-model')).toHaveValue('org/model-a');
+  await expect(page.locator('#ai-assistant-model')).toHaveValue('model-b');
+
+  // Search filters locally, and Escape closes without touching the bound value.
+  await page.locator('#ai-assistant-agent-model').fill('manual-model-c');
+  await drawer.getByRole('button', { name: MODEL_PICKER_LABELS.agent }).click();
+  const search = drawer.getByRole('combobox', { name: 'Search models' });
+  await search.fill('org');
+  await expect(drawer.getByRole('option', { name: 'org/model-a' })).toBeVisible();
+  await expect(drawer.getByRole('option', { name: 'model-b' })).toHaveCount(0);
+  await search.press('Escape');
+  await expect(drawer.getByRole('option', { name: 'org/model-a' })).toHaveCount(0);
+  await expect(page.locator('#ai-assistant-agent-model')).toHaveValue('manual-model-c');
+  expect(bodies).toHaveLength(1);
+
+  // A manual id outside the list still saves.
+  const saveRequest = page.waitForRequest(
+    (request) => new URL(request.url()).pathname === '/api/settings' && request.method() === 'POST'
+  );
+  await drawer.getByRole('button', { name: 'Save Preset' }).click();
+  const body = (await saveRequest).postDataJSON();
+  expect(body.prompt_optimizer).toMatchObject({ model: 'model-b' });
+  expect(body.ai_assistant).toMatchObject({ vision_model: 'org/model-a', agent_model: 'manual-model-c' });
+
+  // A successful save closes the drawer; reopening shows the stored values.
+  await expect(drawer).toHaveCount(0);
+  await page.getByRole('button', { name: 'Settings' }).click();
+  const reopened = page.getByRole('dialog', { name: 'Settings' });
+  await expect(page.locator('#ai-assistant-model')).toHaveValue('model-b');
+  await expect(page.locator('#ai-assistant-vision-model')).toHaveValue('org/model-a');
+  await expect(page.locator('#ai-assistant-agent-model')).toHaveValue('manual-model-c');
+  expect(bodies).toHaveLength(1);
+  await expect(reopened.getByRole('button', { name: MODEL_PICKER_LABELS.model })).toBeVisible();
+});
+
+test('refreshing the assistant model list surfaces a relay model added after the first load', async ({ page }) => {
+  const bodies = trackModelListRequests(page);
+  await loadApp(page, { assistantModelsSequence: [['model-b'], ['model-b', 'model-c']] });
+  await page.getByRole('button', { name: 'Settings' }).click();
+  const drawer = page.getByRole('dialog', { name: 'Settings' });
+
+  await drawer.getByRole('button', { name: MODEL_PICKER_LABELS.model }).click();
+  await expect(drawer.getByRole('option', { name: 'model-b' })).toBeVisible();
+  await expect(drawer.getByRole('option', { name: 'model-c' })).toHaveCount(0);
+
+  await drawer.getByRole('button', { name: 'Refresh model list' }).click();
+  await expect(drawer.getByRole('option', { name: 'model-c' })).toBeVisible();
+  expect(bodies).toHaveLength(2);
+});
+
+test('an assistant model list failure keeps the field editable and reports the reason', async ({ page }) => {
+  await loadApp(page, { assistantModelsStatus: 502, assistantModelsErrorCode: 'assistant_models_unauthorized' });
+  await page.getByRole('button', { name: 'Settings' }).click();
+  const drawer = page.getByRole('dialog', { name: 'Settings' });
+
+  await drawer.getByRole('button', { name: MODEL_PICKER_LABELS.model }).click();
+  await expect(drawer.getByRole('alert')).toContainText('The endpoint rejected this API key for its model list.');
+  await expect(drawer.getByRole('button', { name: 'Retry' })).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(drawer.getByRole('alert')).toHaveCount(0);
+
+  await page.locator('#ai-assistant-model').fill('manual-model-d');
+  await expect(page.locator('#ai-assistant-model')).toHaveValue('manual-model-d');
+});
+
+test('editing the assistant endpoint asks the new relay for its own list', async ({ page }) => {
+  const bodies = trackModelListRequests(page);
+  await loadApp(page, { assistantModels: ['model-b'] });
+  await page.getByRole('button', { name: 'Settings' }).click();
+  const drawer = page.getByRole('dialog', { name: 'Settings' });
+
+  await drawer.getByRole('button', { name: MODEL_PICKER_LABELS.model }).click();
+  await expect(drawer.getByRole('option', { name: 'model-b' })).toBeVisible();
+  expect(bodies).toHaveLength(1);
+  await page.keyboard.press('Escape');
+
+  const assistantSection = drawer.locator('section').filter({ hasText: 'AI Assistant' });
+  await assistantSection.getByLabel('Endpoint URL').fill('https://relay.example/v1');
+  await drawer.getByRole('button', { name: MODEL_PICKER_LABELS.model }).click();
+  await expect.poll(() => bodies.length).toBe(2);
+  expect(bodies[1]).toEqual({ api_url: 'https://relay.example/v1', api_key: null });
+});

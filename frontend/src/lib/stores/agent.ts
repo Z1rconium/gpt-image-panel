@@ -15,6 +15,7 @@ import type {
   AgentConversationDetail,
   AgentImageParams,
   AgentMessage,
+  AgentTurnRequest,
   AgentTurnStatusResponse
 } from '$lib/api/types/agent';
 import { t } from '$lib/i18n';
@@ -45,6 +46,8 @@ const CANCEL_POLL_ATTEMPTS = 10;
 
 export type AgentSendInput = {
   text: string;
+  /** Per-turn model override; omitted means "follow settings". */
+  model?: string;
   action?: 'continue' | 'edit' | 'regenerate';
   sourceTurnId?: string;
   attachmentIds: string[];
@@ -52,6 +55,14 @@ export type AgentSendInput = {
   imageParams: AgentImageParams;
   allowImageTools?: boolean;
 };
+
+export function buildAgentAttachments(attachmentIds: string[], assetCollectionIds: string[] = []): AgentTurnRequest['attachments'] {
+  const combined: AgentTurnRequest['attachments'] = [
+    ...attachmentIds.map((imageId) => ({ kind: 'gallery' as const, image_id: imageId })),
+    ...assetCollectionIds.map((collectionId) => ({ kind: 'asset' as const, collection_id: collectionId }))
+  ];
+  return combined;
+}
 
 export function newClientTurnId(): string {
   if (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function') return crypto.randomUUID();
@@ -245,6 +256,7 @@ function createAgentStore() {
       detailController?.abort();
       update((current) => ({
         ...current,
+        viewEpoch: current.viewEpoch + 1,
         activeId: null,
         branches: [], selectedTurnId: null, branchRevision: 0,
         messages: [],
@@ -262,6 +274,7 @@ function createAgentStore() {
     if (switching) recoverAttempts = 0;
     update((current) => ({
       ...current,
+      viewEpoch: current.viewEpoch + 1,
       activeId: conversationId,
       detailLoading: true,
       detailError: null,
@@ -312,6 +325,11 @@ function createAgentStore() {
   async function send(input: AgentSendInput): Promise<boolean> {
     const text = input.text.trim();
     if (!text || state.sending || state.activeTurnId) return false;
+    const attachments = buildAgentAttachments(input.attachmentIds, input.assetCollectionIds);
+    if (attachments.length > AGENT_MAX_ATTACHMENTS) {
+      update((current) => ({ ...current, actionError: get(t).agent.attachmentOverflow(AGENT_MAX_ATTACHMENTS) }));
+      return false;
+    }
     update((current) => ({ ...current, sending: true, actionError: null }));
     try {
       let conversationId = state.activeId;
@@ -337,8 +355,9 @@ function createAgentStore() {
         action: input.action ?? 'continue',
         source_turn_id: input.sourceTurnId,
         branch_revision: pendingSubmission.revision,
-        attachments: [...input.attachmentIds.slice(0, AGENT_MAX_ATTACHMENTS).map((imageId) => ({ kind: 'gallery' as const, image_id: imageId })), ...(input.assetCollectionIds ?? []).map((id) => ({ kind: 'asset' as const, collection_id: id }))],
+        attachments,
         image_params: input.imageParams,
+        ...(input.model && input.model.trim() ? { model: input.model.trim() } : {}),
         ...(input.allowImageTools === undefined ? {} : { allow_image_tools: input.allowImageTools })
       });
       pendingSubmission = null;

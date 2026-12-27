@@ -128,6 +128,8 @@ export type AgentImageParams = {
 
 export type AgentTurnRequest = {
   client_turn_id: string;
+  // Optional per-turn model override. Omitted follows the saved Agent settings.
+  model?: string;
   action?: 'continue' | 'edit' | 'regenerate';
   source_turn_id?: string;
   branch_revision?: number;

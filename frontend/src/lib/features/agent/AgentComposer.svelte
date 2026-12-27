@@ -1,13 +1,15 @@
 <script lang="ts">
-  import { tick } from 'svelte';
+  import { onMount, tick } from 'svelte';
   import type { AgentImageParams, AgentImageRef } from '$lib/api/types/agent';
+  import { type AssistantModelsState } from '$lib/features/assistant/models';
+  import { agentAssistantModels } from '$lib/stores/assistantModels';
   import type { GalleryEntry } from '$lib/api/types/gallery';
   import { t } from '$lib/i18n';
   import { galleryCollectionsStore } from '$lib/stores/galleryCollections';
   import { settingsStore } from '$lib/stores/settings';
   import { AGENT_MAX_ATTACHMENTS, type AgentSendInput } from '$lib/stores/agent';
   import { applyMention, filterAssetOptions, filterMentionOptions, findMentionQuery, mentionedAssetPacks } from '$lib/utils/agentRefs';
-  import { previewMediaUrl } from '$lib/utils/format';
+  import { thumbnailUrl } from '$lib/utils/format';
   import AgentAttachDialog from './AgentAttachDialog.svelte';
 
   let {
@@ -16,6 +18,7 @@
     gallerySelectedIds,
     turnActive = false,
     sending = false,
+    contextKey = 'new',
     cancelling = false,
     error = null,
     onSend,
@@ -27,6 +30,8 @@
     gallerySelectedIds: string[];
     turnActive?: boolean;
     sending?: boolean;
+    /** Changes whenever the conversation, branch, or assistant connection changes. */
+    contextKey?: string;
     cancelling?: boolean;
     error?: string | null;
     onSend: (input: AgentSendInput) => Promise<boolean>;
@@ -63,8 +68,15 @@
   let params = $state<AgentImageParams>(loadParams());
   let activeIndex = $state(0);
   let dismissedAt = $state<number | null>(null);
-  // Per-turn capability; with web search on, the server default is discuss/search only.
-  let allowImageTools = $state(false);
+  // The one-turn model choice lives here and never reaches the saved settings.
+  let selectedModel = $state('');
+  let modelsState = $state<AssistantModelsState>(agentAssistantModels.getState());
+
+  onMount(() => agentAssistantModels.subscribe((next) => {
+    // A saved key can change without changing the displayed URL or mask.
+    if (next.status === 'idle') selectedModel = '';
+    modelsState = next;
+  }));
 
   $effect(() => { void galleryCollectionsStore.load().catch(() => {}); });
   const assetPacks = $derived($galleryCollectionsStore.collections.filter((item) => item.asset_alias));
@@ -77,8 +89,44 @@
     !$settingsStore.settings?.ai_assistant.agent_web_search_supported ||
     $settingsStore.settings?.ai_assistant.api_path !== '/v1/responses'
   ));
-  const canSend = $derived(text.trim().length > 0 && !turnActive && !sending && !searchUnavailable);
+  const attachmentCount = $derived(attachments.length + mentionedAssets.length);
+  const tooManyAttachments = $derived(attachmentCount > AGENT_MAX_ATTACHMENTS);
+  const canSend = $derived(!tooManyAttachments && text.trim().length > 0 && !turnActive && !sending && !searchUnavailable);
   const activeOptionId = $derived(listOpen ? `agent-mention-option-${activeIndex}` : undefined);
+  const settingsModel = $derived(
+    $settingsStore.settings?.ai_assistant?.agent_model?.trim() ||
+      $settingsStore.settings?.prompt_optimizer?.model?.trim() ||
+      ''
+  );
+  const followModelLabel = $derived(
+    settingsModel ? $t.agent.turnModelFollowWith(settingsModel) : $t.agent.turnModelFollow
+  );
+  const modelChoiceLocked = $derived(turnActive || sending);
+  // Keeping an already chosen id visible after a refresh drops it from the list
+  // means the user never silently sends with a different model.
+  const extraSelectedModel = $derived(
+    selectedModel && modelsState.status !== 'idle' && !modelsState.models.includes(selectedModel)
+      ? selectedModel
+      : ''
+  );
+  const connectionKey = $derived($settingsStore.settings?.prompt_optimizer?.api_url ?? '');
+
+  // A new conversation, branch, or assistant connection cannot inherit the
+  // one-turn choice.
+  $effect(() => {
+    void contextKey;
+    void connectionKey;
+    selectedModel = '';
+  });
+
+  function loadModels() {
+    // The controller coalesces focus/pointer events and checks the cache age.
+    void agentAssistantModels.load({ kind: 'saved' });
+  }
+
+  function refreshModels() {
+    void agentAssistantModels.load({ kind: 'saved' }, { force: true });
+  }
 
   $effect(() => {
     // Keep the highlighted option inside the shrinking or growing list.
@@ -118,16 +166,18 @@
     if (!canSend) return;
     const input: AgentSendInput = {
       text,
+      ...(selectedModel ? { model: selectedModel } : {}),
       attachmentIds: attachments.map((entry) => entry.id),
       assetCollectionIds: mentionedAssets.map((item) => item.id),
-      imageParams: { ...params },
-      ...(searchEnabled ? { allowImageTools } : {})
+      imageParams: { ...params }
     };
     const ok = await onSend(input);
     if (ok) {
+      // Accepted or replayed: the one-turn choice is spent.
       text = '';
       attachments = [];
       caret = 0;
+      selectedModel = '';
     }
   }
 
@@ -165,7 +215,6 @@
   function confirmAttachments(entries: GalleryEntry[]) {
     const merged = [...attachments];
     for (const entry of entries) {
-      if (merged.length >= AGENT_MAX_ATTACHMENTS) break;
       if (!merged.some((item) => item.id === entry.id)) merged.push(entry);
     }
     attachments = merged;
@@ -189,13 +238,6 @@
     <p class="text-xs text-stone-500 dark:text-zinc-400" role={searchUnavailable ? 'alert' : 'status'} data-testid="agent-search-capability">
       {searchUnavailable ? $t.agent.searchUnavailable : $t.agent.searchEnabled}
     </p>
-    <label class="flex items-start gap-2 text-xs text-stone-600 dark:text-zinc-300">
-      <input type="checkbox" class="mt-0.5" bind:checked={allowImageTools} data-testid="agent-allow-image-tools" />
-      <span>
-        {$t.agent.allowImageTools}
-        <span class="block text-stone-500 dark:text-zinc-400">{$t.agent.allowImageToolsHint}</span>
-      </span>
-    </label>
   {/if}
   {#if error}
     <div class="status-error flex items-start justify-between gap-3 px-3 py-2 text-sm" role="alert" data-testid="agent-error">
@@ -204,6 +246,11 @@
     </div>
   {/if}
 
+  {#if tooManyAttachments}
+    <p class="text-sm text-red-700 dark:text-red-300" role="alert" data-testid="agent-attachment-limit">
+      {$t.agent.attachmentOverflow(AGENT_MAX_ATTACHMENTS)}
+    </p>
+  {/if}
   {#if mentionedAssets.length}
     <ul class="flex flex-wrap gap-2" aria-label="Asset packs">
       {#each mentionedAssets as asset (asset.id)}
@@ -215,7 +262,7 @@
     <ul class="flex flex-wrap gap-2" aria-label={$t.agent.attachments}>
       {#each attachments as entry (entry.id)}
         <li class="relative w-14">
-          <img src={previewMediaUrl(entry)} alt="" class="aspect-square w-full rounded-md border border-stone-300 object-cover dark:border-zinc-700" />
+          <img src={thumbnailUrl(entry.filename || '')} alt="" class="aspect-square w-full rounded-md border border-stone-300 object-cover dark:border-zinc-700" />
           <button
             type="button"
             class="control-focus absolute -right-2 -top-2 flex h-6 w-6 items-center justify-center rounded-full border border-stone-300 bg-white text-xs text-stone-700 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
@@ -281,7 +328,7 @@
             {#if option.kind === 'asset'}
               <span class="min-w-0"><span class="block font-medium">{option.item.name}</span><span class="block font-mono text-xs">@{option.item.asset_alias}</span></span>
             {:else}
-              {#if option.item.filename}<img src={previewMediaUrl({ filename: option.item.filename })} alt="" class="h-9 w-9 rounded-sm object-cover" />{/if}
+              {#if option.item.filename}<img src={thumbnailUrl(option.item.filename)} alt="" class="h-9 w-9 rounded-sm object-cover" />{/if}
               <span class="min-w-0"><span class="block font-medium">{optionLabel(option.item)}</span><span class="block font-mono text-xs">@{option.item.ref_label}</span></span>
             {/if}
           </li>
@@ -292,10 +339,46 @@
 
   <div class="flex flex-wrap items-center justify-between gap-2">
     <div class="flex flex-wrap items-center gap-2">
+      <div class="flex min-w-0 items-center gap-1.5" data-testid="agent-turn-model">
+        <label for="agent-turn-model" class="shrink-0 text-xs font-medium text-stone-600 dark:text-zinc-400">
+          {$t.agent.turnModel}
+        </label>
+        <select
+          id="agent-turn-model"
+          bind:value={selectedModel}
+          class="ui-field max-w-[11rem] min-w-0 px-2 py-1 font-mono text-xs"
+          aria-describedby="agent-turn-model-state"
+          disabled={modelChoiceLocked}
+          onfocus={loadModels}
+          onpointerdown={loadModels}
+          onkeydown={(event) => {
+            if ([' ', 'Enter', 'ArrowDown', 'ArrowUp', 'F4'].includes(event.key)) loadModels();
+          }}
+        >
+          <option value="">{followModelLabel}</option>
+          {#if extraSelectedModel}
+            <option value={extraSelectedModel}>{extraSelectedModel}</option>
+          {/if}
+          {#each modelsState.models as model (model)}
+            <option value={model}>{model}</option>
+          {/each}
+        </select>
+        <button
+          type="button"
+          class="control-focus shrink-0 rounded-md border border-stone-300 px-2 py-1 text-xs text-stone-700 hover:bg-stone-100 disabled:cursor-not-allowed disabled:text-stone-400 dark:border-zinc-700 dark:text-zinc-200 dark:hover:bg-zinc-800 dark:disabled:text-zinc-600"
+          title={$t.agent.turnModelRefresh}
+          aria-label={$t.agent.turnModelRefresh}
+          data-testid="agent-turn-model-refresh"
+          disabled={modelChoiceLocked}
+          onclick={refreshModels}
+        >
+          <span aria-hidden="true">⟳</span>
+        </button>
+      </div>
       <button
         type="button"
         class="ui-button-secondary"
-        disabled={attachments.length >= AGENT_MAX_ATTACHMENTS}
+        disabled={attachmentCount >= AGENT_MAX_ATTACHMENTS}
         onclick={() => (attachOpen = true)}
       >
         {$t.agent.attach}
@@ -341,6 +424,23 @@
       </button>
     {/if}
   </div>
+  {#if modelsState.status === 'loading'}
+    <p id="agent-turn-model-state" class="text-xs text-stone-500 dark:text-zinc-500" role="status">
+      {$t.agent.turnModelLoading}
+    </p>
+  {:else if modelsState.status === 'error'}
+    <p id="agent-turn-model-state" class="text-xs text-amber-700 dark:text-amber-300" role="alert">
+      {$t.agent.turnModelUnavailable}
+    </p>
+  {:else if modelsState.status === 'ready' && modelsState.models.length === 0}
+    <p id="agent-turn-model-state" class="text-xs text-stone-500 dark:text-zinc-500" role="status">
+      {$t.agent.turnModelEmpty}
+    </p>
+  {:else}
+    <p id="agent-turn-model-state" class="text-xs text-stone-500 dark:text-zinc-500" role="status">
+      {$t.agent.turnModelHint}
+    </p>
+  {/if}
   <p id="agent-send-hint" class="text-xs text-stone-500 dark:text-zinc-500">{$t.agent.sendHint}</p>
 </form>
 
@@ -348,7 +448,7 @@
   open={attachOpen}
   images={galleryImages.filter((image) => !/\.(svg|gif)$/i.test(image.filename))}
   preselectedIds={gallerySelectedIds}
-  max={AGENT_MAX_ATTACHMENTS - attachments.length}
+  max={Math.max(0, AGENT_MAX_ATTACHMENTS - attachmentCount)}
   onConfirm={confirmAttachments}
   onClose={() => (attachOpen = false)}
 />

@@ -32,6 +32,12 @@ export type AgentState = {
   actionError: string | null;
   /** Short status text for the screen-reader live region; never the reply itself. */
   announcement: string;
+  /**
+   * Bumped only when the user opens a conversation, starts a new one, or
+   * switches branch - never when a send auto-creates the conversation, so the
+   * composer can keep its one-turn model choice across a failed first send.
+   */
+  viewEpoch: number;
 };
 
 export const initialAgentState: AgentState = {
@@ -51,7 +57,8 @@ export const initialAgentState: AgentState = {
   sending: false,
   cancelling: false,
   actionError: null,
-  announcement: ''
+  announcement: '',
+  viewEpoch: 0
 };
 
 export type TerminalEventName = 'turn.completed' | 'turn.failed' | 'turn.cancelled';

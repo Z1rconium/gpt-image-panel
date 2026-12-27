@@ -16,6 +16,27 @@ function gallerySearchBody(request: Request) {
   return request.postDataJSON() as Record<string, unknown>;
 }
 
+test('general gallery external thumbnails remain allowed by the CSP', async ({ page }) => {
+  const galleryImages = baseGalleryImages.map((image, index) => index === 0
+    ? { ...image, thumbnail_url: 'https://tracker.example/pixel' }
+    : image);
+  await mockApi(page, { galleryImages });
+  // Register after mockApi: its catch-all route calls route.continue(), which
+  // would otherwise bypass this image mock and attempt real DNS.
+  await page.route('https://tracker.example/pixel', async (route) => {
+    await route.fulfill({ status: 200, contentType: 'image/png', body: PNG_BYTES });
+  });
+  const externalResponse = page.waitForResponse((response) => response.url() === 'https://tracker.example/pixel', { timeout: 5000 });
+  await page.goto('/');
+  await expect(page.getByRole('heading', { name: 'Prompt', exact: true })).toBeVisible({ timeout: 15_000 });
+
+  const preview = page.locator('.gallery-card').first().locator('img').first();
+  await expect(preview).toHaveAttribute('src', 'https://tracker.example/pixel');
+  await preview.scrollIntoViewIfNeeded();
+  expect((await externalResponse).status()).toBe(200);
+  await expect.poll(() => preview.evaluate((image: HTMLImageElement) => image.complete && image.naturalWidth > 0)).toBe(true);
+});
+
 test('generation, gallery edit source, batch favorite, and lightbox flows work with mocked API', async ({ page }) => {
   await loadApp(page);
 

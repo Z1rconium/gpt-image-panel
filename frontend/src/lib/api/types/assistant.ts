@@ -175,3 +175,14 @@ export type AssistantGalleryBatchJobStatus = {
   error?: string | null;
 };
 
+
+// A model list query. Omitted fields reuse the saved AI Assistant connection;
+// an explicit empty string reports missing configuration instead.
+export type AssistantModelsRequest = {
+  api_url?: string | null;
+  api_key?: string | null;
+};
+
+export type AssistantModelsResponse = {
+  models: string[];
+};

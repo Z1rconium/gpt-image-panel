@@ -150,6 +150,7 @@
         onRetry={() => void agentStore.open($agentStore.activeId)}
       />
       <AgentComposer
+        contextKey={String($agentStore.viewEpoch)}
         imageRefs={$agentStore.imageRefs}
         {galleryImages}
         {gallerySelectedIds}

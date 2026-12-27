@@ -22,6 +22,7 @@ import type {
   SettingsResponse
 } from '$lib/api/types/settings';
 import { t } from '$lib/i18n';
+import { invalidateAgentAssistantModels } from '$lib/stores/assistantModels';
 import { confirmStore } from '$lib/stores/confirm';
 import type { ToastVariant } from '$lib/stores/ui';
 
@@ -161,6 +162,7 @@ export function createSettingsStore(ports: Partial<SettingsStorePorts> = {}) {
 
   async function loadSettings() {
     const settings = await resolved.fetchSettings();
+    invalidateAgentAssistantModels();
     update((current) => ({ ...current, settings }));
   }
 
@@ -178,6 +180,9 @@ export function createSettingsStore(ports: Partial<SettingsStorePorts> = {}) {
     try {
       const settings = await resolved.saveSettings(body);
       update((current) => ({ ...current, settings }));
+      // The stored credential can change while both values still render as a
+      // mask, so the Agent model list must not survive a save.
+      invalidateAgentAssistantModels();
       clearDerivedHealth();
       showToast(get(t).messages.presetSaved);
       return true;
