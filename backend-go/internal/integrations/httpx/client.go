@@ -125,7 +125,7 @@ type clientEntry struct {
 // so a stale-spec transport is rebuilt exactly once per config change while
 // disableRedirects variants keep sharing it.
 type transportEntry struct {
-	tr   *http.Transport
+	tr   *SafeTransport
 	spec poolSpec
 }
 
@@ -475,9 +475,9 @@ func (p *ClientPool) Get(timeoutKind, socks5Proxy string, disableRedirects bool)
 		return entry.client, nil
 	}
 
-	var retired []*http.Transport
+	var retired []*SafeTransport
 	trEntry, ok := p.trKeys[tKey]
-	var tr *http.Transport
+	var tr *SafeTransport
 	if ok && trEntry.spec != want {
 		// The cached transport was built for a different spec: rebuild it
 		// and retire the old one after unlocking. In-flight requests keep
@@ -545,7 +545,7 @@ func (p *ClientPool) Get(timeoutKind, socks5Proxy string, disableRedirects bool)
 // Close closes idle connections on all pooled transports.
 func (p *ClientPool) Close() {
 	p.mu.Lock()
-	transports := make([]*http.Transport, 0, len(p.trKeys))
+	transports := make([]*SafeTransport, 0, len(p.trKeys))
 	for _, trEntry := range p.trKeys {
 		transports = append(transports, trEntry.tr)
 	}

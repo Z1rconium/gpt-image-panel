@@ -89,6 +89,11 @@ func TestStreamSSEParsesEventsAndStopsOnDone(t *testing.T) {
 		t.Fatalf("unexpected StreamSSE output: got=%+v err=%v", got, err)
 	}
 
+	err = StreamSSE(context.Background(), strings.NewReader("data: {not-json}\n\n"), 1024, 512, "Agent", "", func(map[string]any) error { return nil })
+	if err == nil || !strings.Contains(err.Error(), "malformed JSON") {
+		t.Fatalf("expected malformed JSON to fail closed, got %v", err)
+	}
+
 	// Exceeding byte limit surfaces *Error
 	big := fmt.Sprintf("data: {\"x\":%q}\n\n", strings.Repeat("z", 200))
 	err = StreamSSE(context.Background(), strings.NewReader(big), 50, 512, "Agent", "", func(map[string]any) error { return nil })

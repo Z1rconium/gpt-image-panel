@@ -125,7 +125,9 @@ func StreamSSE(
 		}
 		var evObj map[string]any
 		if uErr := json.Unmarshal([]byte(payloadStr), &evObj); uErr != nil || evObj == nil {
-			return false, nil
+			// Agent tool execution depends on a trustworthy terminal frame. Silently
+			// skipping malformed data could hide contradictory status or tool payloads.
+			return false, fmt.Errorf("%s stream returned malformed JSON", label)
 		}
 		if err := onEvent(evObj); err != nil {
 			return false, err

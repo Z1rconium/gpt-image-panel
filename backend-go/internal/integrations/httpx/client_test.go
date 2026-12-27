@@ -124,10 +124,11 @@ func TestClientPoolWithTestOriginsAdapter(t *testing.T) {
 }
 
 type testSOCKS5Proxy struct {
-	addr   string
-	url    string
-	dials  atomic.Int64
-	active atomic.Int64
+	addr    string
+	url     string
+	dials   atomic.Int64
+	active  atomic.Int64
+	targets chan string
 }
 
 func startTestSOCKS5Proxy(tb testing.TB) *testSOCKS5Proxy {
@@ -137,8 +138,9 @@ func startTestSOCKS5Proxy(tb testing.TB) *testSOCKS5Proxy {
 		tb.Fatalf("listen socks5 test proxy: %v", err)
 	}
 	p := &testSOCKS5Proxy{
-		addr: ln.Addr().String(),
-		url:  "socks5://" + ln.Addr().String(),
+		addr:    ln.Addr().String(),
+		url:     "socks5://" + ln.Addr().String(),
+		targets: make(chan string, 32),
 	}
 
 	var mu sync.Mutex
@@ -231,6 +233,10 @@ func startTestSOCKS5Proxy(tb testing.TB) *testSOCKS5Proxy {
 				}
 				port := binary.BigEndian.Uint16(portBuf[:])
 				targetAddr := net.JoinHostPort(host, strconv.Itoa(int(port)))
+				select {
+				case p.targets <- targetAddr:
+				default:
+				}
 
 				targetConn, err := net.DialTimeout("tcp", targetAddr, 5*time.Second)
 				if err != nil {
@@ -689,18 +695,18 @@ func TestClientPoolDNSValidationCacheSingleflightAndTTL(t *testing.T) {
 		t.Fatalf("expected private IP not to be cached, got err=%v", err)
 	}
 
-	// Lookup errors are NOT cached (validators degrade lookup error to empty list, then next lookup sees updated IP).
+	// Lookup errors fail closed and are NOT cached; the next lookup can use a recovered answer.
 	mode.Store(2)
 	beforeErrLookups := lookups.Load()
-	if _, err := pool.PrepareUpstreamURL(context.Background(), "https://err.example.org/v1/images", false); err != nil {
-		t.Fatalf("expected validators to tolerate lookup error cleanly, got %v", err)
+	if _, err := pool.PrepareUpstreamURL(context.Background(), "https://err.example.org/v1/images", false); err == nil {
+		t.Fatal("expected lookup error to reject validation")
 	}
 	if lookups.Load() != beforeErrLookups+1 {
 		t.Fatalf("expected lookup attempt during mode 2, got %d -> %d", beforeErrLookups, lookups.Load())
 	}
 	mode.Store(0)
 	if _, err := pool.PrepareUpstreamURL(context.Background(), "https://err.example.org/v1/images", false); err != nil {
-		t.Fatalf("expected error not to be cached, got err=%v", err)
+		t.Fatalf("expected recovered lookup not to be cached as an error, got err=%v", err)
 	}
 	if lookups.Load() != beforeErrLookups+2 {
 		t.Fatalf("expected uncached re-lookup after error, got %d -> %d", beforeErrLookups, lookups.Load())

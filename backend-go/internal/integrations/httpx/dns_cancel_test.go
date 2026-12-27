@@ -2,6 +2,7 @@ package httpx
 
 import (
 	"context"
+	"errors"
 
 	"net"
 	"os"
@@ -44,12 +45,10 @@ func TestClientPoolDNSCancelDoesNotWaitForSharedLookup(t *testing.T) {
 	start := time.Now()
 	cancelledCtx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
 	defer cancel()
-	// The validation layer fail-opens on lookup errors (deliberate policy),
-	// so assert the latency contract, not the validation outcome: the
-	// cancelled caller must return while the shared lookup is still running,
-	// not wait out the full query.
-	if _, perr := pool.PrepareUpstreamURL(cancelledCtx, "https://slow-dns.example.org/v1/images", false); perr != nil {
-		t.Fatalf("unexpected validation error: %v", perr)
+	// Validation fails closed on the cancelled lookup, but the caller must
+	// return while the shared lookup is still running, not wait out the full query.
+	if _, perr := pool.PrepareUpstreamURL(cancelledCtx, "https://slow-dns.example.org/v1/images", false); !errors.Is(perr, context.DeadlineExceeded) {
+		t.Fatalf("expected context deadline validation error, got %v", perr)
 	}
 	elapsed := time.Since(start)
 	if elapsed > 40*time.Millisecond {

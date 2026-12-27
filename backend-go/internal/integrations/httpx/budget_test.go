@@ -142,6 +142,88 @@ func TestMemoryBudgetReserveContextCancel(t *testing.T) {
 	rel2()
 }
 
+// TestMemoryBudgetReserveCancelAfterGrantReleasesCapacity regresses the race
+// where cancellation wins after pumpLocked has removed and accounted a waiter.
+// The grant notification is withheld to make that select choice deterministic.
+func TestMemoryBudgetReserveCancelAfterGrantReleasesCapacity(t *testing.T) {
+	b := NewMemoryBudget(100)
+	// The test releases this initial reservation directly while holding b.mu
+	// below, so its release closure is intentionally discarded.
+	if _, err := b.Reserve(context.Background(), 100); err != nil {
+		t.Fatalf("reserve full capacity: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cancelResult := make(chan error, 1)
+	go func() {
+		_, err := b.Reserve(ctx, 60)
+		cancelResult <- err
+	}()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for b.Queued() != 1 {
+		if time.Now().After(deadline) {
+			t.Fatal("waiter never queued")
+		}
+		time.Sleep(time.Millisecond)
+	}
+
+	b.mu.Lock()
+	granted := b.queue[0]
+	next := &budgetWaiter{need: 60, done: make(chan error, 1)}
+	b.queue = append(b.queue, next)
+
+	// Release the initial 100 and reproduce pumpLocked's post-grant state for
+	// granted: it is no longer queued and its 60 bytes are accounted. Keeping
+	// granted.done unsignaled forces Reserve down the cancellation arm.
+	b.usedBytes -= 100
+	b.queue = b.queue[1:]
+	b.usedBytes += granted.need
+	b.mu.Unlock()
+
+	cancel()
+	select {
+	case err := <-cancelResult:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("cancelled granted waiter err=%v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("cancelled granted waiter did not return")
+	}
+
+	// Cancellation must repay the granted 60 bytes and pump the FIFO successor
+	// before Reserve returns. The send happens before cancelResult is sent, so
+	// this non-blocking receive is deterministic.
+	select {
+	case err := <-next.done:
+		if err != nil {
+			t.Fatalf("next waiter grant err=%v", err)
+		}
+	default:
+		t.Fatalf("cancellation did not pump the next waiter: in-flight=%d queued=%d", b.InFlight(), b.Queued())
+	}
+	if got := b.InFlight(); got != 60 {
+		t.Fatalf("in-flight after successor grant = %d, want 60", got)
+	}
+
+	b.release(next.need)
+	if got := b.InFlight(); got != 0 {
+		t.Fatalf("in-flight after all releases = %d, want 0", got)
+	}
+
+	// A full-capacity reservation proves the cancelled grant left no leaked
+	// accounting behind.
+	full, err := b.Reserve(context.Background(), 100)
+	if err != nil {
+		t.Fatalf("reserve full capacity after cancellation: %v", err)
+	}
+	full()
+	if got := b.InFlight(); got != 0 {
+		t.Fatalf("in-flight after full-capacity release = %d, want 0", got)
+	}
+}
+
 // TestMemoryBudgetAdjustCapacityConcurrent hammers Reserve/Release and
 // AdjustCapacity concurrently; -race verifies there is no data race and the
 // accounting never exceeds the live capacity by more than one in-flight borrow.
@@ -217,5 +299,67 @@ func TestMemoryBudgetOverCapacityRejectionPreserved(t *testing.T) {
 	want := fmt.Sprintf("requested %d bytes exceeds upstream memory budget of %d bytes", 101, 100)
 	if err.Error() != want {
 		t.Fatalf("error message changed: %q", err.Error())
+	}
+}
+
+func TestMemoryBudgetTryReserveDoesNotWaitOrDisturbWaiters(t *testing.T) {
+	b := NewMemoryBudget(200)
+	releaseA, err := b.Reserve(context.Background(), 150)
+	if err != nil {
+		t.Fatal(err)
+	}
+	releaseB, err := b.Reserve(context.Background(), 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if release, ok := b.TryReserve(25); ok {
+		release()
+		t.Fatal("try-reserve succeeded without capacity")
+	}
+	if got := b.InFlight(); got != 200 {
+		t.Fatalf("failed try-reserve changed usage to %d", got)
+	}
+	releaseA()
+	releaseDecode, ok := b.TryReserve(25)
+	if !ok {
+		t.Fatal("try-reserve failed after capacity was released")
+	}
+	if got := b.InFlight(); got != 75 {
+		t.Fatalf("usage after decode reservation=%d, want 75", got)
+	}
+	releaseDecode()
+	releaseB()
+	if got := b.InFlight(); got != 0 {
+		t.Fatalf("final usage=%d, want 0", got)
+	}
+
+	releaseHeld, err := b.Reserve(context.Background(), 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	type reserveResult struct {
+		release func()
+		err     error
+	}
+	waited := make(chan reserveResult, 1)
+	go func() {
+		release, err := b.Reserve(context.Background(), 150)
+		waited <- reserveResult{release: release, err: err}
+	}()
+	for b.Queued() == 0 {
+		time.Sleep(time.Millisecond)
+	}
+	if release, ok := b.TryReserve(1); ok {
+		release()
+		t.Fatal("try-reserve bypassed an older FIFO waiter")
+	}
+	releaseHeld()
+	result := <-waited
+	if result.err != nil {
+		t.Fatalf("queued reserve failed: %v", result.err)
+	}
+	result.release()
+	if got := b.InFlight(); got != 0 {
+		t.Fatalf("usage after FIFO waiter completed=%d, want 0", got)
 	}
 }

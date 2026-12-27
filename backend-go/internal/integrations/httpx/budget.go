@@ -97,15 +97,42 @@ func (b *MemoryBudget) Reserve(ctx context.Context, bytes int64) (func(), error)
 		return func() { once.Do(func() { b.release(w.need) }) }, nil
 	case <-ctx.Done():
 		b.mu.Lock()
+		stillQueued := false
 		for i, q := range b.queue {
 			if q == w {
 				b.queue = append(b.queue[:i], b.queue[i+1:]...)
+				stillQueued = true
 				break
 			}
+		}
+		if !stillQueued {
+			// pumpLocked already removed and accounted this waiter. Cancellation
+			// wins the select instead of consuming that grant, so return its need
+			// and give the next waiter the capacity before returning the error.
+			b.usedBytes -= w.need
+			b.pumpLocked()
 		}
 		b.mu.Unlock()
 		return nil, ctx.Err()
 	}
+}
+
+// TryReserve acquires bytes without waiting. It fails when the request is
+// oversized, capacity is insufficient, or older waiters already hold the FIFO
+// queue. Callers holding another reservation use this to avoid nested-wait
+// starvation; the boolean is false when no capacity was acquired.
+func (b *MemoryBudget) TryReserve(bytes int64) (func(), bool) {
+	if b == nil || bytes <= 0 {
+		return func() {}, true
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if bytes > b.limitBytes || len(b.queue) > 0 || b.usedBytes+bytes > b.limitBytes {
+		return nil, false
+	}
+	b.usedBytes += bytes
+	var once sync.Once
+	return func() { once.Do(func() { b.release(bytes) }) }, true
 }
 
 // release returns borrowed weight and re-evaluates queued waiters.

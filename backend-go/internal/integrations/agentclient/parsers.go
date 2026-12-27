@@ -68,6 +68,7 @@ func (c *chatToolCallState) argumentsJSON() string {
 type ChatStreamParser struct {
 	secrets      []string
 	calls        map[int]*chatToolCallState
+	argBudget    toolArgumentBudget
 	finishReason string
 	hasFinish    bool
 	usage        map[string]any
@@ -115,17 +116,37 @@ func (p *ChatStreamParser) Feed(ev map[string]any) ([]AgentStreamEvent, error) {
 				}
 				call := p.calls[idx]
 				if call == nil {
+					if err := checkNewToolCall(len(p.calls)); err != nil {
+						return nil, err
+					}
+				}
+				fn, _ := rcMap["function"].(map[string]any)
+				args := ""
+				hasArgs := false
+				if fn != nil {
+					args, hasArgs = fn["arguments"].(string)
+				}
+				if hasArgs {
+					currentBytes := 0
+					if call != nil {
+						currentBytes = len(call.args)
+					}
+					if err := p.argBudget.appendArguments(currentBytes, args); err != nil {
+						return nil, err
+					}
+				}
+				if call == nil {
 					call = &chatToolCallState{}
 					p.calls[idx] = call
 				}
 				if id, ok := rcMap["id"].(string); ok && id != "" {
 					call.id = id
 				}
-				if fn, ok := rcMap["function"].(map[string]any); ok {
+				if fn != nil {
 					if name, ok := fn["name"].(string); ok && name != "" {
 						call.name += name
 					}
-					if args, ok := fn["arguments"].(string); ok {
+					if hasArgs {
 						call.appendArguments(args)
 					}
 				}
@@ -217,6 +238,7 @@ type ResponsesStreamParser struct {
 	secrets   []string
 	calls     map[string]*respToolCallState
 	callOrder []string
+	argBudget toolArgumentBudget
 	finish    *Finish
 	citations map[string]bool
 	searches  map[string]SearchStatus
@@ -300,14 +322,25 @@ func (p *ResponsesStreamParser) itemEvents(item map[string]any) []AgentStreamEve
 	return out
 }
 
-func (p *ResponsesStreamParser) callFor(item map[string]any) *respToolCallState {
+func (p *ResponsesStreamParser) callFor(item map[string]any) (*respToolCallState, error) {
 	key, _ := item["id"].(string)
 	if key == "" {
 		key, _ = item["call_id"].(string)
 	}
 	call := p.calls[key]
 	if call == nil {
+		if err := checkNewToolCall(len(p.calls)); err != nil {
+			return nil, err
+		}
 		call = &respToolCallState{}
+	}
+	args, hasArgs := item["arguments"].(string)
+	if hasArgs && args != "" {
+		if err := p.argBudget.resizeArguments(len(call.args), len(args)); err != nil {
+			return nil, err
+		}
+	}
+	if p.calls[key] == nil {
 		p.calls[key] = call
 		p.callOrder = append(p.callOrder, key)
 	}
@@ -317,10 +350,26 @@ func (p *ResponsesStreamParser) callFor(item map[string]any) *respToolCallState 
 	if name, ok := item["name"].(string); ok && name != "" {
 		call.name = name
 	}
-	if args, ok := item["arguments"].(string); ok && args != "" {
+	if hasArgs && args != "" {
 		call.setArguments(args)
 	}
-	return call
+	return call, nil
+}
+
+func (p *ResponsesStreamParser) appendCallArguments(call *respToolCallState, delta string) error {
+	if err := p.argBudget.appendArguments(len(call.args), delta); err != nil {
+		return err
+	}
+	call.appendArguments(delta)
+	return nil
+}
+
+func (p *ResponsesStreamParser) setCallArguments(call *respToolCallState, args string) error {
+	if err := p.argBudget.resizeArguments(len(call.args), len(args)); err != nil {
+		return err
+	}
+	call.setArguments(args)
+	return nil
 }
 
 func (p *ResponsesStreamParser) startCall(call *respToolCallState) []AgentStreamEvent {
@@ -397,63 +446,83 @@ func (p *ResponsesStreamParser) Feed(ev map[string]any) ([]AgentStreamEvent, err
 			case "web_search_call":
 				out = append(out, p.itemEvents(item)...)
 			case "function_call":
-				out = append(out, p.startCall(p.callFor(item))...)
+				call, err := p.callFor(item)
+				if err != nil {
+					return nil, err
+				}
+				out = append(out, p.startCall(call)...)
 			}
 		}
 	case evType == "response.function_call_arguments.delta":
 		itemID, _ := ev["item_id"].(string)
 		if call := p.calls[itemID]; call != nil {
 			if delta, ok := ev["delta"].(string); ok {
-				call.appendArguments(delta)
+				if err := p.appendCallArguments(call, delta); err != nil {
+					return nil, err
+				}
 			}
 		}
 	case evType == "response.function_call_arguments.done":
 		itemID, _ := ev["item_id"].(string)
 		if call := p.calls[itemID]; call != nil {
 			if args, ok := ev["arguments"].(string); ok {
-				call.setArguments(args)
+				if err := p.setCallArguments(call, args); err != nil {
+					return nil, err
+				}
 			}
 		}
 	case evType == "response.output_item.done":
 		if item, ok := ev["item"].(map[string]any); ok {
 			out = append(out, p.itemEvents(item)...)
 			if t, _ := item["type"].(string); t == "function_call" {
-				call := p.callFor(item)
-				if args, ok := item["arguments"].(string); ok {
-					call.setArguments(args)
+				call, err := p.callFor(item)
+				if err != nil {
+					return nil, err
+				}
+				// callFor ingests non-empty snapshots. Preserve the existing
+				// output_item.done behavior for an explicitly empty snapshot.
+				if args, ok := item["arguments"].(string); ok && args == "" {
+					if err := p.setCallArguments(call, args); err != nil {
+						return nil, err
+					}
 				}
 				out = append(out, p.completeCall(call)...)
 			}
 		}
 	case evType == "response.completed" || evType == "response.incomplete":
 		respObj, _ := ev["response"].(map[string]any)
-		if respObj != nil {
-			if output, ok := respObj["output"].([]any); ok {
-				for idx, rawItem := range output {
-					if idx >= 100 {
-						break
+		status, _ := respObj["status"].(string)
+		validStatus := status == "completed" || status == "incomplete"
+		matchingEvent := (evType == "response.completed" && status == "completed") ||
+			(evType == "response.incomplete" && status == "incomplete")
+		if respObj == nil || !validStatus || !matchingEvent {
+			return nil, &ClientError{Status: 502, Message: "Agent model response ended without a valid completion status"}
+		}
+
+		if output, ok := respObj["output"].([]any); ok {
+			for idx, rawItem := range output {
+				if idx >= 100 {
+					break
+				}
+				item, ok := rawItem.(map[string]any)
+				if !ok {
+					continue
+				}
+				out = append(out, p.itemEvents(item)...)
+				if t, _ := item["type"].(string); t == "function_call" {
+					call, err := p.callFor(item)
+					if err != nil {
+						return nil, err
 					}
-					item, ok := rawItem.(map[string]any)
-					if !ok {
-						continue
-					}
-					out = append(out, p.itemEvents(item)...)
-					if t, _ := item["type"].(string); t == "function_call" {
-						out = append(out, p.completeCall(p.callFor(item))...)
-					}
+					out = append(out, p.completeCall(call)...)
 				}
 			}
 		}
-		incomplete := evType == "response.incomplete"
-		var usage map[string]any
-		if respObj != nil {
-			if st, _ := respObj["status"].(string); st == "incomplete" {
-				incomplete = true
-			}
-			if u, ok := respObj["usage"].(map[string]any); ok {
-				usage = u
-			}
+		incomplete := status == "incomplete"
+		if details, ok := respObj["incomplete_details"]; ok && details != nil {
+			incomplete = true
 		}
+		usage, _ := respObj["usage"].(map[string]any)
 		if usage == nil {
 			usage = map[string]any{}
 		}
@@ -500,11 +569,17 @@ func ParseCompleteChatResponse(data map[string]any, secretValues ...string) ([]A
 			out = append(out, TextDelta{Text: content})
 		}
 		if rawCalls, ok := msgBody["tool_calls"].([]any); ok {
+			callCount := 0
+			var argBudget toolArgumentBudget
 			for idx, rc := range rawCalls {
 				rcMap, ok := rc.(map[string]any)
 				if !ok {
 					continue
 				}
+				if err := checkNewToolCall(callCount); err != nil {
+					return nil, err
+				}
+				callCount++
 				fn, ok := rcMap["function"].(map[string]any)
 				if !ok {
 					continue
@@ -513,11 +588,16 @@ func ParseCompleteChatResponse(data map[string]any, secretValues ...string) ([]A
 				if name == "" {
 					continue
 				}
+				args, _ := fn["arguments"].(string)
+				if args != "" {
+					if err := argBudget.resizeArguments(0, len(args)); err != nil {
+						return nil, err
+					}
+				}
 				callID, _ := rcMap["id"].(string)
 				if callID == "" {
 					callID = fmt.Sprintf("call_%d", idx)
 				}
-				args, _ := fn["arguments"].(string)
 				if args == "" {
 					args = "{}"
 				}
@@ -528,17 +608,19 @@ func ParseCompleteChatResponse(data map[string]any, secretValues ...string) ([]A
 			}
 		}
 	}
-	reason := "stop"
+	reason := "eof"
+	complete := false
 	if choice != nil {
-		if r, _ := choice["finish_reason"].(string); r != "" {
+		if r, ok := choice["finish_reason"].(string); ok && r != "" {
 			reason = r
+			complete = true
 		}
 	}
 	usage, _ := data["usage"].(map[string]any)
 	if usage == nil {
 		usage = map[string]any{}
 	}
-	out = append(out, Finish{StopReason: reason, Truncated: reason == "length", Usage: usage, Complete: true})
+	out = append(out, Finish{StopReason: reason, Truncated: reason == "length" || !complete, Usage: usage, Complete: complete})
 	return out, nil
 }
 
@@ -547,8 +629,14 @@ func ParseCompleteResponsesResponse(data map[string]any, secretValues ...string)
 	if msg := errorMessageFromEvent(data); msg != "" {
 		return nil, &ClientError{Status: 502, Message: redaction.RedactSensitiveText(msg, secretValues...)}
 	}
+	status, _ := data["status"].(string)
+	if status != "completed" && status != "incomplete" {
+		return nil, &ClientError{Status: 502, Message: "Agent model response ended without a valid completion status"}
+	}
 	var out []AgentStreamEvent
 	output, _ := data["output"].([]any)
+	callCount := 0
+	var argBudget toolArgumentBudget
 	for i, rawItem := range output {
 		if i >= 100 {
 			break
@@ -588,7 +676,17 @@ func ParseCompleteResponsesResponse(data map[string]any, secretValues ...string)
 		case "web_search_call":
 			out = append(out, SearchEvent(item, ""))
 		case "function_call":
+			if err := checkNewToolCall(callCount); err != nil {
+				return nil, err
+			}
+			callCount++
 			if name, _ := item["name"].(string); name != "" {
+				args, _ := item["arguments"].(string)
+				if args != "" {
+					if err := argBudget.resizeArguments(0, len(args)); err != nil {
+						return nil, err
+					}
+				}
 				callID, _ := item["call_id"].(string)
 				if callID == "" {
 					callID = itemID
@@ -596,7 +694,6 @@ func ParseCompleteResponsesResponse(data map[string]any, secretValues ...string)
 				if callID == "" {
 					callID = fmt.Sprintf("call_%d", len(out))
 				}
-				args, _ := item["arguments"].(string)
 				if args == "" {
 					args = "{}"
 				}
@@ -607,8 +704,8 @@ func ParseCompleteResponsesResponse(data map[string]any, secretValues ...string)
 			}
 		}
 	}
-	incomplete := false
-	if st, _ := data["status"].(string); st == "incomplete" {
+	incomplete := status == "incomplete"
+	if details, ok := data["incomplete_details"]; ok && details != nil {
 		incomplete = true
 	}
 	reason := "stop"

@@ -25,19 +25,19 @@ type TransportOptions struct {
 	LookupIPAddr          func(context.Context, string) ([]net.IPAddr, error)
 }
 
-// NewSafeTransport creates an http.Transport whose DialContext blocks private/non-global IPs
-// and blocked hostnames at dial time (preventing DNS rebinding / TOCTOU attacks).
-func NewSafeTransport(opts TransportOptions) *http.Transport {
+// NewSafeTransport creates a transport whose direct and proxied paths block private/non-global IPs
+// and blocked hostnames (preventing DNS rebinding / TOCTOU attacks).
+func NewSafeTransport(opts TransportOptions) *SafeTransport {
 	tr, _ := newSafeTransport(opts)
 	return tr
 }
 
 // NewSafeTransportWithError creates a safe transport and returns validation errors (e.g., invalid SOCKS5 proxy).
-func NewSafeTransportWithError(opts TransportOptions) (*http.Transport, error) {
+func NewSafeTransportWithError(opts TransportOptions) (*SafeTransport, error) {
 	return newSafeTransport(opts)
 }
 
-func newSafeTransport(opts TransportOptions) (*http.Transport, error) {
+func newSafeTransport(opts TransportOptions) (*SafeTransport, error) {
 	maxConns := opts.MaxConnsPerHost
 	if maxConns <= 0 {
 		maxConns = 16
@@ -67,7 +67,7 @@ func newSafeTransport(opts TransportOptions) (*http.Transport, error) {
 		KeepAlive: 30 * time.Second,
 	}
 
-	proxyFunc := http.ProxyFromEnvironment
+	proxyFunc := proxyFromEnvironment
 	dialCtx := func(ctx context.Context, network, addr string) (net.Conn, error) {
 		if opts.AllowLoopbackTest || IsTestLoopbackAllowed(addr) {
 			return baseDialer.DialContext(ctx, network, addr)
@@ -128,11 +128,9 @@ func newSafeTransport(opts TransportOptions) (*http.Transport, error) {
 		if err != nil {
 			return nil, err
 		}
-		// The SOCKS5 dialer below replaces the guarded DialContext entirely,
-		// so the proxy host itself must pass the same SSRF checks here.
-		// Resolution of proxied target hostnames happens on the proxy side;
-		// rebinding protection for those targets relies on the URL validation
-		// layer (validators.ValidateUpstreamURL and friends).
+		// Validate the configured proxy host at construction as an early error.
+		// The guarded dialer installed below re-resolves and pins it on every
+		// connection; SafeTransport independently pins the target address.
 		if !opts.AllowLoopbackTest && !IsTestLoopbackAllowed(u.Host) {
 			lookupCtx, cancel := context.WithTimeout(context.Background(), dialTimeout)
 			err := validateSocks5ProxyHost(lookupCtx, u.Host, lookup)
@@ -149,7 +147,9 @@ func newSafeTransport(opts TransportOptions) (*http.Transport, error) {
 				Password: pw,
 			}
 		}
-		socksDialer, err := proxy.SOCKS5("tcp", u.Host, auth, baseDialer)
+		// Resolve, validate, and pin the proxy hop on every new connection. The
+		// target is pinned separately by SafeTransport.RoundTrip before SOCKS sees it.
+		socksDialer, err := proxy.SOCKS5("tcp", u.Host, auth, guardedContextDialer{dialContext: dialCtx})
 		if err != nil {
 			return nil, fmt.Errorf("failed to create SOCKS5 dialer: %w", err)
 		}
@@ -163,7 +163,7 @@ func newSafeTransport(opts TransportOptions) (*http.Transport, error) {
 		}
 	}
 
-	return &http.Transport{
+	base := &http.Transport{
 		Proxy: proxyFunc,
 		// Custom DialContext/Proxy disable Go's automatic h2 negotiation;
 		// opt back in so concurrent upstream generation multiplexes over one
@@ -176,6 +176,12 @@ func newSafeTransport(opts TransportOptions) (*http.Transport, error) {
 		TLSHandshakeTimeout:   tlsTimeout,
 		ResponseHeaderTimeout: respHeaderTimeout,
 		DialContext:           dialCtx,
+	}
+	return &SafeTransport{
+		Transport:         base,
+		lookup:            lookup,
+		allowLoopbackTest: opts.AllowLoopbackTest,
+		explicitProxy:     strings.TrimSpace(opts.SOCKS5ProxyURL) != "",
 	}, nil
 }
 
@@ -206,4 +212,16 @@ func validateSocks5ProxyHost(ctx context.Context, hostport string, lookup func(c
 		}
 	}
 	return fmt.Errorf("All resolved IPs for SOCKS5 proxy '%s' are private/internal — connection blocked", host)
+}
+
+type guardedContextDialer struct {
+	dialContext func(context.Context, string, string) (net.Conn, error)
+}
+
+func (d guardedContextDialer) Dial(network, addr string) (net.Conn, error) {
+	return d.dialContext(context.Background(), network, addr)
+}
+
+func (d guardedContextDialer) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
+	return d.dialContext(ctx, network, addr)
 }

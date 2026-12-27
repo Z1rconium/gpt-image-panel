@@ -310,7 +310,10 @@ func validatePublicDNSResolution(
 		err = lerr
 	}
 	if err != nil {
-		ips = nil
+		return fmt.Errorf("%s '%s' DNS lookup failed: %w", privateIPErrorPrefix, hostname, err)
+	}
+	if len(ips) == 0 {
+		return fmt.Errorf("%s '%s' DNS resolution returned no results", privateIPErrorPrefix, hostname)
 	}
 	var formatted []string
 	hasPrivate := false
