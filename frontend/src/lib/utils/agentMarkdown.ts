@@ -1,4 +1,5 @@
 import { Marked } from 'marked';
+import sanitizeHtml from 'sanitize-html';
 import type { AgentSource } from '$lib/api/types/agent';
 
 export function escapeHtml(value: string): string {
@@ -15,8 +16,21 @@ export function safeAgentUrl(value: string): string | null {
   }
 }
 
-// HTML tokens and images are always rendered as text. Only the compiler's
-// fixed markup reaches {@html}; links use an explicit protocol allowlist.
+export const AGENT_MARKDOWN_INPUT_LIMIT = 1_000_000;
+
+function clipAgentMarkdownInput(text: string): string {
+  if (text.length <= AGENT_MARKDOWN_INPUT_LIMIT) return text;
+  return `${text.slice(0, AGENT_MARKDOWN_INPUT_LIMIT)}\n\n[Output truncated]`;
+}
+
+// Marked normally escapes text, but tokens marked as `escaped` bypass that
+// step. Preserve character references without ever trusting that flag.
+function escapeMarkdownText(value: string): string {
+  return escapeHtml(value).replace(/&amp;((?:[A-Za-z][A-Za-z0-9]+|#[0-9]+|#[xX][0-9A-Fa-f]+);)/g, '&$1');
+}
+
+// HTML tokens and images are rendered as text. The final sanitize pass is the
+// primary boundary before {@html}; renderer overrides are defense in depth.
 const markdown = new Marked({
   gfm: true,
   breaks: true,
@@ -24,6 +38,10 @@ const markdown = new Marked({
   renderer: {
     html({ text }) { return escapeHtml(text); },
     image({ text }) { return escapeHtml(text); },
+    text(token) {
+      if ('tokens' in token && token.tokens) return this.parser.parseInline(token.tokens);
+      return escapeMarkdownText(token.text);
+    },
     link({ href, tokens }) {
       const text = this.parser.parseInline(tokens);
       const url = safeAgentUrl(href);
@@ -32,11 +50,50 @@ const markdown = new Marked({
   }
 });
 
+const AGENT_SANITIZE_OPTIONS: sanitizeHtml.IOptions = {
+  allowedTags: [
+    'p', 'br', 'hr', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+    'ul', 'ol', 'li', 'strong', 'em', 'del', 'blockquote', 'pre', 'code',
+    'table', 'thead', 'tbody', 'tr', 'th', 'td', 'a', 'span', 'input'
+  ],
+  allowedAttributes: {
+    a: ['href', 'target', 'rel'],
+    code: ['class'],
+    input: ['type', 'checked', 'disabled'],
+    ol: ['start'],
+    th: [{ name: 'align', values: ['left', 'right', 'center'] }],
+    td: [{ name: 'align', values: ['left', 'right', 'center'] }]
+  },
+  allowedClasses: { code: [/^language-[A-Za-z0-9_-]+$/] },
+  allowedSchemes: ['http', 'https'],
+  allowProtocolRelative: false,
+  disallowedTagsMode: 'recursiveEscape',
+  nestingLimit: 128,
+  parseStyleAttributes: false,
+  transformTags: {
+    a: (_name, attribs): sanitizeHtml.Tag => {
+      const href = safeAgentUrl(attribs.href || '');
+      if (!href) return { tagName: 'span', attribs: {} };
+      return { tagName: 'a', attribs: { href, target: '_blank', rel: 'noopener noreferrer' } };
+    },
+    input: (_name, attribs) => ({
+      tagName: 'input',
+      attribs: {
+        type: 'checkbox',
+        disabled: 'disabled',
+        ...('checked' in attribs ? { checked: 'checked' } : {})
+      }
+    })
+  }
+};
+
 export function renderAgentMarkdown(text: string): string {
+  const bounded = clipAgentMarkdownInput(text);
   try {
-    return markdown.parse(text, { async: false });
+    const rendered = markdown.parse(bounded, { async: false });
+    return sanitizeHtml(rendered, AGENT_SANITIZE_OPTIONS);
   } catch {
-    return `<p>${escapeHtml(text)}</p>`;
+    return `<p>${escapeHtml(bounded)}</p>`;
   }
 }
 
@@ -45,12 +102,18 @@ export function withAgentCitations(text: string, blockId: string, sources: Agent
     return text;
   }
   const points = Array.from(text);
-  const citations = sources.map((source, index) => ({ source, number: index + 1 }))
-    .filter(({ source }) => source.text_block_id === blockId && source.end_index !== null && source.end_index >= 0 && source.end_index <= points.length && safeAgentUrl(source.url))
-    .sort((a, b) => (b.source.end_index ?? 0) - (a.source.end_index ?? 0));
-  for (const { source, number } of citations) {
+  const citations: { source: AgentSource; number: number; url: string }[] = [];
+  sources.forEach((source, index) => {
+    const url = safeAgentUrl(source.url);
+    if (source.text_block_id === blockId && source.end_index !== null && source.end_index >= 0 && source.end_index <= points.length && url) {
+      citations.push({ source, number: index + 1, url });
+    }
+  });
+  citations.sort((a, b) => (b.source.end_index ?? 0) - (a.source.end_index ?? 0));
+  for (const { source, number, url: normalizedUrl } of citations) {
     // Positions are upstream Unicode code points, not JavaScript UTF-16 units.
-    const url = source.url.replace(/\(/g, '%28').replace(/\)/g, '%29');
+    // Insert only the normalized URL that passed validation, never the original string.
+    const url = normalizedUrl.replace(/\(/g, '%28').replace(/\)/g, '%29');
     points.splice(source.end_index ?? 0, 0, ` [${number}](${url})`);
   }
   return points.join('');

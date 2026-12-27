@@ -1,5 +1,6 @@
 import { apiFetch } from './client';
 import { openJsonEventSource } from './events';
+import { parseAgentStreamEvent } from './agentEventValidation';
 import type {
   AgentConversationDetail,
   AgentConversationListResponse,
@@ -92,11 +93,13 @@ export type AgentTurnEventHandlers = {
  */
 export function openAgentTurnEvents(turnId: string, after: number, handlers: AgentTurnEventHandlers): EventSource {
   const url = `/api/agent/turns/${encodeURIComponent(turnId)}/events?after=${Math.max(0, Math.floor(after))}`;
-  return openJsonEventSource<AgentStreamEvent['data']>(
+  return openJsonEventSource<AgentStreamEvent>(
     url,
     {
-      onEvent: ({ event, data, lastEventId }) =>
-        handlers.onEvent({ event, data } as AgentStreamEvent, lastEventId),
+      // The validator returns the complete discriminated union, so no unchecked
+      // event/data cast crosses the EventSource boundary.
+      validate: (eventName, data, lastEventId) => parseAgentStreamEvent(eventName, data, lastEventId),
+      onEvent: ({ data, lastEventId }) => handlers.onEvent(data, lastEventId),
       onError: handlers.onError,
       onNetworkError: handlers.onNetworkError
     },

@@ -7,6 +7,8 @@ export type JsonEvent<T> = {
 
 export type EventHandlers<T> = {
   onEvent: (event: JsonEvent<T>) => void;
+  /** Optional trust-boundary validator. It must return the validated value or throw. */
+  validate?: (eventName: string, data: unknown, lastEventId: number) => T;
   onError?: (error?: unknown) => void;
   onNetworkError?: (event: Event) => void;
 };
@@ -18,6 +20,18 @@ export class JsonEventSourceParseError extends Error {
   constructor(eventName: string, originalError: unknown) {
     super(`Invalid JSON in ${eventName} event`);
     this.name = 'JsonEventSourceParseError';
+    this.eventName = eventName;
+    this.originalError = originalError;
+  }
+}
+
+export class JsonEventSourceValidationError extends Error {
+  readonly eventName: string;
+  readonly originalError: unknown;
+
+  constructor(eventName: string, originalError: unknown) {
+    super(`Invalid payload in ${eventName} event`);
+    this.name = 'JsonEventSourceValidationError';
     this.eventName = eventName;
     this.originalError = originalError;
   }
@@ -37,16 +51,29 @@ export function openJsonEventSource<T>(url: string, handlers: EventHandlers<T>, 
   const source = new EventSource(url);
 
   function handleJsonEvent(eventName: string, event: Event) {
-    let data: T;
+    let parsed: unknown;
     try {
-      data = JSON.parse((event as MessageEvent).data) as T;
+      parsed = JSON.parse((event as MessageEvent).data) as unknown;
     } catch (error) {
       source.close();
       handlers.onError?.(new JsonEventSourceParseError(eventName, error));
       return;
     }
-    const frameId = Number((event as MessageEvent).lastEventId);
-    handlers.onEvent({ event: eventName, data, lastEventId: Number.isFinite(frameId) ? frameId : 0 });
+    const rawFrameId = Number((event as MessageEvent).lastEventId);
+    const frameId = Number.isFinite(rawFrameId) ? rawFrameId : 0;
+    let data: T;
+    if (handlers.validate) {
+      try {
+        data = handlers.validate(eventName, parsed, frameId);
+      } catch (error) {
+        source.close();
+        handlers.onError?.(new JsonEventSourceValidationError(eventName, error));
+        return;
+      }
+    } else {
+      data = parsed as T;
+    }
+    handlers.onEvent({ event: eventName, data, lastEventId: frameId });
   }
 
   for (const eventName of eventNames) {

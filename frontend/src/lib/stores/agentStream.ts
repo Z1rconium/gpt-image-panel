@@ -5,6 +5,7 @@
  * store's state; interpretation happens in the `onBatch` callback.
  */
 import { openAgentTurnEvents } from '$lib/api/agent';
+import { AGENT_STREAM_LIMITS } from '$lib/utils/agentLimits';
 import type { PendingAgentEvent } from './agentState';
 
 export type AgentStreamHandlers = {
@@ -27,6 +28,22 @@ export function createAgentStreamController(handlers: AgentStreamHandlers) {
     frame = null;
   }
 
+  /** Drop the connection; callbacks of the old one become no-ops. */
+  function close() {
+    epoch += 1;
+    if (source) source.close();
+    source = null;
+    turnId = null;
+    pending = [];
+    cancelFrame();
+  }
+
+  function breakStream(id: string) {
+    if (turnId !== id) return;
+    close();
+    handlers.onBroken(id);
+  }
+
   /** Deliver everything buffered so far in one batch. */
   function flush() {
     cancelFrame();
@@ -35,13 +52,37 @@ export function createAgentStreamController(handlers: AgentStreamHandlers) {
       return;
     }
     const batch = pending;
+    const batchTurn = turnId;
+    const batchEpoch = epoch;
     pending = [];
-    for (const entry of batch) if (entry.seq > lastSeq) lastSeq = entry.seq;
-    handlers.onBatch(turnId, batch);
+    try {
+      handlers.onBatch(batchTurn, batch);
+    } catch {
+      // The batch was not reduced successfully. Keep the replay cursor unchanged
+      // and use the store's bounded recovery path instead of throwing into SSE.
+      if (epoch === batchEpoch && turnId === batchTurn) breakStream(batchTurn);
+      return;
+    }
+    // A terminal handler may close the stream. A replaced/attached turn may not
+    // inherit this batch's cursor, but a close still records the applied replay position.
+    if (epoch === batchEpoch || turnId === null) {
+      for (const entry of batch) if (entry.seq > lastSeq) lastSeq = entry.seq;
+    }
   }
 
   function enqueue(forTurn: string, entry: PendingAgentEvent) {
     if (turnId !== forTurn) return;
+    if (!Number.isSafeInteger(entry.seq) || entry.seq <= 0) {
+      breakStream(forTurn);
+      return;
+    }
+    const previousSeq = pending.length ? pending[pending.length - 1].seq : lastSeq;
+    // Reconnect replays can repeat frames. Deduplicate before buffering or reduction.
+    if (entry.seq <= previousSeq) return;
+    if (pending.length >= AGENT_STREAM_LIMITS.pendingEvents) {
+      breakStream(forTurn);
+      return;
+    }
     pending.push(entry);
     if (typeof requestAnimationFrame !== 'function') {
       flush();
@@ -52,14 +93,6 @@ export function createAgentStreamController(handlers: AgentStreamHandlers) {
       frame = null;
       flush();
     });
-  }
-
-  /** Drop the connection; callbacks of the old one become no-ops. */
-  function close() {
-    epoch += 1;
-    if (source) source.close();
-    source = null;
-    turnId = null;
   }
 
   /** Follow `id`, replaying from the last applied event unless `fresh` resets the cursor. */

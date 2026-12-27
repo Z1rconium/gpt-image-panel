@@ -2,6 +2,7 @@
   import type { AgentImageTaskBlock } from '$lib/api/types/agent';
   import { t } from '$lib/i18n';
   import { imageUrl, thumbnailUrl } from '$lib/utils/format';
+  import { ownRecordValue } from '$lib/utils/ownRecord';
 
   let { block, onOpen }: { block: AgentImageTaskBlock; onOpen: (imageId: string) => void } = $props();
 
@@ -10,7 +11,7 @@
   const label = $derived($t.agent.imageLabel(block.path_round_no ?? block.round_no, block.image_index));
   const deleted = $derived(block.status === 'succeeded' && (Boolean(block.deleted) || !block.image_id));
   const ready = $derived(block.status === 'succeeded' && !deleted && Boolean(block.image_id && block.filename));
-  const stageLabel = $derived(($t.stages as Record<string, string>)[block.stage] ?? '');
+  const stageLabel = $derived(ownRecordValue($t.stages as Record<string, string>, block.stage) ?? '');
   const statusLabel = $derived(
     block.status === 'succeeded'
       ? deleted

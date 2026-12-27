@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { renderAgentMarkdown, safeAgentUrl, splitStreamingMarkdown, withAgentCitations } from '$lib/utils/agentMarkdown';
+import { AGENT_MARKDOWN_INPUT_LIMIT, renderAgentMarkdown, safeAgentUrl, splitStreamingMarkdown, withAgentCitations } from '$lib/utils/agentMarkdown';
 
 describe('Agent Markdown', () => {
   it('renders lists, tables, code and links, including an unfinished fence', () => {
@@ -25,9 +25,29 @@ describe('Agent Markdown', () => {
     expect(html).not.toContain('tracker.example.com');
   });
 
+  it('neutralizes Marked parser-differential HTML before the {@html} sink', () => {
+    const html = renderAgentMarkdown('x <code><img/src="x"/onerror="window.__xss=1">');
+    expect(html).not.toMatch(/<img\b/i);
+    expect(html).toContain('&lt;img/src=');
+  });
+
+  it('preserves character references and renders only disabled task checkboxes', () => {
+    const html = renderAgentMarkdown('AT&T and &amp; and &#60;tag&#62;\n\n- [x] done\n- [ ] todo');
+    expect(html).toContain('AT&amp;T and &amp; and &lt;tag&gt;');
+    expect(html.match(/<input\b/g)).toHaveLength(2);
+    expect(html).not.toMatch(/<input(?![^>]*disabled)[^>]*>/);
+    expect(html).not.toMatch(/<input(?![^>]*type="checkbox")[^>]*>/);
+  });
+
+  it('bounds pathological Markdown input', () => {
+    const html = renderAgentMarkdown('a'.repeat(AGENT_MARKDOWN_INPUT_LIMIT + 100));
+    expect(html.length).toBeLessThan(AGENT_MARKDOWN_INPUT_LIMIT + 1000);
+    expect(html).toContain('[Output truncated]');
+  });
+
   it('places typed citations at Unicode positions and excludes another text block', () => {
     const sources = [{ id: 'source-1', title: 'source', url: 'https://example.com', text_block_id: 't1', start_index: 1, end_index: 6, excerpt: 'facts' }];
-    expect(withAgentCitations('🌲facts.', 't1', sources)).toBe('🌲facts [1](https://example.com).');
+    expect(withAgentCitations('🌲facts.', 't1', sources)).toBe('🌲facts [1](https://example.com/).');
     expect(withAgentCitations('🌲facts.', 'other', sources)).toBe('🌲facts.');
     expect(withAgentCitations('short', 't1', sources)).toBe('short');
   });

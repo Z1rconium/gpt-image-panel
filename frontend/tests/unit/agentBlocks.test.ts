@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import type { AgentBlock, AgentImageTaskBlock, AgentStreamEvent } from '$lib/api/types/agent';
 import { applyAgentEvent, groupAgentBlocks, isTerminalAgentEvent, upsertAgentBlock } from '$lib/utils/agentBlocks';
+import { AGENT_STREAM_LIMITS, AgentStreamLimitError } from '$lib/utils/agentLimits';
 
 function task(overrides: Partial<AgentImageTaskBlock> = {}): AgentImageTaskBlock {
   return {
@@ -69,6 +70,19 @@ describe('applyAgentEvent', () => {
     upsertAgentBlock(before, { id: 't1', type: 'text', text: 'changed' });
     applyAgentEvent(before, { event: 'block.text', data: { block_id: 't1', delta: '!' } });
     expect(before).toEqual([{ id: 't1', type: 'text', text: 'keep' }]);
+  });
+  it('rejects unbounded block collections', () => {
+    const blocks = Array.from({ length: AGENT_STREAM_LIMITS.blocks }, (_, index) => ({
+      id: `t${index}`, type: 'text', text: ''
+    })) as AgentBlock[];
+    expect(() => upsertAgentBlock(blocks, { id: 'overflow', type: 'text', text: '' })).toThrow(AgentStreamLimitError);
+    expect(blocks).toHaveLength(AGENT_STREAM_LIMITS.blocks);
+  });
+
+  it('rejects cumulative text overflow without mutating the input', () => {
+    const blocks: AgentBlock[] = [{ id: 't1', type: 'text', text: 'x'.repeat(AGENT_STREAM_LIMITS.textChars) }];
+    expect(() => applyAgentEvent(blocks, { event: 'block.text', data: { block_id: 't1', delta: 'y' } })).toThrow(AgentStreamLimitError);
+    expect(blocks[0]).toMatchObject({ text: 'x'.repeat(AGENT_STREAM_LIMITS.textChars) });
   });
 });
 

@@ -9,6 +9,7 @@ import type {
   AgentSourcesBlock,
   AgentTextBlock
 } from '$lib/api/types/agent';
+import { AGENT_STREAM_LIMITS, AgentStreamLimitError } from './agentLimits';
 
 const TERMINAL_EVENTS: ReadonlySet<AgentStreamEventName> = new Set(['turn.completed', 'turn.failed', 'turn.cancelled']);
 
@@ -16,12 +17,35 @@ export function isTerminalAgentEvent(name: AgentStreamEventName): boolean {
   return TERMINAL_EVENTS.has(name);
 }
 
+function checkedBlocks(blocks: AgentBlock[]): AgentBlock[] {
+  if (blocks.length > AGENT_STREAM_LIMITS.blocks) {
+    throw new AgentStreamLimitError(`Agent message exceeds ${AGENT_STREAM_LIMITS.blocks} blocks`);
+  }
+  let textChars = 0;
+  for (const block of blocks) {
+    if (!block || typeof block !== 'object' || typeof block.id !== 'string' || !block.id) {
+      throw new Error('Invalid Agent block');
+    }
+    if (block.type === 'text') {
+      if (typeof block.text !== 'string') throw new Error('Invalid Agent text block');
+      textChars += block.text.length;
+      if (textChars > AGENT_STREAM_LIMITS.textChars) {
+        throw new AgentStreamLimitError(`Agent message exceeds ${AGENT_STREAM_LIMITS.textChars} text characters`);
+      }
+    }
+  }
+  return blocks;
+}
+
 export function upsertAgentBlock(blocks: AgentBlock[], block: AgentBlock): AgentBlock[] {
-  const index = blocks.findIndex((existing) => existing.id === block.id);
-  if (index === -1) return [...blocks, block];
+  const index = blocks.findIndex((existing) => existing?.id === block?.id);
+  if (index === -1 && blocks.length >= AGENT_STREAM_LIMITS.blocks) {
+    throw new AgentStreamLimitError(`Agent message exceeds ${AGENT_STREAM_LIMITS.blocks} blocks`);
+  }
   const next = blocks.slice();
-  next[index] = block;
-  return next;
+  if (index === -1) next.push(block);
+  else next[index] = block;
+  return checkedBlocks(next);
 }
 
 /**
@@ -35,15 +59,21 @@ export function applyAgentEvent(blocks: AgentBlock[], event: AgentStreamEvent): 
   }
   if (event.event === 'block.text') {
     const { block_id: blockId, delta } = event.data;
-    const index = blocks.findIndex((block) => block.id === blockId && block.type === 'text');
+    if (typeof blockId !== 'string' || !blockId || typeof delta !== 'string') {
+      throw new Error('Invalid Agent text delta');
+    }
+    if (delta.length > AGENT_STREAM_LIMITS.textChars) {
+      throw new AgentStreamLimitError(`Agent text delta exceeds ${AGENT_STREAM_LIMITS.textChars} characters`);
+    }
+    const index = blocks.findIndex((block) => block?.id === blockId && block.type === 'text');
     if (index === -1) {
-      return [...blocks, { id: blockId, type: 'text', text: delta }];
+      return upsertAgentBlock(blocks, { id: blockId, type: 'text', text: delta });
     }
     const target = blocks[index];
-    if (target.type !== 'text') return blocks;
+    if (target.type !== 'text' || typeof target.text !== 'string') return blocks;
     const next = blocks.slice();
     next[index] = { ...target, text: target.text + delta };
-    return next;
+    return checkedBlocks(next);
   }
   return blocks;
 }
