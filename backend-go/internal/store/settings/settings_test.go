@@ -271,17 +271,17 @@ func TestLoadSettingsDeepCloneAndCancelIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	var target *PresetRecord
-	for i := range loaded.Presets {
-		if loaded.Presets[i].ID == "p-deep" {
-			target = &loaded.Presets[i]
+	var providerConfig map[string]any
+	for _, preset := range loaded.Presets {
+		if preset.ID == "p-deep" {
+			providerConfig = preset.ProviderConfig
 			break
 		}
 	}
-	if target == nil {
-		t.Fatalf("missing seeded preset p-deep")
+	if providerConfig == nil {
+		t.Fatal("missing provider config for seeded preset p-deep")
 	}
-	nested := target.ProviderConfig["nested"].(map[string]any)
+	nested := providerConfig["nested"].(map[string]any)
 	nested["key"] = "mutated"
 	arr := nested["arr"].([]any)
 	arr[0] = "mutated"

@@ -24,10 +24,8 @@ import (
 )
 
 type modelsRouteFixture struct {
-	mux     *http.ServeMux
-	store   *settingsstore.Store
-	hits    *atomic.Int32
-	lastURL *atomic.Value
+	mux   *http.ServeMux
+	store *settingsstore.Store
 }
 
 func newModelsRouteFixture(t *testing.T, upstreamURL string) modelsRouteFixture {
