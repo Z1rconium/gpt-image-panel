@@ -1,6 +1,7 @@
 package imaging
 
 import (
+	"context"
 	"math"
 	"os"
 	"path/filepath"
@@ -223,7 +224,7 @@ func BenchmarkValidateAndNormalizeImageFile(b *testing.B) {
 		b.ReportAllocs()
 		b.SetBytes(int64(len(pngBytes)))
 		for i := 0; i < b.N; i++ {
-			format, w, h, size, err := ValidateAndNormalizeImageFile(pngPath, "bench.png", "image/png", 36_000_000, nil)
+			format, w, h, size, err := ValidateAndNormalizeImageFile(context.Background(), pngPath, "bench.png", "image/png", NormalizeImageFileOptions{MaxPixels: 36_000_000})
 			if err != nil {
 				b.Fatalf("validate png: %v", err)
 			}
@@ -236,7 +237,7 @@ func BenchmarkValidateAndNormalizeImageFile(b *testing.B) {
 		b.ReportAllocs()
 		b.SetBytes(int64(len(jpegBytes)))
 		for i := 0; i < b.N; i++ {
-			format, w, h, size, err := ValidateAndNormalizeImageFile(jpegPath, "bench.jpg", "image/jpeg", 36_000_000, nil)
+			format, w, h, size, err := ValidateAndNormalizeImageFile(context.Background(), jpegPath, "bench.jpg", "image/jpeg", NormalizeImageFileOptions{MaxPixels: 36_000_000})
 			if err != nil {
 				b.Fatalf("validate jpeg: %v", err)
 			}

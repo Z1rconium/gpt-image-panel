@@ -316,12 +316,17 @@ func (s *Store) InsertPendingOutputImage(
 // SetImageJob binds a queued generation/edit job_id to rowID under turn lease ownership.
 func (s *Store) SetImageJob(ctx context.Context, rowID, jobID string, owner *string) error {
 	return s.db.WriteTx(ctx, func(conn *sql.Conn) error {
-		if err := requireOwnerOnConn(ctx, conn, owner, "", "", rowID, s.now()); err != nil {
-			return err
-		}
-		_, err := conn.ExecContext(ctx, `UPDATE agent_message_images SET job_id = ? WHERE id = ?`, jobID, rowID)
-		return err
+		return s.SetImageJobOnConn(ctx, conn, rowID, jobID, owner)
 	}, db.WithMetricName("agent_set_image_job"))
+}
+
+// SetImageJobOnConn links an image job while participating in the caller's transaction.
+func (s *Store) SetImageJobOnConn(ctx context.Context, conn *sql.Conn, rowID, jobID string, owner *string) error {
+	if err := requireOwnerOnConn(ctx, conn, owner, "", "", rowID, s.now()); err != nil {
+		return err
+	}
+	_, err := conn.ExecContext(ctx, `UPDATE agent_message_images SET job_id = ? WHERE id = ?`, jobID, rowID)
+	return err
 }
 
 // SettleImage records an image row's terminal outcome; deleted gallery entries become NULL image_id.

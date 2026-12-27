@@ -13,6 +13,7 @@ import (
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/secrets"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/schemas/generation"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/schemas/provider"
+	ijstore "github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/imagejobs"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/settings"
 )
 
@@ -103,8 +104,8 @@ func EditSourceFromPayload(m map[string]any) EditImageSource {
 }
 
 // EditInputs groups staged source images, mask, and markup. UploadReservation
-// carries the pre-enqueue staging reservation (P1-10) for router-driven edit
-// requests; agent-driven requests leave it nil.
+// carries the pre-enqueue staging reservation (P1-10) for router- and
+// agent-driven edit requests and is handed off atomically at enqueue.
 type EditInputs struct {
 	Sources           []EditImageSource
 	Mask              *EditImageSource
@@ -499,12 +500,13 @@ func (s *Service) QueueAgentGeneration(
 	req *generation.GenerateRequest,
 	snapshot *settings.PresetRecord,
 	agentTurnID, agentConversationID string,
+	opts ...ijstore.EnqueueImageJobOption,
 ) (generation.GenerateJobResponse, error) {
 	admitted, err := s.AdmitGeneration(ctx, req, snapshot)
 	if err != nil {
 		return generation.GenerateJobResponse{}, err
 	}
-	return s.Enqueue(ctx, admitted, "Queued image generation", "", &agentTurnID, &agentConversationID)
+	return s.Enqueue(ctx, admitted, "Queued image generation", "", &agentTurnID, &agentConversationID, opts...)
 }
 
 // QueueAgentEdit admits and enqueues an Agent-triggered image edit job pinned to snapshot.
@@ -514,12 +516,13 @@ func (s *Service) QueueAgentEdit(
 	inputs *EditInputs,
 	snapshot *settings.PresetRecord,
 	agentTurnID, agentConversationID string,
+	opts ...ijstore.EnqueueImageJobOption,
 ) (generation.GenerateJobResponse, error) {
 	admitted, err := s.AdmitEdit(ctx, req, inputs, snapshot)
 	if err != nil {
 		return generation.GenerateJobResponse{}, err
 	}
-	return s.Enqueue(ctx, admitted, "Queued image edit", "", &agentTurnID, &agentConversationID)
+	return s.Enqueue(ctx, admitted, "Queued image edit", "", &agentTurnID, &agentConversationID, opts...)
 }
 
 func sliceToBoolSet(items []string) map[string]bool {

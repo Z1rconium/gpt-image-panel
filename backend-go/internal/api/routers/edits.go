@@ -151,6 +151,10 @@ func (h *EditsHandler) handleEditMultipart(w http.ResponseWriter, r *http.Reques
 }
 
 func (h *EditsHandler) finishEdit(w http.ResponseWriter, r *http.Request, req *generation.EditRequest, inputs *imagejobs.EditInputs) {
+	if inputs != nil && inputs.UploadReservation != nil {
+		// Successful enqueue hands the row off atomically; failure releases it.
+		defer inputs.UploadReservation.Release()
+	}
 	resp, err := h.jobs.QueueImageEdit(r.Context(), req, inputs)
 	if err != nil {
 		imagejobs.CleanupEditSources(inputs.AllSources())

@@ -251,16 +251,15 @@ static int img_vips_inspect_raster(const void *buf, size_t len, int64_t max_pixe
 		vips_error("imaging", "image exceeds pixel safety limit");
 		return -2;
 	}
-	// Force a full decode to verify integrity, but keep the raster in C
-	// memory: write_to_memory measures ~2x faster than a vips_avg walk on
-	// this build, and the transient buffer never reaches the Go heap.
-	size_t raster_len = 0;
-	void *raster = vips_image_write_to_memory(probe, &raster_len);
-	g_object_unref(probe);
-	if (raster == NULL) {
+	// Force a streaming full decode to verify integrity without materializing
+	// a complete native raster. write_to_memory would allocate w*h*bands bytes
+	// for every validation, allowing a small compressed input to exhaust RAM.
+	double average = 0;
+	if (vips_avg(probe, &average, NULL) != 0) {
+		g_object_unref(probe);
 		return -1;
 	}
-	g_free(raster);
+	g_object_unref(probe);
 	*out_w = w;
 	*out_h = h;
 	return 0;
@@ -721,7 +720,8 @@ func RenderThumbnailWebPFromFile(path string, maxSide int, maxFileBytes int64, m
 	return dst, int(outW), int(outH), outAlpha != 0, nil
 }
 
-// InspectRaster forces full pixel decoding via libvips to verify integrity and return dimensions.
+// InspectRaster forces a streaming full pixel decode via libvips to verify
+// integrity and return dimensions without materializing a complete raster.
 func InspectRaster(src []byte, maxPixels int64) (w, h int, err error) {
 	if err := InitVips(); err != nil {
 		return 0, 0, err

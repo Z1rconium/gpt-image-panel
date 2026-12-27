@@ -808,6 +808,20 @@ type EnqueueImageJobOption func(*enqueueImageJobOptions)
 
 type enqueueImageJobOptions struct {
 	editUploadHandoffID string
+	transactionHooks    []EnqueueTransactionHook
+}
+
+// EnqueueTransactionHook runs inside the enqueue SQLite transaction. Returning
+// an error rolls back the parent job, units, and reservation changes together.
+type EnqueueTransactionHook func(ctx context.Context, conn *sql.Conn, job *JobRecord) error
+
+// WithEnqueueTransactionHook adds work that must commit atomically with the job.
+func WithEnqueueTransactionHook(hook EnqueueTransactionHook) EnqueueImageJobOption {
+	return func(o *enqueueImageJobOptions) {
+		if hook != nil {
+			o.transactionHooks = append(o.transactionHooks, hook)
+		}
+	}
 }
 
 // WithEditUploadHandoff releases the pre-enqueue upload reservation with the
@@ -947,6 +961,11 @@ func (s *Store) EnqueueImageJob(
 		defer stmt.Close()
 		for _, u := range units {
 			if _, err := stmt.ExecContext(ctx, u.sqlValues(reqJSON, editJSON)...); err != nil {
+				return err
+			}
+		}
+		for _, hook := range o.transactionHooks {
+			if err := hook(ctx, conn, parent); err != nil {
 				return err
 			}
 		}

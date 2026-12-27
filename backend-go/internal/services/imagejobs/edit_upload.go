@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"strconv"
+	"sync"
 	"time"
 
 	domainerr "github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/errors"
@@ -49,8 +50,9 @@ func isEditUploadReservationErr(err error) bool {
 }
 
 // EditUploadBudgetBytes returns the pending edit-source byte budget shared by
-// in-flight validating requests and enqueued jobs, mirroring the EnqueueImageJob
-// derivation (config default 200 MiB; a non-positive budget means unlimited).
+// in-flight multipart, gallery, and Agent staging plus enqueued jobs, mirroring
+// the EnqueueImageJob derivation (config default 200 MiB; non-positive means
+// unlimited).
 func (s *Service) EditUploadBudgetBytes() int64 {
 	mb := int64(200)
 	if cfg := s.cfgStore.Load(); cfg != nil && cfg.MaxPendingEditSourceMB >= 0 {
@@ -84,8 +86,10 @@ func (s *Service) editUploadMaxInFlight() int {
 type EditUploadReservation struct {
 	s      *Service
 	id     string
-	bytes  int64
 	budget int64
+
+	mu    sync.Mutex
+	bytes int64
 }
 
 // AcquireEditUploadReservation takes a staging reservation for estimate bytes.
@@ -119,6 +123,8 @@ func (r *EditUploadReservation) ReservedBytes() int64 {
 	if r == nil {
 		return 0
 	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	return r.bytes
 }
 
@@ -126,7 +132,16 @@ func (r *EditUploadReservation) ReservedBytes() int64 {
 // the budget when growth is required. It is a cheap no-op while the
 // reservation already covers the staged total.
 func (r *EditUploadReservation) ensureCapacity(ctx context.Context, needed int64) error {
-	if r == nil || needed <= r.bytes {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.ensureCapacityLocked(ctx, needed)
+}
+
+func (r *EditUploadReservation) ensureCapacityLocked(ctx context.Context, needed int64) error {
+	if needed <= r.bytes {
 		return nil
 	}
 	ok, reason, err := r.s.store.SetEditUploadReservationSize(ctx, r.id, needed, r.budget, time.Now().UTC())
@@ -140,10 +155,33 @@ func (r *EditUploadReservation) ensureCapacity(ctx context.Context, needed int64
 	return nil
 }
 
+// reserveAdditional atomically grows the reservation by additional bytes.
+// Gallery copies use this before their first temp-file write.
+func (r *EditUploadReservation) reserveAdditional(ctx context.Context, additional int64) error {
+	if r == nil || additional <= 0 {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.ensureCapacityLocked(ctx, r.bytes+additional)
+}
+
 // settle corrects the reservation to the actual staged total: growth past the
 // current reservation is budget-verified, shrinking is unconditional.
 func (r *EditUploadReservation) settle(ctx context.Context, actual int64) error {
-	if r == nil || actual == r.bytes {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.settleLocked(ctx, actual)
+}
+
+func (r *EditUploadReservation) settleLocked(ctx context.Context, actual int64) error {
+	if actual < 0 {
+		return errEditUploadReservationGone
+	}
+	if actual == r.bytes {
 		return nil
 	}
 	ok, reason, err := r.s.store.SetEditUploadReservationSize(ctx, r.id, actual, r.budget, time.Now().UTC())
@@ -157,12 +195,26 @@ func (r *EditUploadReservation) settle(ctx context.Context, actual int64) error 
 	return nil
 }
 
+// releaseReplacedInput releases the original raw allocation after an atomic
+// EXIF rename. The normalized output was already added by reserveAdditional
+// before the temporary write, so adding it here would count it twice.
+func (r *EditUploadReservation) releaseReplacedInput(ctx context.Context, previous int64) error {
+	if r == nil {
+		return nil
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.settleLocked(ctx, r.bytes-previous)
+}
+
 // Release deletes the reservation row. It is idempotent: after the enqueue
 // handoff the row is already gone and Release is a no-op.
 func (r *EditUploadReservation) Release() {
 	if r == nil || r.s == nil || r.id == "" {
 		return
 	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
 	// Release may run from a defer after the request context is gone; use a
 	// detached context like the gallery import reservation does.
 	_, _ = r.s.store.ReleaseEditSourceReservation(context.Background(), r.id)
@@ -360,6 +412,7 @@ func (st *EditUploadStaging) spool(
 	onErr func(error),
 ) error {
 	src, err := st.s.CopyEditSourceStreamToTemp(
+		ctx,
 		&reservationReader{ctx: ctx, st: st, r: body},
 		filename, contentType, emptyDetail, tooLargeDetail, readErrDetail,
 		maxBytes, false, nil, "",
@@ -374,7 +427,6 @@ func (st *EditUploadStaging) spool(
 		return nil
 	}
 	st.stagedFiles = append(st.stagedFiles, src)
-	st.stagedBytes += src.ByteSize
 	*bucket = append(*bucket, stagedUploadPart{filename: filename, contentType: contentType, src: src})
 	return nil
 }
@@ -431,7 +483,7 @@ func (st *EditUploadStaging) Finish(ctx context.Context, galleryPrimaryID string
 	}
 	if len(st.markupParts) == 1 {
 		src := st.markupParts[0].src
-		w, h, byteSize, nerr := st.s.NormalizeStagedEditSource(src.TempPath, src.Filename, src.ContentType, nil)
+		w, h, byteSize, nerr := st.s.NormalizeStagedEditSource(ctx, src.TempPath, src.Filename, src.ContentType, nil, st.res)
 		if nerr != nil {
 			return fail(nerr)
 		}
@@ -490,14 +542,8 @@ func (st *EditUploadStaging) Finish(ctx context.Context, galleryPrimaryID string
 		st.stagedFiles = append(st.stagedFiles, src)
 		sources = append(sources, src)
 	}
-	accountGallery := func(src EditImageSource) error {
-		// Gallery files are server-local and size-known; grow the reservation
-		// as they are staged so the enqueue handoff covers them too.
-		st.stagedBytes += src.ByteSize
-		return st.res.ensureCapacity(ctx, st.stagedBytes)
-	}
 	decodeUpload := func(part *stagedUploadPart, maskSize *[2]int) error {
-		w, h, byteSize, nerr := st.s.NormalizeStagedEditSource(part.src.TempPath, part.src.Filename, part.src.ContentType, maskSize)
+		w, h, byteSize, nerr := st.s.NormalizeStagedEditSource(ctx, part.src.TempPath, part.src.Filename, part.src.ContentType, maskSize, st.res)
 		if nerr != nil {
 			return nerr
 		}
@@ -506,13 +552,9 @@ func (st *EditUploadStaging) Finish(ctx context.Context, galleryPrimaryID string
 	}
 
 	if galleryPrimaryID != "" {
-		prim, gerr := st.s.ReadGalleryEditSource(ctx, galleryPrimaryID, maskDim)
+		prim, gerr := st.s.ReadGalleryEditSource(ctx, galleryPrimaryID, maskDim, st.res)
 		if gerr != nil {
 			return fail(gerr)
-		}
-		if aerr := accountGallery(prim); aerr != nil {
-			CleanupEditSources([]EditImageSource{prim})
-			return fail(aerr)
 		}
 		addStaged(prim)
 		for _, part := range uploads {
@@ -533,29 +575,21 @@ func (st *EditUploadStaging) Finish(ctx context.Context, galleryPrimaryID string
 			addStaged(part.src)
 		}
 	} else if len(refIDs) > 0 {
-		refSrcs, rerr := st.s.ReadGalleryReferenceEditSources(ctx, refIDs, maskDim)
+		refSrcs, rerr := st.s.ReadGalleryReferenceEditSources(ctx, refIDs, maskDim, st.res)
 		if rerr != nil {
 			return fail(rerr)
 		}
 		for _, src := range refSrcs {
-			if aerr := accountGallery(src); aerr != nil {
-				CleanupEditSources(refSrcs)
-				return fail(aerr)
-			}
 			addStaged(src)
 		}
 	}
 	if galleryPrimaryID != "" || len(uploads) > 0 {
 		if len(refIDs) > 0 {
-			refSrcs, rerr := st.s.ReadGalleryReferenceEditSources(ctx, refIDs, nil)
+			refSrcs, rerr := st.s.ReadGalleryReferenceEditSources(ctx, refIDs, nil, st.res)
 			if rerr != nil {
 				return fail(rerr)
 			}
 			for _, src := range refSrcs {
-				if aerr := accountGallery(src); aerr != nil {
-					CleanupEditSources(refSrcs)
-					return fail(aerr)
-				}
 				addStaged(src)
 			}
 		}

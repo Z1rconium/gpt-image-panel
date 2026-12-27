@@ -141,6 +141,7 @@ func (s *Service) Enqueue(
 	queuedMessage string,
 	jobID string,
 	agentTurnID, agentConversationID *string,
+	opts ...ijstore.EnqueueImageJobOption,
 ) (generation.GenerateJobResponse, error) {
 	cfg := s.cfgStore.Load()
 	// Credentials/webhook are validated for the new job here, so verify the
@@ -324,12 +325,22 @@ func (s *Service) Enqueue(
 	}
 
 	reqPayload := BuildRequestPayload(admitted)
+	// Settle transient chunk/EXIF peak accounting to the exact final source
+	// bytes before the atomic handoff. This covers Agent, multipart, and the
+	// legacy form path uniformly and re-checks capacity if the final size grew.
+	if admitted.Inputs != nil && admitted.Inputs.UploadReservation != nil {
+		if err := admitted.Inputs.UploadReservation.settle(ctx, pendingEditSourceBytes); err != nil {
+			return generation.GenerateJobResponse{}, err
+		}
+	}
 	// P1-10: hand the pre-enqueue upload reservation to the formal
 	// edit_source reservation atomically inside the enqueue transaction.
 	handoffID := ""
 	if admitted.Inputs != nil && admitted.Inputs.UploadReservation != nil {
 		handoffID = admitted.Inputs.UploadReservation.ID()
 	}
+	enqueueOpts := append([]ijstore.EnqueueImageJobOption{}, opts...)
+	enqueueOpts = append(enqueueOpts, handoffOpts(handoffID)...)
 	storedJob, _, err := s.store.EnqueueImageJob(
 		ctx,
 		parent,
@@ -344,7 +355,7 @@ func (s *Service) Enqueue(
 		maxActive,
 		maxQueued,
 		maxPendingBytes,
-		handoffOpts(handoffID)...,
+		enqueueOpts...,
 	)
 	if err != nil {
 		if errors.Is(err, ijstore.ErrImageJobQueueFull) {

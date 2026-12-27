@@ -359,3 +359,121 @@ func TestEditUploadStagingValidationPrecedence(t *testing.T) {
 		t.Fatalf("staging residue: %d entries", len(entries))
 	}
 }
+
+func makeNoiseTestPNG(t *testing.T, w, h int) []byte {
+	t.Helper()
+	img := image.NewNRGBA(image.Rect(0, 0, w, h))
+	state := uint32(0x12345678)
+	for i := 0; i < len(img.Pix); i += 4 {
+		state ^= state << 13
+		state ^= state >> 17
+		state ^= state << 5
+		img.Pix[i] = byte(state)
+		img.Pix[i+1] = byte(state >> 8)
+		img.Pix[i+2] = byte(state >> 16)
+		img.Pix[i+3] = 0xff
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("png.Encode: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func editSourceReservationBytes(t *testing.T, database *db.DB, jobID string) int64 {
+	t.Helper()
+	var byteCount int64
+	err := database.Read(context.Background(), func(conn *sql.Conn) error {
+		return conn.QueryRowContext(context.Background(),
+			`SELECT byte_count FROM edit_source_reservations WHERE job_id = ?`, jobID).Scan(&byteCount)
+	})
+	if err != nil {
+		t.Fatalf("read reservation bytes for %q: %v", jobID, err)
+	}
+	return byteCount
+}
+
+func TestEditUploadStagingStreamedBytesCountedOnce(t *testing.T) {
+	t.Parallel()
+	svc, database, cfgStore, _ := newTestImageJobsService(t, nil)
+	cfg := cfgStore.Load()
+	cfg.MaxPendingEditSourceMB = 1
+	cfg.MaxActiveGenerateJobs = 10
+	cfg.MaxQueuedGenerateJobs = 10
+	cfgStore.Swap(cfg)
+
+	const budget int64 = 1024 * 1024
+	src := makeNoiseTestPNG(t, 360, 360)
+	chunkBytes := int64(len(src))
+	actualTotal := 2 * chunkBytes
+	// Each part arrives as one streamed chunk. The real total must fit, while
+	// counting the first chunk twice would reject the second chunk's growth.
+	if actualTotal > budget || 3*chunkBytes <= budget {
+		t.Fatalf("chunk size %d does not exercise the double-count boundary (actual=%d budget=%d)", chunkBytes, actualTotal, budget)
+	}
+
+	ctx := context.Background()
+	res, err := svc.AcquireEditUploadReservation(ctx, 0)
+	if err != nil {
+		t.Fatalf("acquire: %v", err)
+	}
+	defer res.Release()
+	staging := svc.NewEditUploadStaging(res)
+	defer staging.Cleanup()
+
+	if err := staging.StageFilePart(ctx, "image", "first.png", "image/png", bytes.NewReader(src)); err != nil {
+		t.Fatalf("stage first chunk: %v", err)
+	}
+	if err := staging.StageFilePart(ctx, "image[]", "second.png", "image/png", bytes.NewReader(src)); err != nil {
+		t.Fatalf("stage second chunk within actual budget: %v", err)
+	}
+	if got := staging.StagedBytes(); got != actualTotal {
+		t.Fatalf("staged bytes = %d, want exact streamed total %d", got, actualTotal)
+	}
+	if got := res.ReservedBytes(); got != actualTotal {
+		t.Fatalf("reserved bytes = %d, want exact streamed total %d", got, actualTotal)
+	}
+	if got := editSourceReservationBytes(t, database, res.ID()); got != actualTotal {
+		t.Fatalf("stored upload reservation = %d, want %d", got, actualTotal)
+	}
+
+	inputs, err := staging.Finish(ctx, "", nil)
+	if err != nil {
+		t.Fatalf("finish: %v", err)
+	}
+	defer CleanupEditSources(inputs.AllSources())
+	if got := staging.StagedBytes(); got != actualTotal {
+		t.Fatalf("staged bytes after final settlement = %d, want %d", got, actualTotal)
+	}
+	if got := res.ReservedBytes(); got != actualTotal {
+		t.Fatalf("reserved bytes after final settlement = %d, want %d", got, actualTotal)
+	}
+	if got := editSourceReservationBytes(t, database, res.ID()); got != actualTotal {
+		t.Fatalf("stored upload reservation after settlement = %d, want %d", got, actualTotal)
+	}
+
+	allSources := inputs.AllSources()
+	payload := make([]map[string]any, 0, len(allSources))
+	var formalTotal int64
+	for _, source := range allSources {
+		payload = append(payload, source.ToPayload())
+		formalTotal += source.ByteSize
+	}
+	if formalTotal != actualTotal {
+		t.Fatalf("formal source bytes = %d, want %d", formalTotal, actualTotal)
+	}
+	const jobID = "streamed-edit"
+	if _, _, err := svc.store.EnqueueImageJob(ctx,
+		&ijstore.JobRecord{JobID: jobID, Status: "queued"}, "edit",
+		map[string]any{"prompt": "hi"}, 1, "", "", "/v1/images/edits",
+		payload, formalTotal, 10, 10, budget,
+		ijstore.WithEditUploadHandoff(res.ID())); err != nil {
+		t.Fatalf("enqueue with handoff: %v", err)
+	}
+	if got := countEditSourceReservationRows(t, database, `job_id = ?`, res.ID()); got != 0 {
+		t.Fatalf("upload reservation rows after handoff = %d, want 0", got)
+	}
+	if got := editSourceReservationBytes(t, database, jobID); got != actualTotal {
+		t.Fatalf("formal reservation = %d, want exact actual total %d", got, actualTotal)
+	}
+}

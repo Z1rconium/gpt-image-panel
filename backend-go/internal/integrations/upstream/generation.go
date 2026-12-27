@@ -175,17 +175,50 @@ func (s *Service) AdjustBudgetCapacity(limitBytes int64) {
 	s.budget.AdjustCapacity(limitBytes)
 }
 
-// ReservePostProcessing acquires the pixel weight of one post-processing phase
-// (paste-back, chroma removal) against the upstream memory budget (P1-5): the
-// task reservation is released when the upstream API method returns, but the
-// actual paste-back/chroma work runs later in the job executor, so it must
-// re-acquire its own weight before executing. The caller releases the closure
-// once the settled bytes are no longer referenced.
+// ReservePostProcessing acquires the pixel weight of one decoded-raster phase
+// (paste-back, chroma removal, or staged EXIF rewriting) against the shared
+// upstream memory budget (P1-5). Upstream task reservations are released when
+// the API method returns, while later executor/normalization work must acquire
+// its own weight before decoding. The caller releases the closure once the
+// decoded bytes are no longer referenced.
 func (s *Service) ReservePostProcessing(ctx context.Context, pixels int64) (func(), error) {
-	if s == nil || s.budget == nil || pixels <= 0 {
+	if pixels <= 0 {
 		return func() {}, nil
 	}
-	return s.budget.Reserve(ctx, pixels*postProcessingBytesPerPixel)
+	return s.ReserveMemoryBytes(ctx, pixels*postProcessingBytesPerPixel)
+}
+
+// ReserveMemoryBytes acquires a byte-denominated reservation from the same
+// shared budget used for downloads and decoded post-processing. It covers
+// compressed input buffers that are alive during validation/normalization.
+func (s *Service) ReserveMemoryBytes(ctx context.Context, bytes int64) (func(), error) {
+	if s == nil || s.budget == nil || bytes <= 0 {
+		return func() {}, nil
+	}
+	return s.budget.Reserve(ctx, bytes)
+}
+
+// TryReservePostProcessing is the non-blocking form used by staged
+// normalization after it already holds a compressed-input reservation.
+// Waiting for a second reservation in that state can starve concurrent
+// operations until their contexts expire, so capacity pressure fails fast.
+func (s *Service) TryReservePostProcessing(pixels int64) (func(), error) {
+	if pixels <= 0 {
+		return func() {}, nil
+	}
+	return s.TryReserveMemoryBytes(pixels * postProcessingBytesPerPixel)
+}
+
+// TryReserveMemoryBytes acquires shared budget capacity without waiting.
+func (s *Service) TryReserveMemoryBytes(bytes int64) (func(), error) {
+	if s == nil || s.budget == nil || bytes <= 0 {
+		return func() {}, nil
+	}
+	release, ok := s.budget.TryReserve(bytes)
+	if !ok {
+		return nil, fmt.Errorf("upstream memory budget is busy")
+	}
+	return release, nil
 }
 
 func (s *Service) prepareUpstreamRequest(ctx context.Context, apiURL, apiKey, apiPath, socks5Proxy string, jsonCT bool) (targetURL string, client *http.Client, headers http.Header, err error) {

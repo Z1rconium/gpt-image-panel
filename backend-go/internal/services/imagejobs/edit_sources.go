@@ -89,6 +89,7 @@ func ValidateEditSourceHeader(
 
 // CopyEditSourceStreamToTemp streams src into a temp file, validates header + optional EXIF decode, and returns metadata.
 func (s *Service) CopyEditSourceStreamToTemp(
+	ctx context.Context,
 	src io.Reader,
 	filename, contentType string,
 	emptyDetail, tooLargeDetail, readErrDetail string,
@@ -96,9 +97,14 @@ func (s *Service) CopyEditSourceStreamToTemp(
 	validateDecode bool,
 	orientationMaskSize *[2]int,
 	galleryImageID string,
+	reservations ...*EditUploadReservation,
 ) (EditImageSource, error) {
 	if maxBytes <= 0 {
 		maxBytes = s.maxUploadBytes()
+	}
+	var reservation *EditUploadReservation
+	if len(reservations) > 0 {
+		reservation = reservations[0]
 	}
 	f, tempPath, err := s.createEditSourceTempFile(filename)
 	if err != nil {
@@ -130,6 +136,15 @@ func (s *Service) CopyEditSourceStreamToTemp(
 				header = append(header, chunk[:take]...)
 			}
 			_, _ = digest.Write(chunk)
+			if reservation != nil {
+				// Gallery/legacy copies do not use reservationReader: acquire
+				// each actual chunk before it reaches the temp file. Streamed
+				// multipart calls pass no reservation here and retain their
+				// existing reader as the sole input-byte counter.
+				if rerr := reservation.reserveAdditional(ctx, int64(n)); rerr != nil {
+					return EditImageSource{}, rerr
+				}
+			}
 			if _, werr := f.Write(chunk); werr != nil {
 				return EditImageSource{}, &domainerr.DomainError{Status: http.StatusInternalServerError, Detail: readErrDetail, Err: werr}
 			}
@@ -158,7 +173,7 @@ func (s *Service) CopyEditSourceStreamToTemp(
 
 	var w, h int
 	if validateDecode {
-		normW, normH, normBytes, verr := s.NormalizeStagedEditSource(tempPath, filename, contentType, orientationMaskSize)
+		normW, normH, normBytes, verr := s.NormalizeStagedEditSource(ctx, tempPath, filename, contentType, orientationMaskSize, reservations...)
 		if verr != nil {
 			return EditImageSource{}, verr
 		}
@@ -187,11 +202,13 @@ func (s *Service) CopyEditSourceStreamToTemp(
 
 // CopyEditSourceFileToTemp copies a local image file to a staged edit-source temp file.
 func (s *Service) CopyEditSourceFileToTemp(
+	ctx context.Context,
 	path, filename, contentType string,
 	emptyDetail, tooLargeDetail, readErrDetail string,
 	maxBytes int64,
 	orientationMaskSize *[2]int,
 	galleryImageID string,
+	reservations ...*EditUploadReservation,
 ) (EditImageSource, error) {
 	f, err := os.Open(path)
 	if err != nil {
@@ -199,7 +216,7 @@ func (s *Service) CopyEditSourceFileToTemp(
 	}
 	defer f.Close()
 	return s.CopyEditSourceStreamToTemp(
-		f, filename, contentType, emptyDetail, tooLargeDetail, readErrDetail, maxBytes, true, orientationMaskSize, galleryImageID,
+		ctx, f, filename, contentType, emptyDetail, tooLargeDetail, readErrDetail, maxBytes, true, orientationMaskSize, galleryImageID, reservations...,
 	)
 }
 
@@ -209,13 +226,49 @@ func (s *Service) CopyEditSourceFileToTemp(
 // possibly re-encoded size back into src. Streaming staging defers this call
 // until every part is staged, so out-of-order mask parts still bound the first
 // image's EXIF/mask relationship.
-func (s *Service) NormalizeStagedEditSource(tempPath, filename, contentType string, maskSize *[2]int) (int, int, int64, error) {
+func (s *Service) NormalizeStagedEditSource(ctx context.Context, tempPath, filename, contentType string, maskSize *[2]int, reservations ...*EditUploadReservation) (int, int, int64, error) {
 	maxPixels := int64(100_000_000)
 	if cfg := s.cfgStore.Load(); cfg != nil && cfg.MaxImagePixels > 0 {
 		maxPixels = int64(cfg.MaxImagePixels)
 	}
-	_, w, h, byteSize, err := imaging.ValidateAndNormalizeImageFile(tempPath, filename, contentType, maxPixels, maskSize)
+	var reservation *EditUploadReservation
+	if len(reservations) > 0 {
+		reservation = reservations[0]
+	}
+	opts := imaging.NormalizeImageFileOptions{
+		MaxPixels: maxPixels,
+		MaxBytes:  s.maxUploadBytes(),
+		MaskSize:  maskSize,
+		ReserveInputBytes: func(ctx context.Context, bytes int64) (func(), error) {
+			release, err := s.upstream.ReserveMemoryBytes(ctx, bytes)
+			if err != nil {
+				return nil, &domainerr.DomainError{Status: http.StatusTooManyRequests, Detail: "Image processing capacity is busy. Please retry later.", Err: err}
+			}
+			return release, nil
+		},
+		ReserveDecodedPixels: func(_ context.Context, pixels int64) (func(), error) {
+			release, err := s.upstream.TryReservePostProcessing(pixels)
+			if err != nil {
+				return nil, &domainerr.DomainError{Status: http.StatusTooManyRequests, Detail: "Image processing capacity is busy. Please retry later.", Err: err}
+			}
+			return release, nil
+		},
+	}
+	if reservation != nil {
+		opts.ReserveOutputBytes = reservation.reserveAdditional
+		opts.CommitOutputBytes = func(ctx context.Context, previous, _ int64) error {
+			return reservation.releaseReplacedInput(ctx, previous)
+		}
+	}
+	_, w, h, byteSize, err := imaging.ValidateAndNormalizeImageFile(ctx, tempPath, filename, contentType, opts)
 	if err != nil {
+		var domErr *domainerr.DomainError
+		if errors.As(err, &domErr) {
+			return 0, 0, 0, domErr
+		}
+		if errors.Is(err, imaging.ErrImageExceedsByteLimit) {
+			return 0, 0, 0, &domainerr.DomainError{Status: http.StatusRequestEntityTooLarge, Detail: "Image exceeds the configured byte limit", Err: err}
+		}
 		return 0, 0, 0, &domainerr.DomainError{Status: http.StatusBadRequest, Detail: err.Error(), Err: err}
 	}
 	return w, h, byteSize, nil
@@ -231,7 +284,7 @@ func CleanupEditSources(sources []EditImageSource) {
 }
 
 // ReadGalleryEditSource copies and validates the primary gallery image into temp edit-source storage.
-func (s *Service) ReadGalleryEditSource(ctx context.Context, imageID string, orientationMaskSize *[2]int) (EditImageSource, error) {
+func (s *Service) ReadGalleryEditSource(ctx context.Context, imageID string, orientationMaskSize *[2]int, reservations ...*EditUploadReservation) (EditImageSource, error) {
 	entry, err := s.gallery.GetGalleryEntry(ctx, imageID)
 	if err != nil {
 		return EditImageSource{}, err
@@ -244,7 +297,8 @@ func (s *Service) ReadGalleryEditSource(ctx context.Context, imageID string, ori
 	if !ok {
 		return EditImageSource{}, &domainerr.DomainError{Status: http.StatusNotFound, Detail: "Gallery image file not found"}
 	}
-	if st, serr := os.Stat(path); serr != nil || st.IsDir() {
+	st, serr := os.Stat(path)
+	if serr != nil || !st.Mode().IsRegular() {
 		return EditImageSource{}, &domainerr.DomainError{Status: http.StatusNotFound, Detail: "Gallery image file not found"}
 	}
 	ct := media.ImageContentTypeForFilename(filepath.Base(path))
@@ -252,16 +306,27 @@ func (s *Service) ReadGalleryEditSource(ctx context.Context, imageID string, ori
 	if cfg != nil && cfg.MaxFileSizeMB > 0 {
 		maxMB = cfg.MaxFileSizeMB
 	}
+	tooLargeDetail := fmt.Sprintf("Gallery image is too large. Max size is %d MB.", maxMB)
+	maxBytes := int64(maxMB) * 1024 * 1024
+	if st.Size() > maxBytes {
+		return EditImageSource{}, &domainerr.DomainError{Status: http.StatusBadRequest, Detail: tooLargeDetail}
+	}
+	var reservation *EditUploadReservation
+	if len(reservations) > 0 {
+		reservation = reservations[0]
+	}
 	return s.CopyEditSourceFileToTemp(
+		ctx,
 		path,
 		filepath.Base(path),
 		ct,
 		"Gallery image is empty",
-		fmt.Sprintf("Gallery image is too large. Max size is %d MB.", maxMB),
+		tooLargeDetail,
 		"Failed to read gallery image",
-		0,
+		maxBytes,
 		orientationMaskSize,
 		imageID,
+		reservation,
 	)
 }
 
@@ -270,11 +335,17 @@ func (s *Service) ReadGalleryReferenceEditSources(
 	ctx context.Context,
 	referenceIDs []string,
 	orientationMaskSize *[2]int,
+	reservations ...*EditUploadReservation,
 ) ([]EditImageSource, error) {
 	cfg := s.cfgStore.Load()
 	maxMB := 50
 	if cfg != nil && cfg.MaxFileSizeMB > 0 {
 		maxMB = cfg.MaxFileSizeMB
+	}
+	maxBytes := int64(maxMB) * 1024 * 1024
+	var reservation *EditUploadReservation
+	if len(reservations) > 0 {
+		reservation = reservations[0]
 	}
 	var out []EditImageSource
 	for i, refID := range referenceIDs {
@@ -301,9 +372,14 @@ func (s *Service) ReadGalleryReferenceEditSources(
 			CleanupEditSources(out)
 			return nil, &domainerr.DomainError{Status: http.StatusNotFound, Detail: "Gallery image file not found: " + refID}
 		}
-		if st, serr := os.Stat(path); serr != nil || st.IsDir() {
+		st, serr := os.Stat(path)
+		if serr != nil || !st.Mode().IsRegular() {
 			CleanupEditSources(out)
 			return nil, &domainerr.DomainError{Status: http.StatusNotFound, Detail: "Gallery image file not found: " + refID}
+		}
+		if st.Size() > maxBytes {
+			CleanupEditSources(out)
+			return nil, &domainerr.DomainError{Status: http.StatusBadRequest, Detail: fmt.Sprintf("Gallery reference image is too large. Max size is %d MB.", maxMB)}
 		}
 		ct := media.ImageContentTypeForFilename(filepath.Base(path))
 		if ct == "image/svg+xml" || ct == "image/gif" {
@@ -315,15 +391,17 @@ func (s *Service) ReadGalleryReferenceEditSources(
 			maskSz = orientationMaskSize
 		}
 		src, cerr := s.CopyEditSourceFileToTemp(
+			ctx,
 			path,
 			filepath.Base(path),
 			ct,
 			"Gallery reference image is empty",
 			fmt.Sprintf("Gallery reference image is too large. Max size is %d MB.", maxMB),
 			"Failed to read gallery reference image",
-			0,
+			maxBytes,
 			maskSz,
 			refID,
+			reservation,
 		)
 		if cerr != nil {
 			CleanupEditSources(out)
@@ -468,11 +546,15 @@ func sniffMaskDimensions(mask *EditImageSource) *[2]int {
 	return &dims
 }
 
-func (s *Service) readEditUploadSources(uploads []*multipart.FileHeader, orientationMaskSize *[2]int) ([]EditImageSource, error) {
+func (s *Service) readEditUploadSources(ctx context.Context, uploads []*multipart.FileHeader, orientationMaskSize *[2]int, reservations ...*EditUploadReservation) ([]EditImageSource, error) {
 	cfg := s.cfgStore.Load()
 	maxMB := 50
 	if cfg != nil && cfg.MaxFileSizeMB > 0 {
 		maxMB = cfg.MaxFileSizeMB
+	}
+	var reservation *EditUploadReservation
+	if len(reservations) > 0 {
+		reservation = reservations[0]
 	}
 	var out []EditImageSource
 	for i, fh := range uploads {
@@ -494,16 +576,18 @@ func (s *Service) readEditUploadSources(uploads []*multipart.FileHeader, orienta
 			fname = "image.png"
 		}
 		src, serr := s.CopyEditSourceStreamToTemp(
+			ctx,
 			f,
 			fname,
 			ResolveUploadContentType(fh),
 			"Uploaded image is empty.",
 			"Uploaded image is too large. Max size is "+strconv.Itoa(maxMB)+" MB.",
 			"Failed to read uploaded image",
-			0,
+			int64(maxMB)*1024*1024,
 			true,
 			maskDim,
 			"",
+			reservation,
 		)
 		_ = f.Close()
 		if serr != nil {
@@ -515,7 +599,7 @@ func (s *Service) readEditUploadSources(uploads []*multipart.FileHeader, orienta
 	return out, nil
 }
 
-func (s *Service) readEditUploadMask(mf *multipart.Form) (*EditImageSource, error) {
+func (s *Service) readEditUploadMask(ctx context.Context, mf *multipart.Form, reservations ...*EditUploadReservation) (*EditImageSource, error) {
 	if mf == nil {
 		return nil, nil
 	}
@@ -540,6 +624,7 @@ func (s *Service) readEditUploadMask(mf *multipart.Form) (*EditImageSource, erro
 		fname = "mask.png"
 	}
 	src, err := s.CopyEditSourceStreamToTemp(
+		ctx,
 		f,
 		fname,
 		"image/png",
@@ -550,6 +635,7 @@ func (s *Service) readEditUploadMask(mf *multipart.Form) (*EditImageSource, erro
 		false,
 		nil,
 		"",
+		reservations...,
 	)
 	if err != nil {
 		return nil, err
@@ -558,7 +644,7 @@ func (s *Service) readEditUploadMask(mf *multipart.Form) (*EditImageSource, erro
 	return &src, nil
 }
 
-func (s *Service) readEditUploadMarkup(mf *multipart.Form) (*EditImageSource, error) {
+func (s *Service) readEditUploadMarkup(ctx context.Context, mf *multipart.Form, reservations ...*EditUploadReservation) (*EditImageSource, error) {
 	if mf == nil {
 		return nil, nil
 	}
@@ -591,6 +677,7 @@ func (s *Service) readEditUploadMarkup(mf *multipart.Form) (*EditImageSource, er
 		fname = "markup.png"
 	}
 	src, err := s.CopyEditSourceStreamToTemp(
+		ctx,
 		f,
 		fname,
 		"image/png",
@@ -601,6 +688,7 @@ func (s *Service) readEditUploadMarkup(mf *multipart.Form) (*EditImageSource, er
 		true,
 		nil,
 		"",
+		reservations...,
 	)
 	if err != nil {
 		return nil, err
@@ -611,16 +699,31 @@ func (s *Service) readEditUploadMarkup(mf *multipart.Form) (*EditImageSource, er
 
 // PrepareEditInputs validates and stages uploaded sources, gallery references, mask, and markup from an edit form.
 // On error, all staged temp files are automatically removed.
-func (s *Service) PrepareEditInputs(ctx context.Context, form *multipart.Form, galleryPrimaryID string) (*EditInputs, error) {
+func (s *Service) PrepareEditInputs(ctx context.Context, form *multipart.Form, galleryPrimaryID string, reservations ...*EditUploadReservation) (*EditInputs, error) {
+	var reservation *EditUploadReservation
+	if len(reservations) > 0 {
+		reservation = reservations[0]
+	}
+	if reservation == nil {
+		var err error
+		reservation, err = s.AcquireEditUploadReservation(ctx, 0)
+		if err != nil {
+			return nil, err
+		}
+	}
 	var staged []EditImageSource
 	cleanupOnErr := true
 	defer func() {
-		if cleanupOnErr && len(staged) > 0 {
-			CleanupEditSources(staged)
+		if cleanupOnErr {
+			if len(staged) > 0 {
+				CleanupEditSources(staged)
+			}
+			// Release capacity only after the corresponding files are gone.
+			reservation.Release()
 		}
 	}()
 
-	markupSrc, err := s.readEditUploadMarkup(form)
+	markupSrc, err := s.readEditUploadMarkup(ctx, form, reservation)
 	if err != nil {
 		return nil, err
 	}
@@ -628,7 +731,7 @@ func (s *Service) PrepareEditInputs(ctx context.Context, form *multipart.Form, g
 		staged = append(staged, *markupSrc)
 	}
 
-	maskSrc, err := s.readEditUploadMask(form)
+	maskSrc, err := s.readEditUploadMask(ctx, form, reservation)
 	if err != nil {
 		return nil, err
 	}
@@ -664,14 +767,14 @@ func (s *Service) PrepareEditInputs(ctx context.Context, form *multipart.Form, g
 	var sources []EditImageSource
 
 	if hasGalleryPrimary {
-		prim, gerr := s.ReadGalleryEditSource(ctx, galleryPrimaryID, maskDim)
+		prim, gerr := s.ReadGalleryEditSource(ctx, galleryPrimaryID, maskDim, reservation)
 		if gerr != nil {
 			return nil, gerr
 		}
 		sources = append(sources, prim)
 		staged = append(staged, prim)
 		if len(uploads) > 0 {
-			upSrcs, uerr := s.readEditUploadSources(uploads, nil)
+			upSrcs, uerr := s.readEditUploadSources(ctx, uploads, nil, reservation)
 			if uerr != nil {
 				return nil, uerr
 			}
@@ -679,7 +782,7 @@ func (s *Service) PrepareEditInputs(ctx context.Context, form *multipart.Form, g
 			staged = append(staged, upSrcs...)
 		}
 		if len(refIDs) > 0 {
-			refSrcs, rerr := s.ReadGalleryReferenceEditSources(ctx, refIDs, nil)
+			refSrcs, rerr := s.ReadGalleryReferenceEditSources(ctx, refIDs, nil, reservation)
 			if rerr != nil {
 				return nil, rerr
 			}
@@ -687,14 +790,14 @@ func (s *Service) PrepareEditInputs(ctx context.Context, form *multipart.Form, g
 			staged = append(staged, refSrcs...)
 		}
 	} else if len(uploads) > 0 {
-		upSrcs, uerr := s.readEditUploadSources(uploads, maskDim)
+		upSrcs, uerr := s.readEditUploadSources(ctx, uploads, maskDim, reservation)
 		if uerr != nil {
 			return nil, uerr
 		}
 		sources = append(sources, upSrcs...)
 		staged = append(staged, upSrcs...)
 		if len(refIDs) > 0 {
-			refSrcs, rerr := s.ReadGalleryReferenceEditSources(ctx, refIDs, nil)
+			refSrcs, rerr := s.ReadGalleryReferenceEditSources(ctx, refIDs, nil, reservation)
 			if rerr != nil {
 				return nil, rerr
 			}
@@ -702,7 +805,7 @@ func (s *Service) PrepareEditInputs(ctx context.Context, form *multipart.Form, g
 			staged = append(staged, refSrcs...)
 		}
 	} else {
-		refSrcs, rerr := s.ReadGalleryReferenceEditSources(ctx, refIDs, maskDim)
+		refSrcs, rerr := s.ReadGalleryReferenceEditSources(ctx, refIDs, maskDim, reservation)
 		if rerr != nil {
 			return nil, rerr
 		}
@@ -719,8 +822,9 @@ func (s *Service) PrepareEditInputs(ctx context.Context, form *multipart.Form, g
 
 	cleanupOnErr = false
 	return &EditInputs{
-		Sources: sources,
-		Mask:    maskSrc,
-		Markup:  markupSrc,
+		Sources:           sources,
+		Mask:              maskSrc,
+		Markup:            markupSrc,
+		UploadReservation: reservation,
 	}, nil
 }
