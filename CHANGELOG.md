@@ -1,5 +1,14 @@
 # Changelog
 
+## v3.1.0
+
+- Choose the assistant, vision and Agent models from the current endpoint's `/v1/models` list in Settings. Search or refresh the list, or type a model ID manually.
+- Choose an Agent model for one message and its tool calls. The next message follows the saved settings. Changing the connection clears pending selections, and oversized attachment lists keep the draft intact.
+- Validate streamed tool calls, sanitize Agent replies, and improve cancellation and recovery of linked image jobs. Web search and image tools are mutually exclusive within a turn.
+- Verify proxy and destination TLS identities separately. Limit memory and staging space during image edits and orientation correction.
+- Add per-IP Agent limits of 60 turns per minute and USD 100 in tracked image estimates per rolling day by default. Set either limit to zero to disable it. Expired records are removed in batches.
+- **Upgrade** from SQLite schema 43 to 44 on startup. Back up `./data` before upgrading so you can restore the previous database if you roll back.
+
 ## v3.0.6
 
 - Land the SQLite database optimization plan (`plan/db-optimization-2026-12-18.md`) behind a fixed-seed, interleaved A/B benchmark harness (`internal/store/storetest` + `bench/dbopt-bench.sh`, benchstat across refs). Collection list merges the duplicate per-collection cover subquery into one `LEFT JOIN` (list `-50%`, single get `-45%`); a covering `gallery_collection_items` ordering index on `(collection_id, (position IS NULL), position, added_at, image_id)` replaces the narrower `(collection_id, position)` index so the reference-list, detail-ID and full-export queries drop their temporary sort (reference IDs `-29%`, export `-42%`, collection-item writes neutral) — shipped as an idempotent startup ensure because the shared schema version stays pinned at 43; unfiltered gallery stats split into two covering-index queries (`COUNT(*)` + total-bytes) cutting cache-miss reload `-44%`; and first deep-page jumps seed their anchor through the covering `(sort_seq, id)` index instead of scanning full rows (seed probe `-62%`). Redundant-index removal, write-transaction restructuring, SSE polling, WAL checkpoint and pool/memory tuning were measured and intentionally left unchanged (no significant win / already optimal).

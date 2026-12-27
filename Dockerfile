@@ -219,7 +219,7 @@ HEALTHCHECK --interval=30s --timeout=10s --start-period=10s --retries=3 \
 # never invalidates the filesystem layers above.
 ARG APP_VERSION=dev
 ARG VCS_REF=unknown
-LABEL org.opencontainers.image.source="https://github.com/Z1rconium/gpt-image-linux" \
+LABEL org.opencontainers.image.source="https://github.com/Z1rconium/gpt-image-panel" \
       org.opencontainers.image.version="${APP_VERSION}" \
       org.opencontainers.image.revision="${VCS_REF}"
 
