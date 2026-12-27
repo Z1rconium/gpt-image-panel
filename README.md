@@ -90,6 +90,8 @@ ACCESS_COOKIE_SECURE=false ACCESS_KEY_COOKIE_NAME=gpt_image_access docker-compos
 
 Keep `ACCESS_COOKIE_SECURE=true` when serving over HTTPS. To skip the access gate for local testing, leave `ACCESS_KEY` empty and set `ALLOW_UNAUTHENTICATED=true`.
 
+> **Single-workspace trust model:** `ACCESS_KEY` unlocks one shared workspace; it does not create per-user accounts or isolate conversations, gallery images, settings, or spending. Never share the key with untrusted people, and do not expose the instance to a public or multi-user audience. Use `ALLOW_UNAUTHENTICATED=true` only on a trusted loopback/local test instance.
+
 ### Docker
 
 ```bash
@@ -172,7 +174,7 @@ With `ENABLE_METRICS=true`, `/api/metrics` exposes SQLite coordination and image
 
 **Presets**: `/?apiUrl=https://api.example.com&apiModel=gpt-image-2` offers to create a preset with that URL and model — nothing is saved until you confirm, only `https` is accepted, and the parameters are stripped from the address bar (`?model=` is the gallery filter, hence `apiModel`). **Export** downloads a versioned JSON package that never contains the key, **Share link** copies a `?preset=` link, and **Import** previews a file, clipboard JSON, or shared link before applying.
 
-**Agent mode**: enable it in Settings → AI Assistant with a function-calling model, then switch to **Agent** in the header. Reference earlier images with `@round-1-image-1`, attach gallery images, and press Ctrl/Cmd+Enter; Stop cancels a running reply. **Send as new branch** and **Regenerate** create siblings of a historical turn, and **Conversation path** restores any path after reload — only ancestors on the executing path enter model history, and switching paths stops no work. Web search is off by default and requires a `/v1/responses` endpoint that supports it; incompatible configurations block submission instead of silently retrying without search.
+**Agent mode**: enable it in Settings → AI Assistant with a function-calling model, then switch to **Agent** in the header. Reference earlier images with `@round-1-image-1`, attach gallery images, and press Ctrl/Cmd+Enter; Stop cancels a running reply. **Send as new branch** and **Regenerate** create siblings of a historical turn, and **Conversation path** restores any path after reload — only ancestors on the executing path enter model history, and switching paths stops no work. Web search is off by default and requires a `/v1/responses` endpoint that supports it; incompatible configurations block submission instead of silently retrying without search. Web search and image generation/editing are mutually exclusive: enabling search disables image tools for that turn, and explicitly requesting both is rejected with HTTP 422. The dropdown beside each model field in Settings lists the models of the current endpoint — it loads on first open, and the refresh button shows a model a relay just added; typing or pasting an ID outside the list still works and saves as before. **Model for this turn** in the composer overrides the saved Agent model for the next message and its tool rounds only: it resets on the following message, when you switch conversation or path, and whenever the assistant connection changes. When the list is unavailable the composer says so and keeps sending with the saved model.
 
 ### GPT Image 2.6
 
@@ -284,7 +286,7 @@ Go tests, `frontend:check`, `test:unit`, and the black-box HTTP contract suite r
 
 ## Roadmap
 
-The Python-to-Go backend migration is complete: since **`v3.0.0-beta.1`** the production runtime is a single Go binary (SQLite schema unchanged at version 43, so `./data` and `./images` stay reversible to `v2.0.1`). Per-release details are in the [changelog](CHANGELOG.md).
+The Python-to-Go backend migration is complete: since **`v3.0.0-beta.1`** the production runtime is a single Go binary. The current SQLite schema is version 44; back up `./data` before rollback because newer schemas are not compatible with `v2.0.1`. Per-release details are in the [changelog](CHANGELOG.md).
 
 ## License
 

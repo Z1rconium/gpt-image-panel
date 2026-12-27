@@ -90,6 +90,8 @@ ACCESS_COOKIE_SECURE=false ACCESS_KEY_COOKIE_NAME=gpt_image_access docker-compos
 
 通过 HTTPS 提供服务时请保持 `ACCESS_COOKIE_SECURE=true`。若本地测试想跳过访问校验，可留空 `ACCESS_KEY` 并设置 `ALLOW_UNAUTHENTICATED=true`。
 
+> **单工作区信任模型**：`ACCESS_KEY` 只解锁一个共享工作区，不会创建独立用户账号，也不会隔离对话、图库、设置或费用。请勿把密钥分享给不可信的人，也不要把实例公开给多用户使用。`ALLOW_UNAUTHENTICATED=true` 仅适用于可信的本机回环测试环境。
+
 ### Docker
 
 ```bash
@@ -172,7 +174,7 @@ ACCESS_COOKIE_SECURE=true
 
 **预设**：`/?apiUrl=https://api.example.com&apiModel=gpt-image-2` 会提示用该 URL 与模型创建预设——确认前不会保存任何内容，参数会从地址栏移除（`?model=` 是图库筛选参数，故此处用 `apiModel`）。**导出**下载不含密钥的版本化 JSON 包，**分享链接**复制 `?preset=` 链接，**导入**会先预览文件、剪贴板 JSON 或分享链接再应用。
 
-**Agent 模式**：在设置 → AI Assistant 中启用并选择支持 function calling 的模型，然后在顶部切换到 **Agent**。用 `@round-1-image-1` 引用之前的图片，可附加图库图片，按 Ctrl/Cmd+Enter 发送；Stop 取消正在进行的回复。**作为新分支发送**与**重新生成**会创建历史轮次的同级分支，**对话路径**可在刷新后恢复任意路径——切换路径不会中止任务，只有执行路径上的祖先会进入模型历史。联网搜索默认关闭，需端点支持 `/v1/responses`；不兼容的配置会阻止提交而不是静默重试。
+**Agent 模式**：在设置 → AI Assistant 中启用并选择支持 function calling 的模型，然后在顶部切换到 **Agent**。用 `@round-1-image-1` 引用之前的图片，可附加图库图片，按 Ctrl/Cmd+Enter 发送；Stop 取消正在进行的回复。**作为新分支发送**与**重新生成**会创建历史轮次的同级分支，**对话路径**可在刷新后恢复任意路径——切换路径不会中止任务，只有执行路径上的祖先会进入模型历史。联网搜索默认关闭，需端点支持 `/v1/responses`；不兼容的配置会阻止提交而不是静默重试。联网搜索与图片生成/编辑互斥：启用搜索后本轮禁用图片工具，显式同时请求两者会收到 HTTP 422。设置中三个模型输入框右侧的下拉列出当前接口的模型：首次打开才加载，中转上线新模型后点刷新即可看到；列表外的 ID 仍可手填并原样保存。编辑器的**本轮模型**只对下一条消息及其工具轮次生效：发送后自动恢复为跟随设置，切换会话、分支或更换助手连接时也会清除；模型列表不可用时会给出提示，并按设置中的模型继续发送。
 
 ### GPT Image 2.6
 
@@ -284,7 +286,7 @@ Go 测试、`frontend:check`、`test:unit` 与黑盒 HTTP 契约套件（基于�
 
 ## 路线图
 
-Python 至 Go 的后端迁移已完成：自 **`v3.0.0-beta.1`** 起，生产运行时为单一 Go 二进制（SQLite schema 保持 43 版不变，`./data` 与 `./images` 可回退到 `v2.0.1`）。各版本详情见[更新日志](CHANGELOG.md)。
+Python 至 Go 的后端迁移已完成：自 **`v3.0.0-beta.1`** 起，生产运行时为单一 Go 二进制。当前 SQLite schema 为 44 版；回退前请备份 `./data`，新版 schema 与 `v2.0.1` 不兼容。各版本详情见[更新日志](CHANGELOG.md)。
 
 ## 许可证
 
