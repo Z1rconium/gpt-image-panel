@@ -1,5 +1,5 @@
 {
-  "count": 122,
+  "count": 123,
   "routes": [
     {
       "deprecated": false,
@@ -310,6 +310,18 @@
       "name": "diagnose_job",
       "path": "/api/assistant/jobs/{job_id}/diagnose",
       "response_model": "backend.app.schemas.assistant.AssistantJobDiagnoseResponse",
+      "status_code": null,
+      "tags": []
+    },
+    {
+      "deprecated": false,
+      "kind": "api",
+      "methods": [
+        "POST"
+      ],
+      "name": "assistant_models",
+      "path": "/api/assistant/models",
+      "response_model": "backend.app.schemas.assistant.AssistantModelsResponse",
       "status_code": null,
       "tags": []
     },

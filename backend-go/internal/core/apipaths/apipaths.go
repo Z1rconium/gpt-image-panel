@@ -13,10 +13,12 @@ const (
 	DefaultAPIPath         = "/v1/images/generations"
 	ResponsesAPIPath       = "/v1/responses"
 	ChatCompletionsAPIPath = "/v1/chat/completions"
-	DefaultImageModel      = "gpt-image-2"
-	DefaultResponseFormat  = "url"
-	ProviderKindOpenAI     = "openai"
-	ProviderKindAsyncJSON  = "async_json"
+	// ModelsAPIPath is the OpenAI-compatible model list path appended to a relay base.
+	ModelsAPIPath         = "/v1/models"
+	DefaultImageModel     = "gpt-image-2"
+	DefaultResponseFormat = "url"
+	ProviderKindOpenAI    = "openai"
+	ProviderKindAsyncJSON = "async_json"
 )
 
 var versionedBasePathRe = regexp.MustCompile(`/v\d+(?:alpha|beta)?(?:/openai)?$`)
@@ -99,6 +101,30 @@ func BuildUpstreamURL(apiURL, apiPath string) string {
 		}
 	}
 	return baseURL + path
+}
+
+// assistantModelsSuffixes lists the endpoint suffixes a configured assistant URL
+// may end with. The model list is served from the relay base, so the full
+// versioned and unversioned chat/responses suffixes are stripped before
+// ModelsAPIPath is appended.
+var assistantModelsSuffixes = []string{
+	ChatCompletionsAPIPath,
+	ResponsesAPIPath,
+	"/chat/completions",
+	"/responses",
+}
+
+// AssistantModelsBaseURL returns the relay base a model list query targets for a
+// configured assistant URL. It is pure string normalization; callers validate
+// the result with validators.NormalizeUpstreamBaseURL.
+func AssistantModelsBaseURL(apiURL string) string {
+	base := strings.TrimRight(strings.TrimSpace(apiURL), "/")
+	for _, suffix := range assistantModelsSuffixes {
+		if strings.HasSuffix(base, suffix) {
+			return strings.TrimRight(base[:len(base)-len(suffix)], "/")
+		}
+	}
+	return base
 }
 
 // BuildOptimizerEndpointURL normalizes a Prompt Optimizer base or endpoint URL onto chat completions.

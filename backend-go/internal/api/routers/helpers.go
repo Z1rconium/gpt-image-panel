@@ -103,8 +103,8 @@ func validateJSONBody(w http.ResponseWriter, r *http.Request, cfgStore *config.S
 func writeServiceError(w http.ResponseWriter, r *http.Request, cfgStore *config.Store, err error) {
 	var domErr *coreerrors.DomainError
 	if errors.As(err, &domErr) {
-		code := ""
-		if domErr.Status == http.StatusUnprocessableEntity {
+		code := domErr.Code
+		if code == "" && domErr.Status == http.StatusUnprocessableEntity {
 			code = "validation_error"
 		}
 		writeRouteError(w, r, cfgStore, domErr.StatusCode(), code, domErr.Detail, domErr.Headers)

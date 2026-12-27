@@ -34,6 +34,7 @@ var (
 		"POST /api/assistant/gallery/batch/analyze":     true,
 		"POST /api/assistant/generate/recommend-params": true,
 		"POST /api/assistant/health":                    true,
+		"POST /api/assistant/models":                    true,
 		"POST /api/assistant/prompt/check":              true,
 		"POST /api/assistant/prompt/rewrite":            true,
 		"POST /api/assistant/prompt/variants":           true,

@@ -1010,7 +1010,8 @@
                 "type": "null"
               }
             ],
-            "title": "Allow Image Tools"
+            "title": "Allow Image Tools",
+            "description": "Optional per-turn image-tool override. Must be false or omitted when web search is enabled; explicit true with web search is rejected with HTTP 422."
           },
           "attachments": {
             "items": {
@@ -1048,6 +1049,19 @@
           },
           "image_params": {
             "$ref": "#/components/schemas/AgentImageParams"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model",
+            "description": "Optional per-turn model override. Omitted or blank follows the saved Agent model, then the shared assistant model."
           },
           "source_turn_id": {
             "anyOf": [
@@ -1801,6 +1815,56 @@
           "summary"
         ],
         "title": "AssistantJobDiagnoseResponse",
+        "type": "object"
+      },
+      "AssistantModelsRequest": {
+        "additionalProperties": false,
+        "properties": {
+          "api_key": {
+            "anyOf": [
+              {
+                "maxLength": 8192,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Api Key",
+            "description": "API key, ${ENV_VAR} reference, or registry secret_id for the queried relay. Omit or pass null to reuse the saved credential, which is only reused when the normalized relay base matches the saved one. An explicit empty string reports missing configuration."
+          },
+          "api_url": {
+            "anyOf": [
+              {
+                "maxLength": 2048,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Api Url",
+            "description": "Assistant endpoint URL to query. Omit or pass null to use the saved AI Assistant connection."
+          }
+        },
+        "title": "AssistantModelsRequest",
+        "type": "object"
+      },
+      "AssistantModelsResponse": {
+        "additionalProperties": false,
+        "properties": {
+          "models": {
+            "items": {
+              "type": "string"
+            },
+            "title": "Models",
+            "type": "array"
+          }
+        },
+        "required": [
+          "models"
+        ],
+        "title": "AssistantModelsResponse",
         "type": "object"
       },
       "AssistantPromptCheckRequest": {
@@ -10143,6 +10207,44 @@
           }
         },
         "summary": "Diagnose Job"
+      }
+    },
+    "/api/assistant/models": {
+      "post": {
+        "operationId": "assistant_models_api_assistant_models_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AssistantModelsRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AssistantModelsResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Assistant Models"
       }
     },
     "/api/assistant/prompt/check": {

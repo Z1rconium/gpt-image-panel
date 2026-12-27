@@ -351,6 +351,7 @@ func New(container *app.Container, opts ...GatewayOption) *Gateway {
 
 		// AI Assistant
 		registerMethodPath("/api/assistant/health", http.MethodPost, assistantHandler.Health)
+		registerMethodPath("/api/assistant/models", http.MethodPost, assistantHandler.Models)
 		registerMethodPath("/api/assistant/prompt/rewrite", http.MethodPost, assistantHandler.RewritePrompt)
 		registerMethodPath("/api/assistant/prompt/check", http.MethodPost, assistantHandler.CheckPrompt)
 		registerMethodPath("/api/assistant/prompt/variants", http.MethodPost, assistantHandler.PromptVariants)

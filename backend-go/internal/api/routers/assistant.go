@@ -162,6 +162,26 @@ func (h *AssistantHandler) Health(w http.ResponseWriter, r *http.Request) {
 	middleware.WriteJSON(w, http.StatusOK, h.svc.AssistantHealth(r.Context(), draft))
 }
 
+// Models handles POST /api/assistant/models.
+func (h *AssistantHandler) Models(w http.ResponseWriter, r *http.Request) {
+	raw, ok := readJSONBody(w, r, h.cfgStore)
+	if !ok {
+		return
+	}
+	req, vErrs := assistantschema.DecodeAssistantModelsRequest(raw, h.cfgStore.Load())
+	if vErrs != nil {
+		writeRouteError(w, r, h.cfgStore, http.StatusUnprocessableEntity, "validation_error", vErrs.Detail(), nil)
+		return
+	}
+	res, svcErr := h.svc.ListAssistantModels(r.Context(), req)
+	if svcErr != nil {
+		writeServiceError(w, r, h.cfgStore, svcErr)
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	middleware.WriteJSON(w, http.StatusOK, res)
+}
+
 // RewritePrompt handles POST /api/assistant/prompt/rewrite.
 func (h *AssistantHandler) RewritePrompt(w http.ResponseWriter, r *http.Request) {
 	raw, ok := readJSONBody(w, r, h.cfgStore)

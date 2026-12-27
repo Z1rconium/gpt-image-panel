@@ -6,9 +6,13 @@ import (
 )
 
 // DomainError carries an HTTP status code, detail message, and optional response headers.
+//
+// Code optionally overrides the error_code the route writes, letting a service
+// name a stable error classification the client can translate.
 type DomainError struct {
 	Status  int
 	Detail  string
+	Code    string
 	Headers http.Header
 	Err     error
 }
