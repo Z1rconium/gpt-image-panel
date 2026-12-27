@@ -36,7 +36,7 @@ def _free_port() -> int:
         return int(s.getsockname()[1])
 
 
-def test_migrate_cli_is_idempotent_and_initializes_schema_43(tmp_path):
+def test_migrate_cli_is_idempotent_and_initializes_schema_44(tmp_path):
     bin_path = resolve_go_backend_bin()
     repo_root = Path(__file__).resolve().parents[2]
     data_dir = tmp_path / "data"
@@ -56,13 +56,17 @@ def test_migrate_cli_is_idempotent_and_initializes_schema_43(tmp_path):
 
     first = subprocess.run([str(bin_path), "migrate"], cwd=str(repo_root), env=env, capture_output=True, text=True)
     assert first.returncode == 0, first.stderr
+    # Simulate a v44 installation created before periodic admission cleanup.
+    with sqlite3.connect(str(data_dir / "app.sqlite3")) as conn:
+        conn.execute("DROP INDEX idx_agent_admission_ledger_created")
     second = subprocess.run([str(bin_path), "migrate"], cwd=str(repo_root), env=env, capture_output=True, text=True)
     assert second.returncode == 0, second.stderr
 
     conn = sqlite3.connect(str(data_dir / "app.sqlite3"))
     try:
         versions = [r[0] for r in conn.execute("SELECT version FROM schema_migrations ORDER BY version").fetchall()]
-        assert versions == list(range(1, 44))
+        assert versions == list(range(1, 45))
+        assert [row[2] for row in conn.execute("PRAGMA index_info(idx_agent_admission_ledger_created)")] == ["created_at"]
     finally:
         conn.close()
 

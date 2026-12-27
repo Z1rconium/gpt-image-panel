@@ -166,6 +166,9 @@ func (s *Service) RunStaleTurnSweeper(ctx context.Context) error {
 		case <-ctx.Done():
 			return nil
 		case <-ticker.C:
+			if _, err := s.store.PurgeExpiredAdmissions(ctx); err != nil && ctx.Err() == nil && s.logger != nil {
+				s.logger.Warn("Agent admission cleanup failed", slog.String("error", err.Error()))
+			}
 			if _, err := s.store.SweepStaleTurns(ctx); err != nil {
 				s.metricsCount("agent.stale_sweep_failed", 1)
 				if s.logger != nil {

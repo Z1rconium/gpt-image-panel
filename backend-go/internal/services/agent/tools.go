@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"maps"
 	"regexp"
 	"strings"
 	"sync"
@@ -49,23 +48,31 @@ func extractJobImageID(view *generation.GenerateJobStatus) string {
 	return ""
 }
 
+type imageJobCancellationService interface {
+	ResolveGenerateJobView(ctx context.Context, jobID string) (*generation.GenerateJobStatus, error)
+	CancelJob(ctx context.Context, jobID string) error
+}
+
 // ToolExecutor manages Agent tool authorization, `generate_image_batch` execution, and job cancellation cleanup.
 type ToolExecutor struct {
-	run           *RunContext
-	mu            sync.Mutex
-	imagesCreated int
-	invalidStreak int
-	batchBlocks   map[string]map[string]any
-	queuedJobs    map[string]bool
+	run              *RunContext
+	cancellationJobs imageJobCancellationService
+	mu               sync.Mutex
+	imagesCreated    int
+	invalidStreak    int
+	batchBlocks      map[string]map[string]any
 }
 
 // NewToolExecutor constructs a ToolExecutor bound to run.
 func NewToolExecutor(run *RunContext) *ToolExecutor {
-	return &ToolExecutor{
+	te := &ToolExecutor{
 		run:         run,
 		batchBlocks: make(map[string]map[string]any),
-		queuedJobs:  make(map[string]bool),
 	}
+	if run != nil {
+		te.cancellationJobs = run.imageJobs
+	}
+	return te
 }
 
 // ImageToolsAllowed returns the frozen per-turn `capabilities.image_tools` flag (default true).
@@ -100,25 +107,6 @@ func (te *ToolExecutor) BeginCall(ctx context.Context, ev agentclient.ToolCallSt
 	te.batchBlocks[ev.CallID] = blk
 	te.mu.Unlock()
 	return te.run.events.UpsertBlock(ctx, blk)
-}
-
-func (te *ToolExecutor) addQueuedJob(jobID string) {
-	if jobID == "" {
-		return
-	}
-	te.mu.Lock()
-	te.queuedJobs[jobID] = true
-	te.mu.Unlock()
-}
-
-func (te *ToolExecutor) queuedJobList() []string {
-	te.mu.Lock()
-	defer te.mu.Unlock()
-	out := make([]string, 0, len(te.queuedJobs))
-	for id := range te.queuedJobs {
-		out = append(out, id)
-	}
-	return out
 }
 
 // ExecuteCall validates arguments and dispatches one tool call, returning serialized JSON output and created image rows.
@@ -447,12 +435,20 @@ func (te *ToolExecutor) runImage(
 		if verr != nil {
 			return te.failImage(ctx, img, row, block, redaction.RedactSensitiveText(verr.Error(), secretVals...))
 		}
+		reservation, rerr := te.run.imageJobs.AcquireEditUploadReservation(ctx, 0)
+		if rerr != nil {
+			return te.handleQueueError(ctx, img, row, block, rerr, secretVals)
+		}
+		// Every pre-handoff return releases capacity after its staged files have
+		// been cleaned. A successful enqueue deletes the row atomically, making
+		// this deferred release a no-op.
+		defer reservation.Release()
 		for _, rr := range refRows {
 			gid := ""
 			if rr.ImageID != nil {
 				gid = *rr.ImageID
 			}
-			src, serr := te.run.imageJobs.ReadGalleryEditSource(ctx, gid, nil)
+			src, serr := te.run.imageJobs.ReadGalleryEditSource(ctx, gid, nil, reservation)
 			if serr != nil {
 				cleanupSources()
 				return te.handleQueueError(ctx, img, row, block, serr, secretVals)
@@ -464,12 +460,16 @@ func (te *ToolExecutor) runImage(
 			return nil, nil, err
 		}
 		enqueueCtx, cancelEnq := context.WithTimeout(context.Background(), 15*time.Second)
-		resp, qerr := te.run.imageJobs.QueueAgentEdit(enqueueCtx, editReq, &imagejobs.EditInputs{Sources: staged}, snapshotRec, te.run.turnID, te.run.conversationID)
+		inputs := &imagejobs.EditInputs{Sources: staged, UploadReservation: reservation}
+		resp, qerr := te.run.imageJobs.QueueAgentEdit(enqueueCtx, editReq, inputs, snapshotRec, te.run.turnID, te.run.conversationID, te.run.linkImageJob(row.ID))
 		cancelEnq()
 		if qerr != nil {
 			cleanupSources()
+			reservation.Release()
 			return te.handleQueueError(ctx, img, row, block, qerr, secretVals)
 		}
+		// The formal job now owns both the files and the reservation row.
+		reservation.Release()
 		staged = nil
 		jobResp = resp
 	} else {
@@ -478,7 +478,7 @@ func (te *ToolExecutor) runImage(
 			return te.failImage(ctx, img, row, block, redaction.RedactSensitiveText(verr.Error(), secretVals...))
 		}
 		enqueueCtx, cancelEnq := context.WithTimeout(context.Background(), 15*time.Second)
-		resp, qerr := te.run.imageJobs.QueueAgentGeneration(enqueueCtx, genReq, snapshotRec, te.run.turnID, te.run.conversationID)
+		resp, qerr := te.run.imageJobs.QueueAgentGeneration(enqueueCtx, genReq, snapshotRec, te.run.turnID, te.run.conversationID, te.run.linkImageJob(row.ID))
 		cancelEnq()
 		if qerr != nil {
 			return te.handleQueueError(ctx, img, row, block, qerr, secretVals)
@@ -486,16 +486,12 @@ func (te *ToolExecutor) runImage(
 		jobResp = resp
 	}
 
-	te.addQueuedJob(jobResp.JobID)
 	if err := te.run.checkCancel(ctx); err != nil {
-		_ = te.run.imageJobs.CancelJob(context.Background(), jobResp.JobID)
+		// finalize always runs for a non-completed turn and performs the
+		// authoritative cancellation/re-read through CancelPendingImages.
 		return nil, nil, err
 	}
 
-	if err := te.run.store.SetImageJob(ctx, row.ID, jobResp.JobID, te.run.ownerForWrite()); err != nil {
-		te.run.handleStoreErr(err)
-		return nil, nil, err
-	}
 	blk := cloneBlock(block)
 	blk["job_id"] = jobResp.JobID
 	if err := te.run.events.UpsertBlock(ctx, blk); err != nil {
@@ -676,7 +672,8 @@ func (te *ToolExecutor) settleImageJob(
 	} else if view.Message != nil && *view.Message != "" {
 		rawErr = *view.Message
 	}
-	return te.failImage(ctx, img, row, block, redaction.RedactSensitiveText(rawErr, secretVals...))
+	diagnostic := redaction.RedactSensitiveText(rawErr, secretVals...)
+	return te.failImageWithModelCode(ctx, img, row, block, diagnostic, imageJobFailedModelCode)
 }
 
 func (te *ToolExecutor) failImage(
@@ -686,7 +683,34 @@ func (te *ToolExecutor) failImage(
 	block map[string]any,
 	message string,
 ) (map[string]any, *agentstore.ImageRecord, error) {
-	settled, err := te.run.store.SettleImage(ctx, row.ID, "failed", nil, &message, te.run.ownerForWrite())
+	// Locally generated validation/admission errors are actionable and safe to
+	// return to the model. Provider diagnostics use failImageWithModelCode below.
+	return te.failImageWithModelResult(ctx, row, block, message, map[string]any{
+		"id": img.ID, "status": "failed", "error": message,
+	})
+}
+
+func (te *ToolExecutor) failImageWithModelCode(
+	ctx context.Context,
+	img BatchImage,
+	row agentstore.ImageRecord,
+	block map[string]any,
+	diagnostic string,
+	modelCode string,
+) (map[string]any, *agentstore.ImageRecord, error) {
+	return te.failImageWithModelResult(ctx, row, block, diagnostic, map[string]any{
+		"id": img.ID, "status": "failed", "error_code": modelCode,
+	})
+}
+
+func (te *ToolExecutor) failImageWithModelResult(
+	ctx context.Context,
+	row agentstore.ImageRecord,
+	block map[string]any,
+	diagnostic string,
+	modelResult map[string]any,
+) (map[string]any, *agentstore.ImageRecord, error) {
+	settled, err := te.run.store.SettleImage(ctx, row.ID, "failed", nil, &diagnostic, te.run.ownerForWrite())
 	if err != nil {
 		te.run.handleStoreErr(err)
 		return nil, nil, err
@@ -694,43 +718,131 @@ func (te *ToolExecutor) failImage(
 	upd := cloneBlock(block)
 	upd["status"] = "failed"
 	upd["stage"] = "failed"
-	upd["error"] = message
+	upd["error"] = diagnostic
+	delete(upd, imageModelErrorBlockKey)
+	delete(upd, imageModelErrorCodeBlockKey)
+	if modelErr, ok := modelResult["error"].(string); ok {
+		// Trusted metadata written only for locally generated actionable errors.
+		upd[imageModelErrorBlockKey] = modelErr
+	} else if modelCode, ok := modelResult["error_code"].(string); ok {
+		// Upstream diagnostics never cross into model-facing block metadata.
+		upd[imageModelErrorCodeBlockKey] = modelCode
+	}
 	if uerr := te.run.events.UpsertBlock(ctx, upd); uerr != nil {
 		return nil, nil, uerr
 	}
-	return map[string]any{"id": img.ID, "status": "failed", "error": message}, settled, nil
+	return modelResult, settled, nil
 }
 
-// CancelPendingImages cancels active queued jobs and marks pending image rows cancelled.
-func (te *ToolExecutor) CancelPendingImages(ctx context.Context) error {
-	for _, jobID := range te.queuedJobList() {
-		if view, err := te.run.imageJobs.ResolveGenerateJobView(ctx, jobID); err == nil && view != nil && ijstore.ActiveStatuses[view.Status] {
-			_ = te.run.imageJobs.CancelJob(ctx, jobID)
+func (te *ToolExecutor) cancelPendingImageRow(
+	ctx context.Context,
+	row agentstore.ImageRecord,
+	secretVals []string,
+) (*agentstore.ImageRecord, bool, error) {
+	jobID := *row.JobID
+	if te.cancellationJobs == nil {
+		return nil, false, errors.New("image job cancellation service is unavailable")
+	}
+	view, err := te.cancellationJobs.ResolveGenerateJobView(ctx, jobID)
+	if err != nil {
+		return nil, false, err
+	}
+	if view != nil && ijstore.ActiveStatuses[view.Status] {
+		if err := te.cancellationJobs.CancelJob(ctx, jobID); err != nil {
+			// The outcome is uncertain. Leave the row pending so terminal-turn
+			// reconciliation can apply a later authoritative job state.
+			return nil, false, err
+		}
+		// Cancellation and provider settlement can race. Never infer the Agent
+		// outcome from the cancel call itself; re-read the authoritative job.
+		view, err = te.cancellationJobs.ResolveGenerateJobView(ctx, jobID)
+		if err != nil {
+			return nil, false, err
+		}
+		if view != nil && ijstore.ActiveStatuses[view.Status] {
+			return nil, false, fmt.Errorf("image job %s is still active after cancellation", jobID)
 		}
 	}
+	settled, terminal, err := settleAgentImageJobView(ctx, te.run.store, row, view, te.run.ownerForWrite(), secretVals)
+	if err != nil {
+		te.run.handleStoreErr(err)
+	}
+	return settled, terminal, err
+}
+
+func (te *ToolExecutor) updateImageTaskBlock(ctx context.Context, settled *agentstore.ImageRecord) error {
+	if settled == nil {
+		return nil
+	}
+	for _, blk := range te.run.events.BlocksSnapshot() {
+		if t, _ := blk["type"].(string); t != "image_task" {
+			continue
+		}
+		if rl, _ := blk["ref_label"].(string); rl != settled.RefLabel {
+			continue
+		}
+		upd := cloneBlock(blk)
+		upd["status"] = settled.Status
+		switch settled.Status {
+		case "succeeded":
+			upd["stage"] = "completed"
+		case "cancelled", "failed":
+			upd["stage"] = settled.Status
+		}
+		upd["error"] = nil
+		if settled.Error != nil {
+			upd["error"] = *settled.Error
+		}
+		upd["image_id"] = nil
+		if settled.ImageID != nil {
+			upd["image_id"] = *settled.ImageID
+		}
+		upd["filename"] = nil
+		if settled.Filename != nil {
+			upd["filename"] = *settled.Filename
+		}
+		if settled.JobID != nil && *settled.JobID != "" {
+			upd["job_id"] = *settled.JobID
+		}
+		if err := te.run.events.UpsertBlock(ctx, upd); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// CancelPendingImages cancels active jobs and settles each row from a fresh
+// authoritative job view. Uncertain rows remain pending for reconciliation.
+func (te *ToolExecutor) CancelPendingImages(ctx context.Context) error {
 	pending, err := te.run.store.ListPendingImagesForTurn(ctx, te.run.turnID)
 	if err != nil {
 		return err
 	}
+	var secretVals []string
+	if te.run.cfg != nil {
+		secretVals = te.run.cfg.ActiveSecretValues()
+	}
 	for _, row := range pending {
-		if row.JobID != nil && *row.JobID != "" {
-			_ = te.run.imageJobs.CancelJob(ctx, *row.JobID)
-		}
-		if _, serr := te.run.store.SettleImage(ctx, row.ID, "cancelled", nil, nil, te.run.ownerForWrite()); serr != nil {
-			te.run.handleStoreErr(serr)
-			return serr
-		}
-		for _, blk := range te.run.events.BlocksSnapshot() {
-			if t, _ := blk["type"].(string); t == "image_task" {
-				if rl, _ := blk["ref_label"].(string); rl == row.RefLabel {
-					upd := maps.Clone(blk)
-					upd["status"] = "cancelled"
-					upd["stage"] = "cancelled"
-					if uerr := te.run.events.UpsertBlock(ctx, upd); uerr != nil {
-						return uerr
-					}
-				}
+		var settled *agentstore.ImageRecord
+		if row.JobID == nil || *row.JobID == "" {
+			// With no job there is no upstream outcome that can race this row.
+			settled, err = te.run.store.SettleImage(ctx, row.ID, "cancelled", nil, nil, te.run.ownerForWrite())
+			if err != nil {
+				te.run.handleStoreErr(err)
+				return err
 			}
+		} else {
+			var terminal bool
+			settled, terminal, err = te.cancelPendingImageRow(ctx, row, secretVals)
+			if err != nil {
+				return err
+			}
+			if !terminal {
+				continue
+			}
+		}
+		if err := te.updateImageTaskBlock(ctx, settled); err != nil {
+			return err
 		}
 	}
 	return nil

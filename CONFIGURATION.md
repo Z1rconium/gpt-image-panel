@@ -36,8 +36,8 @@ Web Settings and Overall Config can persist overrides for supported settings; pe
 | `R2_ACCESS_KEY_ID` | R2 access key ID. | empty |
 | `R2_SECRET_ACCESS_KEY` | R2 secret access key. | empty |
 | `NODEIMAGE_API_KEY` | NodeImage API key. | empty |
-| `ACCESS_KEY` | Access gate key. | empty |
-| `ALLOW_UNAUTHENTICATED` | Allow startup without access key; logs a warning because non-health APIs are unauthenticated. | `false` |
+| `ACCESS_KEY` | Shared key for one workspace; no per-user accounts or isolation. Do not share with untrusted users. | empty |
+| `ALLOW_UNAUTHENTICATED` | Allow startup without access key; logs a warning because non-health APIs are unauthenticated. Trusted loopback/local testing only. | `false` |
 | `ACCESS_KEY_COOKIE_NAME` | Access cookie name. | `__Host-gpt_image_access` |
 | `ACCESS_COOKIE_SECURE` | Set Secure on access cookie. | `true` |
 | `ACCESS_MAX_FAILURES` | Failed access attempts before lockout. | `5` |
@@ -58,6 +58,8 @@ Web Settings and Overall Config can persist overrides for supported settings; pe
 | `MASK_PASTE_BACK_DEFAULT` | Paste masked edit results onto the primary image by default. | `true` |
 | `MAX_ACTIVE_GENERATE_JOBS` | Concurrent generation/edit jobs. | `2` |
 | `MAX_QUEUED_GENERATE_JOBS` | Additional queued jobs before 429. | `20` |
+| `AGENT_MAX_TURNS_PER_IP_PER_MINUTE` | New Agent turns per client IP per rolling minute, shared across workers via SQLite. Set to `0` to disable. Idempotent replays do not consume admission slots. | `60` |
+| `AGENT_MAX_TRACKED_IMAGE_COST_USD_PER_DAY` | Estimated image cost per IP for turns accepted in the last 24 hours. Set to `0` to disable. Excludes model fees and unknown prices. In-flight work may exceed the limit. The background worker removes expired IP records in batches. Disabling both limits stops new records. | `100` |
 | `IMAGES_DIR` | Generated image directory. | `./images` |
 | `THUMBNAILS_DIR` | Thumbnail directory. | `IMAGES_DIR/thumbs` |
 | `MASKS_DIR` | Directory containing stored masks. | `IMAGES_DIR/masks` |

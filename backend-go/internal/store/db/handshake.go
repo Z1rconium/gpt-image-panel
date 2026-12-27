@@ -6,8 +6,8 @@ import (
 	"fmt"
 )
 
-// ExpectedSchemaVersion is the exact schema_migrations version shared with Python v2.0.1.
-const ExpectedSchemaVersion = 43
+// ExpectedSchemaVersion is the exact schema_migrations version required by this backend.
+const ExpectedSchemaVersion = 44
 
 // HandshakeSchema verifies that schema_migrations contains versions 1..ExpectedSchemaVersion
 // and probes FTS5 availability on gallery_entries_fts.

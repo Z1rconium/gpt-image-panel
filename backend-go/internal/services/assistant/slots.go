@@ -21,11 +21,15 @@ const assistantSlotPrefix = "ai_assistant_request"
 
 // SlotLimiter coordinates local and SQLite-leased concurrency caps across AI Assistant requests.
 type SlotLimiter struct {
-	cfgStore  *config.Store
-	coord     *coordination.Store
-	metrics   *observability.MetricsStore
-	logger    *slog.Logger
-	nowFn     func() time.Time
+	cfgStore *config.Store
+	coord    *coordination.Store
+	metrics  *observability.MetricsStore
+	logger   *slog.Logger
+	nowFn    func() time.Time
+	// renewFn and renewTick are internal test hooks. Nil values preserve the
+	// production coordination-store call and ticker behavior.
+	renewFn   func(context.Context, string, string, time.Time, time.Time) (bool, error)
+	renewTick <-chan time.Time
 	mu        sync.Mutex
 	inFlight  int
 	cleanupWG sync.WaitGroup
@@ -71,6 +75,8 @@ func (l *SlotLimiter) incMetric(name string, delta int64) {
 }
 
 // WithSlot acquires both an in-process and SQLite-leased slot for timeoutSeconds, renewing until fn returns.
+// fn must cooperatively stop and return when slotCtx is canceled; WithSlot cannot
+// safely release the local or distributed slot until fn has returned.
 func (l *SlotLimiter) WithSlot(ctx context.Context, timeoutSeconds int, fn func(slotCtx context.Context) error) error {
 	maxSlots := l.limit()
 
@@ -137,26 +143,34 @@ func (l *SlotLimiter) WithSlot(ctx context.Context, timeoutSeconds int, fn func(
 	doneCh := make(chan struct{})
 	if slotName != "" && l.coord != nil {
 		renewEvery := max(time.Second, leaseDur/3)
+		renewFn := l.renewFn
+		if renewFn == nil {
+			renewFn = l.coord.RenewBackgroundSlot
+		}
+		renewTick := l.renewTick
 		l.cleanupWG.Add(1)
 		go func() {
 			defer l.cleanupWG.Done()
 			ticker := time.NewTicker(renewEvery)
 			defer ticker.Stop()
+			tickC := ticker.C
+			if renewTick != nil {
+				tickC = renewTick
+			}
 			for {
 				select {
 				case <-doneCh:
 					return
 				case <-slotCtx.Done():
 					return
-				case <-ticker.C:
+				case <-tickC:
 					rCtx, rCancel := context.WithTimeout(context.Background(), 5*time.Second)
 					now := l.nowFn().UTC()
-					ok, err := l.coord.RenewBackgroundSlot(rCtx, slotName, owner, now.Add(leaseDur), now)
+					ok, err := renewFn(rCtx, slotName, owner, now.Add(leaseDur), now)
 					rCancel()
-					if err != nil {
-						continue
-					}
-					if !ok {
+					// Retrying after an error could outlive the lease. Treat every
+					// renewal error or rejection as immediate lease loss.
+					if err != nil || !ok {
 						leaseLost.Store(true)
 						l.incMetric("assistant.slot_lease_lost", 1)
 						cancelSlot()

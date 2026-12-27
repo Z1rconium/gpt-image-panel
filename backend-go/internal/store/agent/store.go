@@ -29,6 +29,10 @@ var (
 	ErrTurnConflict = errors.New("agent turn conflict")
 	// ErrAttachment indicates an invalid or deleted gallery/asset attachment or mention (HTTP 422).
 	ErrAttachment = errors.New("agent attachment error")
+	// ErrAdmissionRateLimit indicates the durable per-IP rolling-minute limit was reached (HTTP 429).
+	ErrAdmissionRateLimit = errors.New("agent admission rate limit reached")
+	// ErrAdmissionCostLimit indicates the tracked rolling-day image spend limit was reached (HTTP 429).
+	ErrAdmissionCostLimit = errors.New("agent tracked image cost limit reached")
 	// ErrLeaseLost indicates a fenced write attempted by a stale turn runner.
 	ErrLeaseLost = errors.New("Agent turn lease was lost")
 

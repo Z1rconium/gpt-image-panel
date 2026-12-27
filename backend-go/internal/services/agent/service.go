@@ -3,10 +3,10 @@ package agent
 import (
 	"context"
 	"errors"
-	"fmt"
 	"log/slog"
 	"maps"
 	"net/http"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -26,7 +26,6 @@ import (
 	agentstore "github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/agent"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/coordination"
 	gallerystore "github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/gallery"
-	ijstore "github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/imagejobs"
 )
 
 const (
@@ -53,6 +52,10 @@ type Service struct {
 	nowFn          func() time.Time
 	metricsStore   *observability.MetricsStore
 
+	// Deterministic admission barriers used only by lifecycle tests.
+	admissionBeforeRegister func()
+	admissionBeforeExecute  func()
+
 	runCtx       context.Context
 	runCancel    context.CancelFunc
 	admissionsWG sync.WaitGroup
@@ -61,6 +64,7 @@ type Service struct {
 	mu           sync.Mutex
 	activeTurns  map[string]bool
 	reservations int
+	closing      bool
 	cancelChans  map[string]chan struct{}
 	wakeupSubs   map[string]map[chan struct{}]struct{}
 	turnPollers  map[string]*turnEventPoller
@@ -297,8 +301,13 @@ func (s *Service) cleanupTurnHandles(turnID string) {
 	s.notifyTurnWakeup(turnID)
 }
 
-// WaitAdmissions waits for in-flight turn admissions after HTTP shutdown.
+// WaitAdmissions closes the admission gate and waits for registered turns.
+// Registration and this gate share s.mu, so Wait can never observe a zero
+// counter between a new reservation and its WaitGroup.Add.
 func (s *Service) WaitAdmissions(ctx context.Context) error {
+	s.mu.Lock()
+	s.closing = true
+	s.mu.Unlock()
 	done := make(chan struct{})
 	go func() {
 		s.admissionsWG.Wait()
@@ -312,8 +321,16 @@ func (s *Service) WaitAdmissions(ctx context.Context) error {
 	}
 }
 
-// Shutdown signals active turns to interrupt cleanly and waits for finalizers to persist.
+// Shutdown closes admission, drains registered admissions, signals active
+// turns to interrupt cleanly, and waits for finalizers to persist.
 func (s *Service) Shutdown(ctx context.Context) error {
+	if err := s.WaitAdmissions(ctx); err != nil {
+		// Even when registration cannot drain in time, active turns must receive
+		// the interrupt signal. Return the error so the container leaves the DB
+		// open rather than waiting on a finalizer Add that may still race.
+		s.runCancel()
+		return err
+	}
 	s.runCancel()
 	done := make(chan struct{})
 	go func() {
@@ -410,7 +427,12 @@ func (s *Service) purgeEventsIfDue(ctx context.Context) {
 }
 
 // StartTurn validates, enforces idempotency + active capacity, freezes snapshots, persists, and spawns runner.
-func (s *Service) StartTurn(ctx context.Context, conversationID string, req agentschema.AgentTurnRequest) (agentschema.AgentTurnAccepted, error) {
+// The optional client IP enables durable admission limits; existing internal callers may omit it.
+func (s *Service) StartTurn(ctx context.Context, conversationID string, req agentschema.AgentTurnRequest, clientIPs ...string) (agentschema.AgentTurnAccepted, error) {
+	clientIP := ""
+	if len(clientIPs) > 0 {
+		clientIP = coordination.NormalizeAccessClientIP(clientIPs[0])
+	}
 	// Idempotent client_turn_id replay check FIRST — succeeds with 200 even under active turn limits.
 	if existing, err := s.store.GetTurnByClientID(ctx, conversationID, req.ClientTurnID); err == nil && existing != nil {
 		return turnAccepted(existing, false), nil
@@ -422,6 +444,16 @@ func (s *Service) StartTurn(ctx context.Context, conversationID string, req agen
 	}
 
 	s.mu.Lock()
+	if s.closing {
+		s.mu.Unlock()
+		if existing, err := s.store.GetTurnByClientID(ctx, conversationID, req.ClientTurnID); err == nil && existing != nil {
+			return turnAccepted(existing, false), nil
+		}
+		return agentschema.AgentTurnAccepted{}, &coreerrors.DomainError{
+			Status: http.StatusServiceUnavailable,
+			Detail: "Agent service is shutting down.",
+		}
+	}
 	if len(s.activeTurns)+s.reservations >= maxActive {
 		s.mu.Unlock()
 		if existing, err := s.store.GetTurnByClientID(ctx, conversationID, req.ClientTurnID); err == nil && existing != nil {
@@ -433,6 +465,10 @@ func (s *Service) StartTurn(ctx context.Context, conversationID string, req agen
 		}
 	}
 	s.reservations++
+	if s.admissionBeforeRegister != nil {
+		s.admissionBeforeRegister()
+	}
+	s.admissionsWG.Add(1)
 	s.mu.Unlock()
 
 	type admitOutcome struct {
@@ -440,7 +476,6 @@ func (s *Service) StartTurn(ctx context.Context, conversationID string, req agen
 		err error
 	}
 	outCh := make(chan admitOutcome, 1)
-	s.admissionsWG.Add(1)
 	go func() {
 		defer s.admissionsWG.Done()
 		defer func() {
@@ -450,10 +485,13 @@ func (s *Service) StartTurn(ctx context.Context, conversationID string, req agen
 			}
 			s.mu.Unlock()
 		}()
+		if s.admissionBeforeExecute != nil {
+			s.admissionBeforeExecute()
+		}
 		// Shield admission from HTTP caller disconnect so no accepted row is orphaned.
 		admitCtx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
-		res, err := s.createReservedTurn(admitCtx, conversationID, req)
+		res, err := s.createReservedTurn(admitCtx, conversationID, req, clientIP)
 		outCh <- admitOutcome{res: res, err: err}
 	}()
 
@@ -465,7 +503,7 @@ func (s *Service) StartTurn(ctx context.Context, conversationID string, req agen
 	}
 }
 
-func (s *Service) createReservedTurn(ctx context.Context, conversationID string, req agentschema.AgentTurnRequest) (agentschema.AgentTurnAccepted, error) {
+func (s *Service) createReservedTurn(ctx context.Context, conversationID string, req agentschema.AgentTurnRequest, clientIP string) (agentschema.AgentTurnAccepted, error) {
 	if replay, err := s.store.GetTurnByClientID(ctx, conversationID, req.ClientTurnID); err == nil && replay != nil {
 		return turnAccepted(replay, false), nil
 	}
@@ -473,10 +511,21 @@ func (s *Service) createReservedTurn(ctx context.Context, conversationID string,
 	if err != nil {
 		return agentschema.AgentTurnAccepted{}, err
 	}
+	// A per-turn model pins only this turn: it lands in the execution snapshot
+	// below and never writes back to the saved settings.
+	if override := strings.TrimSpace(req.Model); override != "" {
+		agentRT.Assistant.Model = override
+	}
 	if agentRT.WebSearchEnabled && (!agentRT.WebSearchSupported || agentRT.Assistant.APIPath != apipaths.ResponsesAPIPath) {
 		return agentschema.AgentTurnAccepted{}, &coreerrors.DomainError{
 			Status: http.StatusUnprocessableEntity,
 			Detail: "Web search requires a Responses endpoint and declared model support. Disable web search or update Agent settings.",
+		}
+	}
+	if agentRT.WebSearchEnabled && req.AllowImageTools != nil && *req.AllowImageTools {
+		return agentschema.AgentTurnAccepted{}, &coreerrors.DomainError{
+			Status: http.StatusUnprocessableEntity,
+			Detail: "Web search and image tools cannot be enabled together. Disable one before sending.",
 		}
 	}
 
@@ -532,6 +581,7 @@ func (s *Service) createReservedTurn(ctx context.Context, conversationID string,
 		BranchRevision:    req.BranchRevision,
 		WebSearchEnabled:  agentRT.WebSearchEnabled,
 		ExecutionSnapshot: snapshot,
+		ClientIP:          clientIP,
 	})
 	if err != nil {
 		switch {
@@ -539,6 +589,8 @@ func (s *Service) createReservedTurn(ctx context.Context, conversationID string,
 			return agentschema.AgentTurnAccepted{}, &coreerrors.DomainError{Status: http.StatusConflict, Detail: stripSentinelPrefix(err.Error()), Err: err}
 		case errors.Is(err, agentstore.ErrAttachment):
 			return agentschema.AgentTurnAccepted{}, &coreerrors.DomainError{Status: http.StatusUnprocessableEntity, Detail: stripSentinelPrefix(err.Error()), Err: err}
+		case errors.Is(err, agentstore.ErrAdmissionRateLimit), errors.Is(err, agentstore.ErrAdmissionCostLimit):
+			return agentschema.AgentTurnAccepted{}, &coreerrors.DomainError{Status: http.StatusTooManyRequests, Detail: stripSentinelPrefix(err.Error()), Err: err}
 		default:
 			return agentschema.AgentTurnAccepted{}, err
 		}
@@ -557,6 +609,8 @@ func stripSentinelPrefix(msg string) string {
 		agentstore.ErrTurnConflict.Error() + ": ",
 		agentstore.ErrConversationLimit.Error() + ": ",
 		agentstore.ErrAttachment.Error() + ": ",
+		agentstore.ErrAdmissionRateLimit.Error() + ": ",
+		agentstore.ErrAdmissionCostLimit.Error() + ": ",
 	} {
 		if len(msg) > len(prefix) && msg[:len(prefix)] == prefix {
 			return msg[len(prefix):]
@@ -569,9 +623,9 @@ func (s *Service) spawnTurn(turnID string) {
 	s.mu.Lock()
 	s.activeTurns[turnID] = true
 	s.mu.Unlock()
-	// Add must happen in the spawning goroutine before Wait can observe a
-	// zero counter, otherwise Shutdown could pass finalizersWG.Wait() and
-	// close the DB while this turn is still finalizing.
+	// createReservedTurn calls spawnTurn before its admission completes, and
+	// Shutdown drains admissions before waiting for finalizers. The Add thus
+	// cannot race a zero-counter finalizersWG.Wait in the production path.
 	s.finalizersWG.Add(1)
 	go func() {
 		defer s.finalizersWG.Done()
@@ -632,6 +686,10 @@ func (s *Service) reconcileImages(ctx context.Context, conversationID string) {
 	if err != nil || len(pending) == 0 {
 		return
 	}
+	var secretVals []string
+	if cfg := s.config(); cfg != nil {
+		secretVals = cfg.ActiveSecretValues()
+	}
 	var jobIDs []string
 	seenJobs := make(map[string]bool)
 	for _, row := range pending {
@@ -648,29 +706,7 @@ func (s *Service) reconcileImages(ctx context.Context, conversationID string) {
 			_, _ = s.store.SettleImage(ctx, row.ID, "failed", nil, &msg, nil)
 			continue
 		}
-		view := views[*row.JobID]
-		if view == nil {
-			msg := "The image job is no longer available."
-			_, _ = s.store.SettleImage(ctx, row.ID, "failed", nil, &msg, nil)
-			continue
-		}
-		if ijstore.ActiveStatuses[view.Status] {
-			continue
-		}
-		imgID := extractJobImageID(view)
-		if (view.Status == "success" || view.Status == "partial_failure") && imgID != "" {
-			_, _ = s.store.SettleImage(ctx, row.ID, "succeeded", &imgID, nil, nil)
-		} else if view.Status == "cancelled" {
-			_, _ = s.store.SettleImage(ctx, row.ID, "cancelled", nil, nil, nil)
-		} else {
-			errTxt := fmt.Sprintf("The image job ended with status %s.", view.Status)
-			if view.Error != nil && *view.Error != "" {
-				errTxt = *view.Error
-			} else if view.Message != nil && *view.Message != "" {
-				errTxt = *view.Message
-			}
-			_, _ = s.store.SettleImage(ctx, row.ID, "failed", nil, &errTxt, nil)
-		}
+		_, _, _ = settleAgentImageJobView(ctx, s.store, row, views[*row.JobID], nil, secretVals)
 	}
 }
 

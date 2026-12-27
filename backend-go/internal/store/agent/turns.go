@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/config"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/agentrefs"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/core/utils"
 	"github.com/Z1rconium/gpt-image-panel/backend-go/internal/store/db"
@@ -186,6 +187,73 @@ type CreateTurnParams struct {
 	BranchRevision     *int
 	WebSearchEnabled   bool
 	ExecutionSnapshot  map[string]any
+	ClientIP           string
+}
+
+const (
+	admissionCostWindow = 24 * time.Hour
+	admissionPurgeBatch = 1000
+)
+
+// PurgeExpiredAdmissions runs even when limits have since been disabled.
+// Both rolling limits use the turn's acceptance time, including late costs.
+// Keep idle passes read-only and bound each SQLite write transaction.
+func (s *Store) PurgeExpiredAdmissions(ctx context.Context) (int64, error) {
+	cutoff := utils.UTCNow(s.now().Add(-admissionCostWindow))
+	var expired bool
+	err := s.db.Read(ctx, func(conn *sql.Conn) error {
+		return conn.QueryRowContext(ctx,
+			`SELECT EXISTS(SELECT 1 FROM agent_admission_ledger WHERE created_at <= ?)`, cutoff,
+		).Scan(&expired)
+	}, db.WithMetricName("agent_admission_expired"))
+	if err != nil || !expired {
+		return 0, err
+	}
+	var deleted int64
+	err = s.db.WriteTx(ctx, func(conn *sql.Conn) error {
+		res, err := conn.ExecContext(ctx,
+			`DELETE FROM agent_admission_ledger WHERE rowid IN (
+				SELECT rowid FROM agent_admission_ledger
+				WHERE created_at <= ? ORDER BY created_at LIMIT ?
+			)`, cutoff, admissionPurgeBatch)
+		if err != nil {
+			return err
+		}
+		deleted, err = res.RowsAffected()
+		return err
+	}, db.WithMetricName("agent_purge_admissions"))
+	return deleted, err
+}
+
+func checkAdmissionOnConn(ctx context.Context, conn *sql.Conn, cfg *config.Config, clientIP string, now time.Time) error {
+	if clientIP == "" {
+		return nil
+	}
+	if limit := cfg.AgentMaxTurnsPerIPPerMinute; limit > 0 {
+		var count int
+		if err := conn.QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM agent_admission_ledger WHERE client_ip = ? AND created_at > ?`,
+			clientIP, utils.UTCNow(now.Add(-time.Minute)),
+		).Scan(&count); err != nil {
+			return err
+		}
+		if count >= limit {
+			return fmt.Errorf("%w: At most %d new Agent turns per minute are allowed for this client.", ErrAdmissionRateLimit, limit)
+		}
+	}
+	if limit := cfg.AgentMaxTrackedImageCostUSDPerDay; limit > 0 {
+		var spent float64
+		if err := conn.QueryRowContext(ctx,
+			`SELECT COALESCE(SUM(tracked_cost_usd), 0) FROM agent_admission_ledger WHERE client_ip = ? AND created_at > ?`,
+			clientIP, utils.UTCNow(now.Add(-admissionCostWindow)),
+		).Scan(&spent); err != nil {
+			return err
+		}
+		if spent >= limit {
+			return fmt.Errorf("%w: The tracked image spending limit of $%.2f per day has been reached.", ErrAdmissionCostLimit, limit)
+		}
+	}
+	return nil
 }
 
 // CreateTurn atomically inserts a new queued turn with user/assistant messages or returns an idempotent client_turn_id replay.
@@ -193,7 +261,12 @@ type CreateTurnParams struct {
 func (s *Store) CreateTurn(ctx context.Context, conversationID string, p CreateTurnParams) (*TurnRecord, bool, error) {
 	maxTurns := 100
 	maxAtts := 8
-	if cfg := s.config(); cfg != nil {
+	cfg := s.config()
+	clientIP := ""
+	if cfg != nil {
+		if cfg.AgentMaxTurnsPerIPPerMinute > 0 || cfg.AgentMaxTrackedImageCostUSDPerDay > 0 {
+			clientIP = strings.TrimSpace(p.ClientIP)
+		}
 		if cfg.AgentMaxTurnsPerConv > 0 {
 			maxTurns = cfg.AgentMaxTurnsPerConv
 		}
@@ -205,7 +278,8 @@ func (s *Store) CreateTurn(ctx context.Context, conversationID string, p CreateT
 	if action == "" {
 		action = "continue"
 	}
-	nowStr := utils.UTCNow(s.now())
+	now := s.now()
+	nowStr := utils.UTCNow(now)
 
 	var (
 		out     *TurnRecord
@@ -343,6 +417,9 @@ func (s *Store) CreateTurn(ctx context.Context, conversationID string, p CreateT
 		if turnCount >= maxTurns {
 			return fmt.Errorf("%w: A conversation holds at most %d turns. Start a new one.", ErrConversationLimit, maxTurns)
 		}
+		if err := checkAdmissionOnConn(ctx, conn, cfg, clientIP, now); err != nil {
+			return err
+		}
 
 		dedupAtts := make([]string, 0, len(attImgIDs))
 		explicitSet := make(map[string]bool, len(attImgIDs))
@@ -438,6 +515,14 @@ func (s *Store) CreateTurn(ctx context.Context, conversationID string, p CreateT
 			parentID, wsInt, string(snapBytes),
 		); err != nil {
 			return err
+		}
+		if clientIP != "" {
+			if _, err := conn.ExecContext(ctx,
+				`INSERT INTO agent_admission_ledger (turn_id, client_ip, created_at) VALUES (?, ?, ?)`,
+				turnID, clientIP, nowStr,
+			); err != nil {
+				return err
+			}
 		}
 		if _, err := conn.ExecContext(
 			ctx,

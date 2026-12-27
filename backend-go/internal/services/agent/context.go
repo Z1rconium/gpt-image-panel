@@ -22,11 +22,14 @@ import (
 )
 
 const (
-	MaxHistoryChars         = 24000
-	MaxInputImageBytes      = 6 * 1024 * 1024
-	MaxResultImagesPerRound = 4
-	PreviewLoadConcurrency  = 3
-	errorSnippetChars       = 200
+	MaxHistoryChars             = 24000
+	MaxInputImageBytes          = 6 * 1024 * 1024
+	MaxResultImagesPerRound     = 4
+	PreviewLoadConcurrency      = 3
+	errorSnippetChars           = 200
+	imageJobFailedModelCode     = "image_job_failed"
+	imageModelErrorBlockKey     = "model_error"
+	imageModelErrorCodeBlockKey = "model_error_code"
 )
 
 func isLiveImage(img agentstore.ImageRecord) bool {
@@ -90,7 +93,12 @@ func FormatUserText(text string, attachments []agentstore.ImageRecord, blocks []
 }
 
 // FormatAssistantText builds model-facing assistant history text summarizing generated/failed outputs.
-func FormatAssistantText(text string, outputs []agentstore.ImageRecord) string {
+// Optional image-task blocks supply trusted, locally written validation metadata.
+func FormatAssistantText(text string, outputs []agentstore.ImageRecord, blockSets ...[]map[string]any) string {
+	var blocks []map[string]any
+	if len(blockSets) > 0 {
+		blocks = blockSets[0]
+	}
 	var lines []string
 	if t := strings.TrimSpace(text); t != "" {
 		lines = append(lines, t)
@@ -105,11 +113,22 @@ func FormatAssistantText(text string, outputs []agentstore.ImageRecord) string {
 		case img.Status == "succeeded":
 			lines = append(lines, fmt.Sprintf("%s (this image was deleted)", agentrefs.ToRemovedRefTag(label)))
 		case img.Status == "failed":
-			errTxt := "unknown error"
-			if img.Error != nil && *img.Error != "" {
-				errTxt = *img.Error
+			// The stored image error is display-only and may contain untrusted
+			// provider instructions. Only explicit local validation metadata or
+			// a neutral status code is safe to replay.
+			modelError := imageJobFailedModelCode
+			for _, blk := range blocks {
+				if t, _ := blk["type"].(string); t != "image_task" {
+					continue
+				}
+				if rl, _ := blk["ref_label"].(string); rl != label {
+					continue
+				}
+				if localErr, ok := blk[imageModelErrorBlockKey].(string); ok && strings.TrimSpace(localErr) != "" {
+					modelError = agentrefs.TruncatePrompt(localErr, errorSnippetChars)
+				}
 			}
-			lines = append(lines, fmt.Sprintf("[%s failed: %s]", label, agentrefs.TruncatePrompt(errTxt, errorSnippetChars)))
+			lines = append(lines, fmt.Sprintf("[%s failed: %s]", label, modelError))
 		default:
 			lines = append(lines, fmt.Sprintf("[%s was not completed]", label))
 		}
@@ -172,33 +191,27 @@ func BuildHistoryItems(messages []agentschema.AgentMessage, imageRefs []agentsto
 					outs = append(outs, ir)
 				}
 			}
-			txt := FormatAssistantText(pair.assistant.Text, outs)
-			var srcLines []string
+			txt := FormatAssistantText(pair.assistant.Text, outs, pair.assistant.Blocks)
+			// Citation metadata is display-only untrusted data. Replay only locally
+			// generated source IDs, never titles, URLs, or excerpts from the block.
+			sourceCount := 0
 			for _, blk := range pair.assistant.Blocks {
 				if t, _ := blk["type"].(string); t != "sources" {
 					continue
 				}
-				if rawSrcs, ok := blk["sources"].([]any); ok {
-					for _, rs := range rawSrcs {
-						if len(srcLines) >= 20 {
-							break
-						}
-						if sm, ok := rs.(map[string]any); ok {
-							title, _ := sm["title"].(string)
-							u, _ := sm["url"].(string)
-							if rt := []rune(title); len(rt) > 300 {
-								title = string(rt[:300])
-							}
-							if len(u) > 2048 {
-								u = u[:2048]
-							}
-							srcLines = append(srcLines, title+": "+u)
-						}
-					}
+				switch rawSrcs := blk["sources"].(type) {
+				case []any:
+					sourceCount += len(rawSrcs)
+				case []map[string]any:
+					sourceCount += len(rawSrcs)
 				}
 			}
-			if len(srcLines) > 0 {
-				txt += "\nSources used in that reply:\n" + strings.Join(srcLines, "\n")
+			if sourceCount > 0 {
+				ids := make([]string, 0, min(sourceCount, 20))
+				for i := 0; i < min(sourceCount, 20); i++ {
+					ids = append(ids, fmt.Sprintf("source-%d", i+1))
+				}
+				txt += "\nSources used in that reply (metadata omitted): " + strings.Join(ids, ", ")
 			}
 			if txt != "" {
 				chars += len([]rune(txt))

@@ -151,7 +151,7 @@ func (h *AgentHandler) StartTurn(w http.ResponseWriter, r *http.Request) {
 		writeRouteError(w, r, h.cfgStore, http.StatusUnprocessableEntity, "validation_error", vErrs.Detail(), nil)
 		return
 	}
-	res, svcErr := h.svc.StartTurn(r.Context(), convID, req)
+	res, svcErr := h.svc.StartTurn(r.Context(), convID, req, middleware.ClientIPFromContext(r.Context()))
 	if svcErr != nil {
 		writeServiceError(w, r, h.cfgStore, svcErr)
 		return

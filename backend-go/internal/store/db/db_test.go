@@ -110,29 +110,29 @@ func TestDBPragmasAndHandshake(t *testing.T) {
 		t.Fatalf("Read PRAGMAs: %v", err)
 	}
 
-	// Verify HandshakeSchema rejects version mismatch (42 or 44)
+	// Verify HandshakeSchema rejects version mismatch (43 or 45).
 	if err := d.WriteTx(ctx, func(conn *sql.Conn) error {
-		_, err := conn.ExecContext(ctx, "DELETE FROM schema_migrations WHERE version = 43")
+		_, err := conn.ExecContext(ctx, "DELETE FROM schema_migrations WHERE version = 44")
 		return err
 	}); err != nil {
-		t.Fatalf("delete migration 43: %v", err)
+		t.Fatalf("delete migration 44: %v", err)
 	}
 	if err := d.HandshakeSchema(ctx); err == nil {
-		t.Fatal("expected HandshakeSchema to fail when version 43 is missing")
+		t.Fatal("expected HandshakeSchema to fail when version 44 is missing")
 	}
 
-	// Restore 43 and insert 44
+	// Restore 44 and insert 45.
 	if err := d.WriteTx(ctx, func(conn *sql.Conn) error {
-		if _, err := conn.ExecContext(ctx, "INSERT INTO schema_migrations (version, name, applied_at) VALUES (43, 'v43', '2026-01-01')"); err != nil {
+		if _, err := conn.ExecContext(ctx, "INSERT INTO schema_migrations (version, name, applied_at) VALUES (44, 'v44', '2026-01-01')"); err != nil {
 			return err
 		}
-		_, err := conn.ExecContext(ctx, "INSERT INTO schema_migrations (version, name, applied_at) VALUES (44, 'future', '2026-01-01')")
+		_, err := conn.ExecContext(ctx, "INSERT INTO schema_migrations (version, name, applied_at) VALUES (45, 'future', '2026-01-01')")
 		return err
 	}); err != nil {
-		t.Fatalf("insert migration 44: %v", err)
+		t.Fatalf("insert migration 45: %v", err)
 	}
 	if err := d.HandshakeSchema(ctx); err == nil {
-		t.Fatal("expected HandshakeSchema to fail when version 44 is present")
+		t.Fatal("expected HandshakeSchema to fail when version 45 is present")
 	}
 }
 

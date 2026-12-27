@@ -503,10 +503,10 @@ func (c *Container) StartWorkers() {
 	}
 }
 
-// drainStep runs one shutdown phase and records its duration and outcome
-// (A3): drains previously finished silently, so a timed-out phase was
-// indistinguishable from a clean one.
-func (c *Container) drainStep(name string, fn func() error, done <-chan struct{}, ctx context.Context) {
+// drainStep runs one shutdown phase and records its duration and outcome.
+// The boolean is false on failure or timeout so the caller must not close
+// resources still used by an undrained writer.
+func (c *Container) drainStep(name string, fn func() error, done <-chan struct{}, ctx context.Context) bool {
 	started := time.Now()
 	if fn != nil {
 		if err := fn(); err != nil {
@@ -514,7 +514,7 @@ func (c *Container) drainStep(name string, fn func() error, done <-chan struct{}
 				slog.String("step", name),
 				slog.Duration("elapsed", time.Since(started)),
 				slog.String("error", err.Error()))
-			return
+			return false
 		}
 	}
 	if done != nil {
@@ -525,10 +525,11 @@ func (c *Container) drainStep(name string, fn func() error, done <-chan struct{}
 				slog.String("step", name),
 				slog.Duration("elapsed", time.Since(started)),
 				slog.String("error", ctx.Err().Error()))
-			return
+			return false
 		}
 	}
 	c.Logger.Info("Shutdown drain finished", slog.String("step", name), slog.Duration("elapsed", time.Since(started)))
+	return true
 }
 
 // Shutdown drains active admissions, stops background workers, closes shared HTTP pools, and closes owned DB connections.
@@ -536,7 +537,14 @@ func (c *Container) Shutdown(ctx context.Context) {
 	if c == nil {
 		return
 	}
+	drainOK := true
+	recordDrain := func(ok bool) {
+		if !ok {
+			drainOK = false
+		}
+	}
 	if err := c.AgentSvc.WaitAdmissions(ctx); err != nil {
+		drainOK = false
 		c.Logger.Warn("Agent turn admissions drain error", slog.String("error", err.Error()))
 	}
 	c.bgMu.Lock()
@@ -546,6 +554,7 @@ func (c *Container) Shutdown(ctx context.Context) {
 		cancel()
 	}
 	if err := c.AgentSvc.Shutdown(ctx); err != nil {
+		drainOK = false
 		c.Logger.Warn("Agent runs shutdown error", slog.String("error", err.Error()))
 	}
 	// bgWg.Wait() alone can hang shutdown forever if one background task
@@ -555,7 +564,7 @@ func (c *Container) Shutdown(ctx context.Context) {
 		c.bgWg.Wait()
 		close(bgDone)
 	}()
-	c.drainStep("background_workers", nil, bgDone, ctx)
+	recordDrain(c.drainStep("background_workers", nil, bgDone, ctx))
 	// SSE feed edge pollers are not part of bgWg; they observe the same
 	// cancellation, so bound their drain before the pool and DB close.
 	sseDone := make(chan struct{})
@@ -564,33 +573,45 @@ func (c *Container) Shutdown(ctx context.Context) {
 		c.GalleryJobs.WaitSSEFeeds()
 		close(sseDone)
 	}()
-	c.drainStep("sse_feed_pollers", nil, sseDone, ctx)
-	c.drainStep("assistant_slots", func() error {
+	recordDrain(c.drainStep("sse_feed_pollers", nil, sseDone, ctx))
+	recordDrain(c.drainStep("assistant_slots", func() error {
 		c.AssistantSvc.Drain()
 		return nil
-	}, nil, ctx)
-	c.drainStep("vision_previews", func() error {
+	}, nil, ctx))
+	recordDrain(c.drainStep("vision_previews", func() error {
 		return c.VisionPreviews.Drain(ctx)
-	}, nil, ctx)
+	}, nil, ctx))
 	// One-shot webhooks must be drained before the shared HTTP pool closes.
-	c.drainStep("webhooks", func() error {
+	recordDrain(c.drainStep("webhooks", func() error {
 		c.ImageJobs.DrainWebhooks(ctx)
 		return nil
-	}, nil, ctx)
+	}, nil, ctx))
 	cleanupCtx, cancelCleanup := context.WithTimeout(context.Background(), 3*time.Second)
 	defer cancelCleanup()
-	c.drainStep("worker_heartbeat_cleanup", func() error {
+	recordDrain(c.drainStep("worker_heartbeat_cleanup", func() error {
 		if err := c.Coord.DeleteWorkerHeartbeat(cleanupCtx, c.WorkerID); err != nil {
 			return err
 		}
 		return nil
-	}, nil, ctx)
+	}, nil, ctx))
 	if c.HTTPPool != nil {
 		c.HTTPPool.Close()
 	}
-	if c.ownsDB && c.DB != nil {
-		if err := c.DB.Close(); err != nil {
-			c.Logger.Warn("SQLite close error", slog.String("error", err.Error()))
-		}
+	c.closeOwnedDB(drainOK)
+}
+
+// closeOwnedDB closes SQLite only after every writer-drain phase succeeded.
+// On timeout the process may still have active writers; leaving the pools
+// open is safer than turning their next write into a closed-database error.
+func (c *Container) closeOwnedDB(drainOK bool) {
+	if !c.ownsDB || c.DB == nil {
+		return
+	}
+	if !drainOK {
+		c.Logger.Warn("Skipping SQLite close because shutdown drain did not complete")
+		return
+	}
+	if err := c.DB.Close(); err != nil {
+		c.Logger.Warn("SQLite close error", slog.String("error", err.Error()))
 	}
 }

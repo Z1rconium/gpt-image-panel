@@ -14,11 +14,19 @@ import (
 const AgentTextCeilingChars = 200_000
 const AgentAttachmentCeiling = 64
 
+// AgentTurnModelMaxChars bounds the per-turn model override, matching the saved model field.
+const AgentTurnModelMaxChars = 200
+
 var (
 	clientTurnIDRe       = regexp.MustCompile(`^[A-Za-z0-9_-]+$`)
 	allowedActions       = []string{"continue", "edit", "regenerate"}
 	allowedOutputFormats = []string{"png", "jpeg", "webp"}
 )
+
+// isAgentModelControlRune reports whether r must not appear in a model override.
+func isAgentModelControlRune(r rune) bool {
+	return r < 0x20 || r == 0x7f
+}
 
 // AgentConversationCreateRequest mirrors AgentConversationCreateRequest.
 type AgentConversationCreateRequest struct {
@@ -46,8 +54,10 @@ type AgentImageParams struct {
 
 // AgentTurnRequest mirrors AgentTurnRequest.
 type AgentTurnRequest struct {
-	ClientTurnID    string            `json:"client_turn_id"`
-	Text            string            `json:"text"`
+	ClientTurnID string `json:"client_turn_id"`
+	Text         string `json:"text"`
+	// Model optionally pins the upstream model for this turn only. Empty follows settings.
+	Model           string            `json:"model,omitempty"`
 	Attachments     []AgentAttachment `json:"attachments"`
 	ImageParams     AgentImageParams  `json:"image_params"`
 	Action          string            `json:"action"`
@@ -434,9 +444,25 @@ func DecodeAgentTurnRequest(raw []byte, cfg *config.Config) (AgentTurnRequest, *
 		}
 	}
 
+	if mv, ok := obj["model"]; ok && mv != nil {
+		if s, ok := validate.AsString(mv, []string{"model"}, errs); ok {
+			trimmed := strings.TrimSpace(s)
+			switch {
+			case strings.ContainsFunc(trimmed, isAgentModelControlRune):
+				errs.Add("model must not contain control characters", "model")
+			case len([]rune(trimmed)) > AgentTurnModelMaxChars:
+				errs.Add("model exceeds "+strconv.Itoa(AgentTurnModelMaxChars)+" characters", "model")
+			default:
+				// Blank means "follow settings".
+				req.Model = trimmed
+			}
+		}
+	}
+
 	validate.CheckAllowedFields(obj, map[string]struct{}{
 		"client_turn_id": {}, "text": {}, "attachments": {}, "image_params": {},
 		"action": {}, "source_turn_id": {}, "branch_revision": {}, "allow_image_tools": {},
+		"model": {},
 	}, nil, errs)
 
 	if !errs.HasErrors() && req.Action != "continue" && (req.SourceTurnID == nil || req.BranchRevision == nil) {

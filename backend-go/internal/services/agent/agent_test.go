@@ -33,6 +33,12 @@ func seedAgentServiceEnv(t *testing.T, maxActive int) (*config.Store, *settingss
 
 func seedAgentServiceEnvWithPool(t *testing.T, maxActive int, poolOpts ...httpx.PoolOption) (*config.Store, *settingsstore.Store, *agentstore.Store, *gallerystore.Store, *ijstore.Store, *Service) {
 	t.Helper()
+	cfgStore, st, agStore, gal, ij, agSvc, _ := seedAgentServiceEnvWithDB(t, maxActive, poolOpts...)
+	return cfgStore, st, agStore, gal, ij, agSvc
+}
+
+func seedAgentServiceEnvWithDB(t *testing.T, maxActive int, poolOpts ...httpx.PoolOption) (*config.Store, *settingsstore.Store, *agentstore.Store, *gallerystore.Store, *ijstore.Store, *Service, *db.DB) {
+	t.Helper()
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "app.sqlite3")
 
@@ -103,7 +109,7 @@ func seedAgentServiceEnvWithPool(t *testing.T, maxActive int, poolOpts ...httpx.
 		_ = agSvc.Shutdown(ctx)
 		assist.Drain()
 	})
-	return cfgStore, st, agStore, gal, ij, agSvc
+	return cfgStore, st, agStore, gal, ij, agSvc, database
 }
 
 func TestTurnSearchUnicodeRuneCitationOffsets(t *testing.T) {

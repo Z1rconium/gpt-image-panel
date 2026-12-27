@@ -452,7 +452,7 @@ type MigrationStep struct {
 	Apply   func(ctx context.Context, conn *sql.Conn, cfg *config.Config, logger *slog.Logger) error
 }
 
-// SchemaMigrations mirrors backend/app/repositories/db/migrations.py SCHEMA_MIGRATIONS (versions 1..43).
+// SchemaMigrations mirrors the standalone Go schema history (versions 1..44).
 var SchemaMigrations = []MigrationStep{
 	{1, "baseline_legacy_schema", migrationBaselineLegacySchema},
 	{2, "gallery_filter_options", migrationGalleryFilterOptions},
@@ -497,6 +497,7 @@ var SchemaMigrations = []MigrationStep{
 	{41, "safety_identifier", migrationSafetyIdentifier},
 	{42, "gallery_collection_assets", migrationGalleryCollectionAssets},
 	{43, "agent_asset_refs", migrationAgentAssetRefs},
+	{44, "agent_admission_control", migrationAgentAdmissionControl},
 }
 
 func randomHex16() string {
@@ -588,7 +589,7 @@ func VerifyStorageWritable(cfg *config.Config, logger *slog.Logger) error {
 	return nil
 }
 
-// EnsureSchema initializes base DDL tables/indexes, applies forward-only migrations 1..43,
+// EnsureSchema initializes base DDL tables/indexes, applies forward-only migrations 1..44,
 // sets up FTS5 triggers for gallery_entries_fts, runs PRAGMA optimize, and secures DB file permissions.
 func (d *DB) EnsureSchema(ctx context.Context) error {
 	if d == nil || d.writeDB == nil {
@@ -656,6 +657,11 @@ func (d *DB) EnsureSchema(ctx context.Context) error {
 
 	if err := runSchemaMigrations(ctx, conn, cfg, d.logger); err != nil {
 		return err
+	}
+
+	// Existing v44 databases also need the time-only index for global cleanup.
+	if _, err := conn.ExecContext(ctx, `CREATE INDEX IF NOT EXISTS idx_agent_admission_ledger_created ON agent_admission_ledger(created_at)`); err != nil {
+		return fmt.Errorf("ensure agent admission expiry index: %w", err)
 	}
 
 	// dbopt 02: idempotent covering index for the collection-item ordering
@@ -2062,6 +2068,42 @@ func backfillAgentAssetRefs(ctx context.Context, conn *sql.Conn, logger *slog.Lo
 					memberPosition++
 				}
 			}
+		}
+	}
+	return nil
+}
+
+func migrationAgentAdmissionControl(ctx context.Context, conn *sql.Conn, _ *config.Config, _ *slog.Logger) error {
+	for _, stmt := range []string{
+		`CREATE TABLE IF NOT EXISTS agent_admission_ledger (
+			turn_id TEXT PRIMARY KEY,
+			client_ip TEXT NOT NULL,
+			created_at TEXT NOT NULL,
+			tracked_cost_usd REAL NOT NULL DEFAULT 0
+		)`,
+		`CREATE INDEX IF NOT EXISTS idx_agent_admission_ledger_client_created
+			ON agent_admission_ledger(client_ip, created_at)`,
+		`CREATE TRIGGER IF NOT EXISTS agent_admission_cost_unit_insert
+		AFTER INSERT ON image_job_units FOR EACH ROW
+		WHEN NEW.cost_json IS NOT NULL
+		BEGIN
+			UPDATE agent_admission_ledger
+			SET tracked_cost_usd = MAX(0, tracked_cost_usd + COALESCE(json_extract(NEW.cost_json, '$.estimated_cost_usd'), 0))
+			WHERE turn_id = (SELECT agent_turn_id FROM generate_jobs WHERE job_id = NEW.parent_job_id);
+		END`,
+		`CREATE TRIGGER IF NOT EXISTS agent_admission_cost_unit_update
+		AFTER UPDATE OF cost_json ON image_job_units FOR EACH ROW
+		WHEN NEW.cost_json IS NOT NULL OR OLD.cost_json IS NOT NULL
+		BEGIN
+			UPDATE agent_admission_ledger
+			SET tracked_cost_usd = MAX(0, tracked_cost_usd
+				+ COALESCE(json_extract(NEW.cost_json, '$.estimated_cost_usd'), 0)
+				- COALESCE(json_extract(OLD.cost_json, '$.estimated_cost_usd'), 0))
+			WHERE turn_id = (SELECT agent_turn_id FROM generate_jobs WHERE job_id = NEW.parent_job_id);
+		END`,
+	} {
+		if _, err := conn.ExecContext(ctx, stmt); err != nil {
+			return err
 		}
 	}
 	return nil

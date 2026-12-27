@@ -193,19 +193,21 @@ type Config struct {
 	AIAssistantImageMaxBytes  int
 
 	// Agent
-	AgentMaxConversations       int
-	AgentMaxTurnsPerConv        int
-	AgentMaxUserTextChars       int
-	AgentMaxImagePromptChars    int
-	AgentMaxAttachmentsPerMsg   int
-	AgentMaxImagesPerBatch      int
-	AgentMaxImagesPerTurn       int
-	AgentMaxToolRoundsCeiling   int
-	AgentMaxHistoryImages       int
-	AgentImageJobTimeoutSeconds int
-	AgentTurnLeaseSeconds       int
-	AgentEventRetentionSeconds  int
-	AgentMaxActiveTurns         int
+	AgentMaxConversations             int
+	AgentMaxTurnsPerConv              int
+	AgentMaxUserTextChars             int
+	AgentMaxImagePromptChars          int
+	AgentMaxAttachmentsPerMsg         int
+	AgentMaxImagesPerBatch            int
+	AgentMaxImagesPerTurn             int
+	AgentMaxToolRoundsCeiling         int
+	AgentMaxHistoryImages             int
+	AgentImageJobTimeoutSeconds       int
+	AgentTurnLeaseSeconds             int
+	AgentEventRetentionSeconds        int
+	AgentMaxActiveTurns               int
+	AgentMaxTurnsPerIPPerMinute       int
+	AgentMaxTrackedImageCostUSDPerDay float64
 
 	// R2 & NodeImage & Cost
 	R2BackupEnabled     bool
@@ -604,19 +606,21 @@ func LoadWithProcs(lookup func(string) (string, bool), procs int) (*Config, erro
 		AIAssistantImageMaxSide:   1024,
 		AIAssistantImageMaxBytes:  1048576,
 
-		AgentMaxConversations:       200,
-		AgentMaxTurnsPerConv:        100,
-		AgentMaxUserTextChars:       8000,
-		AgentMaxImagePromptChars:    4000,
-		AgentMaxAttachmentsPerMsg:   8,
-		AgentMaxImagesPerBatch:      4,
-		AgentMaxImagesPerTurn:       12,
-		AgentMaxToolRoundsCeiling:   12,
-		AgentMaxHistoryImages:       8,
-		AgentImageJobTimeoutSeconds: 900,
-		AgentTurnLeaseSeconds:       60,
-		AgentEventRetentionSeconds:  3600,
-		AgentMaxActiveTurns:         4,
+		AgentMaxConversations:             200,
+		AgentMaxTurnsPerConv:              100,
+		AgentMaxUserTextChars:             8000,
+		AgentMaxImagePromptChars:          4000,
+		AgentMaxAttachmentsPerMsg:         8,
+		AgentMaxImagesPerBatch:            4,
+		AgentMaxImagesPerTurn:             12,
+		AgentMaxToolRoundsCeiling:         12,
+		AgentMaxHistoryImages:             8,
+		AgentImageJobTimeoutSeconds:       900,
+		AgentTurnLeaseSeconds:             60,
+		AgentEventRetentionSeconds:        3600,
+		AgentMaxActiveTurns:               4,
+		AgentMaxTurnsPerIPPerMinute:       envNonNegativeInt(lookup, "AGENT_MAX_TURNS_PER_IP_PER_MINUTE", 60),
+		AgentMaxTrackedImageCostUSDPerDay: max(0, envFloat(lookup, "AGENT_MAX_TRACKED_IMAGE_COST_USD_PER_DAY", 100)),
 
 		R2BackupEnabled:     envFlag(lookup, "R2_BACKUP_ENABLED", "false"),
 		R2EndpointURL:       strings.TrimSpace(envOrDefault(lookup, "R2_ENDPOINT_URL", "")),
@@ -809,6 +813,7 @@ func (c *Config) ReadAppVersion(getenv func(string) string) string {
 func (c *Config) ActiveSecretValues() []string {
 	candidates := []string{
 		c.AccessKey,
+		c.TurnstileSecretKey,
 		c.CDNSigningSecret,
 		c.WebhookSigningSecret,
 		c.DefaultAPIKey,

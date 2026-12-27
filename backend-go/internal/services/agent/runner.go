@@ -31,7 +31,9 @@ const (
 	MaxOutputTokens       = 4096
 	HistoryMessageLimit   = 400
 	CancelPollInterval    = 1 * time.Second
-	ToolsUnsupportedMsg   = "This endpoint or model does not support tool calling. Choose a model that supports function calling in Settings."
+	// AgentFinalizeTimeout bounds the complete terminal persist sequence.
+	AgentFinalizeTimeout = 30 * time.Second
+	ToolsUnsupportedMsg  = "This endpoint or model does not support tool calling. Choose a model that supports function calling in Settings."
 )
 
 var completeStopReasons = map[string]bool{
@@ -82,10 +84,12 @@ type RunContext struct {
 	finalized  bool
 	mainCancel context.CancelFunc
 
-	cancelCh chan struct{}
-	events   *EventWriter
-	search   *TurnSearch
-	tools    *ToolExecutor
+	cancelCh        chan struct{}
+	events          *EventWriter
+	search          *TurnSearch
+	tools           *ToolExecutor
+	finalizeTimeout time.Duration
+	beforeFinalize  func(context.Context) // deterministic lifecycle-test barrier
 }
 
 func newRunContext(svc *Service, turn *agentstore.TurnRecord, owner string, cancelCh chan struct{}) *RunContext {
@@ -94,22 +98,23 @@ func newRunContext(svc *Service, turn *agentstore.TurnRecord, owner string, canc
 		cfg = svc.cfgStore.Load()
 	}
 	rc := &RunContext{
-		svc:            svc,
-		cfg:            cfg,
-		store:          svc.store,
-		gallery:        svc.gallery,
-		imageJobs:      svc.imageJobs,
-		assistant:      svc.assistant,
-		visionPreviews: svc.visionPreviews,
-		client:         svc.client,
-		logger:         svc.logger,
-		turn:           turn,
-		turnID:         turn.ID,
-		conversationID: turn.ConversationID,
-		roundNo:        turn.RoundNo,
-		messageID:      turn.AssistantMessageID,
-		leaseOwner:     owner,
-		cancelCh:       cancelCh,
+		svc:             svc,
+		cfg:             cfg,
+		store:           svc.store,
+		gallery:         svc.gallery,
+		imageJobs:       svc.imageJobs,
+		assistant:       svc.assistant,
+		visionPreviews:  svc.visionPreviews,
+		client:          svc.client,
+		logger:          svc.logger,
+		turn:            turn,
+		turnID:          turn.ID,
+		conversationID:  turn.ConversationID,
+		roundNo:         turn.RoundNo,
+		messageID:       turn.AssistantMessageID,
+		leaseOwner:      owner,
+		cancelCh:        cancelCh,
+		finalizeTimeout: AgentFinalizeTimeout,
 	}
 	rc.events = NewEventWriter(rc)
 	rc.search = NewTurnSearch()
@@ -229,6 +234,10 @@ type roundResult struct {
 }
 
 func (s *Service) executeTurn(baseCtx context.Context, turnID string) {
+	// Admission owns a capacity slot before this goroutine starts. Release it on
+	// every exit, including claim/read failures before the main run context exists.
+	defer s.cleanupTurnHandles(turnID)
+
 	var randBytes [4]byte
 	_, _ = rand.Read(randBytes[:])
 	owner := s.workerID + "-" + hex.EncodeToString(randBytes[:])
@@ -271,11 +280,7 @@ func (s *Service) executeTurn(baseCtx context.Context, turnID string) {
 	run.mainCancel = mainCancel
 	run.mu.Unlock()
 
-	defer func() {
-		mainCancel()
-		run.notifyWakeup()
-		s.cleanupTurnHandles(turnID)
-	}()
+	defer mainCancel()
 
 	// Initial deadline anchored to claimed lease expiration.
 	deadlineMu := sync.Mutex{}
@@ -617,6 +622,7 @@ func (r *RunContext) executeOneRound(
 	var visible strings.Builder
 	var calls []agentclient.ToolCallComplete
 	var finish *agentclient.Finish
+	startedToolCalls := 0
 
 	toolChoice := "auto"
 	if !toolsEnabled {
@@ -663,6 +669,10 @@ func (r *RunContext) executeOneRound(
 					}
 				}
 			case agentclient.ToolCallStarted:
+				startedToolCalls++
+				if startedToolCalls > MaxToolCallsPerRound {
+					return &TurnFailed{Message: "The model requested too many tool calls at once."}
+				}
 				if fErr := r.events.FlushText(ctx); fErr != nil {
 					return fErr
 				}
@@ -715,7 +725,17 @@ func (r *RunContext) executeOneRound(
 }
 
 func (r *RunContext) finalize(status, errMsg string) {
-	fCtx := context.Background()
+	timeout := r.finalizeTimeout
+	if timeout <= 0 {
+		timeout = AgentFinalizeTimeout
+	}
+	fCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	defer func() {
+		if errors.Is(fCtx.Err(), context.DeadlineExceeded) && r.logger != nil {
+			r.logger.Warn("Agent finalization deadline exceeded", slog.String("turn_id", r.turnID))
+		}
+	}()
 	r.mu.Lock()
 	r.finishing = true
 	if r.leaseLost {
@@ -723,9 +743,14 @@ func (r *RunContext) finalize(status, errMsg string) {
 		errMsg = "The Agent turn lost its execution lease."
 	}
 	r.mu.Unlock()
+	if r.beforeFinalize != nil {
+		r.beforeFinalize(fCtx)
+	}
 
 	if status != "completed" {
-		_ = r.tools.CancelPendingImages(fCtx)
+		if err := r.tools.CancelPendingImages(fCtx); err != nil && r.logger != nil {
+			r.logger.Warn("Agent image cancellation was not confirmed; rows remain reconcilable", slog.String("turn_id", r.turnID), slog.String("error", err.Error()))
+		}
 	}
 	_ = r.search.Settle(fCtx, r, status)
 	_ = r.search.PublishSources(fCtx, r)
